@@ -232,7 +232,12 @@ def cross_ref_worker(worker_id: int):
                     # If it contradicts the graph, we MUST pass it to S8 (Neo4j) so S9 can
                     # process the contradiction, create the Controversy node, and route it to
                     # HUMAN_REVIEW with full context.
-                    if final_stance == "CONTRADICTS":
+                    if ai_data.get("human_review_approved") is True:
+                        # A human approval is authoritative; do not create a second hold
+                        # merely because the post-dedup score is below the normal threshold.
+                        new_status = "PROCESSING"
+                        out_stage = "STAGE_8_MUTATION_QUEUE"
+                    elif final_stance == "CONTRADICTS":
                         new_status = "PROCESSING"
                         out_stage = "STAGE_8_MUTATION_QUEUE"
                     elif routing in ("HUMAN_REVIEW", "AUTO_REJECT"):

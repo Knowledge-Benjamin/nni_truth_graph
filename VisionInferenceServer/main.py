@@ -111,7 +111,23 @@ app = FastAPI(
 
 @app.get("/health")
 def read_health():
-    return {"status": "ok", "startup_error": startup_error, "models_loaded": list(models.keys())}
+    loaded_models = set(models.keys())
+    required_models = {"siglip", "synth", "df"}
+    ready = required_models.issubset(loaded_models)
+    return {
+        "status": "healthy" if ready else "error" if startup_error else "loading",
+        "startup_error": bool(startup_error),
+        "models_loaded": sorted(loaded_models),
+        "architecture": "Triple-Transformer",
+        "primary": SIGLIP_MODEL,
+        "synthetic": SYNTH_MODEL,
+        "deepfake": DF_MODEL,
+        "capabilities": ["siglip_embedding", "video_cv2", "ai_generation", "deepface_swap"],
+    }
+
+
+def _models_ready() -> bool:
+    return {"siglip", "synth", "df"}.issubset(models.keys())
 
 def _download_video_stream(url: str) -> str:
     """Securely buffer arbitrary video URLs to ephemeral storage. Halts at 50MB."""
@@ -355,18 +371,20 @@ def _embed_matrix(media_arrays: List[List[Image.Image]]) -> tuple[List[List[floa
 async def wait_for_models():
     """Asynchronously hold the HTTP connection open while the background thread completes."""
     for _ in range(120): # Extend wait up to 120s for slow CPU bounds
-        if 'siglip' in models and 'synth' in models:
+        if startup_error or _models_ready():
             return True
         await asyncio.sleep(1.0)
     return False
 
 @app.post("/embed_media", response_model=VisionEmbedResponse)
 async def embed_media(request: VisionEmbedRequest, _: str = Depends(verify_api_key)):
-    if 'siglip' not in models:
+    if not _models_ready():
         logger.info("Suspending request to wait for PyTorch array memory completion...")
         ready = await wait_for_models()
         if not ready:
             raise HTTPException(status_code=503, detail="Cold-start timeout. Neural array failed to bind to RAM in 120 seconds.")
+        if startup_error:
+            raise HTTPException(status_code=503, detail="Vision models failed to load.")
     try:
         total = len(request.image_urls) + len(request.image_base64)
         if total == 0 or total > 16:
@@ -405,10 +423,12 @@ def _embed_text_sync(texts: List[str]) -> List[List[float]]:
 
 @app.post("/embed_text", response_model=VisionEmbedResponse)
 async def embed_text(request: VisionTextEmbedRequest, _: str = Depends(verify_api_key)):
-    if 'siglip' not in models:
+    if not _models_ready():
         ready = await wait_for_models()
         if not ready:
             raise HTTPException(status_code=503, detail="Cold-start timeout. Neural array failed to bind to RAM in 120 seconds.")
+        if startup_error:
+            raise HTTPException(status_code=503, detail="Vision models failed to load.")
     try:
         if not request.texts:
             raise HTTPException(status_code=400, detail="Must provide texts")
@@ -421,17 +441,6 @@ async def embed_text(request: VisionTextEmbedRequest, _: str = Depends(verify_ap
     except Exception as e:
         logger.error(f"Text embedding error: {str(e)}")
         raise HTTPException(status_code=500, detail="Internal server error")
-
-@app.get("/health")
-async def health_check():
-    return {
-        "status": "healthy", 
-        "architecture": "Triple-Transformer",
-        "primary": SIGLIP_MODEL,
-        "synthetic": SYNTH_MODEL,
-        "deepfake": DF_MODEL,
-        "capabilities": ["siglip_embedding", "video_cv2", "ai_generation", "deepface_swap"]
-    }
 
 if __name__ == "__main__":
     import uvicorn

@@ -25,7 +25,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../..
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from ai_engine.core.searxng_client import request_searxng
+from ai_engine.core.searxng_client import SearXNGUnavailable, request_searxng_rotating
 from ai_engine.core.source_utils import resolve_source_for_url
 
 SEARXNG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -114,6 +114,75 @@ def _filter_and_anchor_queries(queries: list[str], investigation_target: str, en
         if len(anchored) >= 6:
             break
     return anchored
+
+
+def _extract_search_grounding(results: list[dict], max_items: int = 8) -> str:
+    """Summarize high-signal clues from prior results for the next query pass."""
+    clues = []
+    seen = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        title = re.sub(r'\s+', ' ', str(result.get('title') or '')).strip()
+        content = re.sub(r'\s+', ' ', str(result.get('content') or '')).strip()
+        published = str(result.get('publishedDate') or result.get('published_date') or '').strip()
+        url = str(result.get('url') or '').strip()
+        domain = re.sub(r'^https?://(www\.)?', '', url).split('/', 1)[0]
+        parts = [part for part in (title, content[:240], published, domain) if part]
+        clue = ' | '.join(parts)
+        fingerprint = clue.lower()
+        if clue and fingerprint not in seen:
+            clues.append(clue)
+            seen.add(fingerprint)
+        if len(clues) >= max_items:
+            break
+    return '\n'.join(f'- {clue}' for clue in clues)
+
+
+def _generate_grounded_followups(
+    investigation_target: str,
+    goal_type: str,
+    entity: str,
+    lead_type: str,
+    lead_context: str,
+    grounding: str,
+) -> list[str]:
+    """Generate a small second query batch grounded in observed search evidence."""
+    if not grounding:
+        return []
+    try:
+        plan: LeadQueryPlan = llm_pool.chat_completions_create(
+            model="TIER_HEAVY",
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an OSINT query refinement analyst. Generate follow-up searches from observed result clues. "
+                        "Use concrete places, countries, dates, institutions, aliases, and relationships found in the clues. "
+                        "Do not invent facts, and keep every query anchored to the investigation target and lead entity."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Investigation target: {investigation_target}\n"
+                        f"Goal type: {goal_type}\n"
+                        f"Lead entity: {entity} (type: {lead_type})\n"
+                        f"Stored lead context: {lead_context or 'None'}\n\n"
+                        "Observed clues from the first search pass:\n"
+                        f"{grounding}\n\n"
+                        "Generate 2-3 narrower follow-up queries. Use the clues to resolve geography, time, institution, or relationship context. "
+                        "Every query must contain the target or lead entity and must remain relevant to this investigation."
+                    ),
+                },
+            ],
+            response_model=LeadQueryPlan,
+            temperature=0.2,
+        )
+        return _filter_and_anchor_queries(plan.queries, investigation_target, entity, lead_context)[:3]
+    except Exception as exc:
+        print(f"[LeadAgent] Grounded follow-up generation failed: {exc}")
+        return []
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../../')))
 from ai_engine.core.llm_router import llm_pool
@@ -318,7 +387,7 @@ def run_lead_agent(
             response_model=LeadQueryPlan,
             temperature=0.3,
         )
-        queries = _filter_and_anchor_queries(plan.queries, investigation_target, entity, lead_context)
+        queries = _filter_and_anchor_queries(plan.queries, investigation_target, entity, lead_context)[:3]
         print(f"[LeadAgent] Lead #{lead_id}: generated {len(queries)} anchored queries")
     except Exception as e:
         print(f"[LeadAgent] LLM query generation failed for lead #{lead_id}: {e}")
@@ -329,10 +398,15 @@ def run_lead_agent(
 
     # ── Execute queries on SearXNG and inject URLs into raw_urls ────────────
     injected = 0
-    for query in queries:
+    search_results_seen: list[dict] = []
+    followups_generated = False
+    query_index = 0
+    while query_index < len(queries) and query_index < 6:
+        query = queries[query_index]
+        query_index += 1
         try:
-            resp = request_searxng(
-                f"{searxng_url.rstrip('/')}/search",
+            resp, active_searxng_url = request_searxng_rotating(
+                None,
                 params=build_searxng_params(query),
                 headers=create_searxng_headers(os.getenv("SEARXNG_SECRET_KEY", "")),
                 method="get",
@@ -351,6 +425,8 @@ def run_lead_agent(
                 results = results.get("results") or results.get("data") or []
             if not isinstance(results, list):
                 results = []
+
+            search_results_seen.extend(r for r in results if isinstance(r, dict))
 
             if not results and resp.headers.get("Content-Type", "").startswith("text/html"):
                 fallback_urls = extract_searxng_html_links(resp.text)
@@ -386,6 +462,7 @@ def run_lead_agent(
                                 "lead_entity":      entity,
                                 "osint_query":      query,
                                 "gateway":          "searxng",
+                                "gateway_url":      active_searxng_url,
                                 "gateway_source_id": searxng_source_id,
                             }),
                         )
@@ -394,6 +471,25 @@ def run_lead_agent(
             pg_conn.commit()
             time.sleep(0.5)  # polite gap between SearXNG calls
 
+            if query_index == 1 and not followups_generated and search_results_seen:
+                grounding = _extract_search_grounding(search_results_seen)
+                followups = _generate_grounded_followups(
+                    investigation_target,
+                    goal_type,
+                    entity,
+                    lead_type,
+                    lead_context,
+                    grounding,
+                )
+                for followup in followups:
+                    if followup not in queries:
+                        queries.append(followup)
+                followups_generated = True
+                if followups:
+                    print(f"[LeadAgent] Lead #{lead_id}: added {len(followups)} evidence-grounded follow-up queries")
+
+        except SearXNGUnavailable as e:
+            print(f"[LeadAgent] Search unavailable for '{query}'; URLs were not inserted: {e}")
         except Exception as e:
             print(f"[LeadAgent] SearXNG query failed for '{query}': {e}")
 

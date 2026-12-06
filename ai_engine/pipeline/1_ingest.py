@@ -18,7 +18,7 @@ PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from ai_engine.core.searxng_client import request_searxng
+from ai_engine.core.searxng_client import SearXNGUnavailable, get_searxng_urls, request_searxng_rotating
 from ai_engine.core.logger import get_printer
 print = get_printer(1)  # Bright Cyan
 
@@ -248,10 +248,10 @@ def ingest_urls():
 
         # === 1. Dynamic Topic Hunting via SearXNG ===
         # We query the newest, most central entities in our graph and search for them on the live internet.
-        searxng_url = os.getenv("SEARXNG_URL") # e.g. "https://knowledgebenji-searchserver.hf.space"
+        searxng_urls = get_searxng_urls()
         searxng_secret = os.getenv("SEARXNG_SECRET_KEY", "")
         
-        if searxng_url:
+        if searxng_urls:
             print("[+] SearXNG URL detected. Executing Dynamic Topic Hunting...")
             try:
                 import requests
@@ -274,8 +274,8 @@ def ingest_urls():
                 params = build_searxng_params(search_query)
                 headers = create_searxng_headers(searxng_secret)
                 
-                resp = request_searxng(
-                    f"{searxng_url.rstrip('/')}/search",
+                resp, searxng_url = request_searxng_rotating(
+                    searxng_urls,
                     params=params,
                     headers=headers,
                     method="get",
@@ -353,6 +353,8 @@ def ingest_urls():
                                 pass
                 else:
                      print(f"  -> SearXNG request failed: HTTP {resp.status_code}")
+            except SearXNGUnavailable as e:
+                print(f"  -> [SEARCH UNAVAILABLE] No SearXNG endpoint succeeded; dynamic URLs were not inserted: {e}")
             except Exception as e:
                 print(f"  -> [Dynamic Hunt Error]: {e}")
         else:

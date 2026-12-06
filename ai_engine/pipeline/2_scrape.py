@@ -15,6 +15,7 @@ from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeo
 import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')))
 from ai_engine.core.logger import get_printer
+from ai_engine.core.vision_client import vision_auth_headers
 print = get_printer(2)  # Bright Yellow
 
 # Load from ai_engine/.env
@@ -96,7 +97,7 @@ DEAD_END_DOMAINS = {
       # Heavy JS/bot wall via raw fetch
 }
 
-MAX_SCRAPE_RETRIES = 3   # How many times to retry a FAILED URL before giving up
+MAX_SCRAPE_RETRIES = 1   # How many times to retry a FAILED URL before giving up
 
 def fetch_and_extract(url, page):
     """
@@ -245,17 +246,21 @@ def scraper_worker(worker_id):
             phases = [
                 (100, "AND metadata->>'investigation_id' IS NOT NULL"),
             ]
+            _active_inv: int | None = None
             try:
                 with psycopg2.connect(DATABASE_URL) as _inv_check:
                     with _inv_check.cursor() as _inv_cur:
                         _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                        _active_inv = _inv_cur.fetchone()[0]
-            except Exception:
-                _active_inv = 0
+                        active_inv_row = _inv_cur.fetchone()
+                        if active_inv_row is None:
+                            raise RuntimeError("Active investigation count query returned no row.")
+                        _active_inv = active_inv_row[0]
+            except Exception as e:
+                print(f"  [W-{worker_id} WARNING] Could not determine active investigations; skipping background URLs: {e}")
             if _active_inv == 0:
                 phases.append((50, "AND metadata->>'investigation_id' IS NULL"))
             else:
-                print(f"  [W-{worker_id}] Active investigation detected — skipping background URL phase.")
+                print(f"  [W-{worker_id}] Active or unknown investigation state — skipping background URL phase.")
 
             # We need actual transactions for locking
             for __phase, (__limit, __filter_clause) in enumerate(phases):
@@ -346,7 +351,12 @@ def scraper_worker(worker_id):
                                         import requests
                                         # Forward to Vision Server for SigLIP embedding, pHash, and Deepfake score
                                         VISION_URL = os.getenv("VISION_INFERENCE_URL", "http://localhost:7860")
-                                        resp = requests.post(f"{VISION_URL}/embed_media", json={"image_urls": [image_url]}, timeout=10)
+                                        resp = requests.post(
+                                            f"{VISION_URL}/embed_media",
+                                            json={"image_urls": [image_url]},
+                                            headers=vision_auth_headers(),
+                                            timeout=10,
+                                        )
                                         if resp.status_code == 200:
                                             data = resp.json()
                                             embed = data["embeddings"][0]
@@ -449,7 +459,10 @@ def process_scraping_queue():
         cursor = conn.cursor()
         # Check if we have an active investigation lock
         cursor.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv = cursor.fetchone()[0]
+        active_inv_row = cursor.fetchone()
+        if active_inv_row is None:
+            raise RuntimeError("Active investigation count query returned no row.")
+        active_inv = active_inv_row[0]
 
         if active_inv > 0:
             cursor.execute("SELECT COUNT(*) FROM raw_urls WHERE status = 'PENDING_SCRAPE' AND metadata->>'investigation_id' IS NOT NULL;")

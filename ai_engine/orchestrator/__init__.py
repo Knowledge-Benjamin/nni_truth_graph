@@ -31,7 +31,10 @@ if PROJECT_ROOT not in sys.path:
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../.env'))
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-SEARXNG_URL  = os.getenv("SEARXNG_URL", "")
+from ai_engine.core.searxng_client import SearXNGUnavailable, get_searxng_urls, request_searxng_rotating
+
+SEARXNG_URLS = get_searxng_urls()
+SEARXNG_URL  = SEARXNG_URLS[0] if SEARXNG_URLS else ""
 
 from .triage    import triage_target, persist_triage
 from .lead_agent import run_lead_agent
@@ -127,8 +130,8 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
     for q in queries:
         try:
             print(f"[Orchestrator] Running initial query #{queries.index(q)+1}/{len(queries)} for investigation #{investigation_id}: {q}")
-            resp = request_searxng(
-                f"{SEARXNG_URL.rstrip('/')}/search",
+            resp, active_searxng_url = request_searxng_rotating(
+                SEARXNG_URLS,
                 params=build_searxng_params(q),
                 headers=create_searxng_headers(os.getenv("SEARXNG_SECRET_KEY", "")),
                 method="get",
@@ -180,12 +183,15 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                                 "investigation_id": investigation_id,
                                 "osint_query": q,
                                 "gateway": "searxng",
+                                "gateway_url": active_searxng_url,
                                 "gateway_source_id": searxng_source_id,
                             }),
                         )
                     )
             pg_conn.commit()
             time.sleep(0.5)
+        except SearXNGUnavailable as e:
+            print(f"[Orchestrator] Initial query search unavailable; URLs were not inserted: {e}")
         except Exception as e:
             print(f"[Orchestrator] Initial query failed: '{q}': {e}")
 

@@ -18,6 +18,7 @@ import math
 import json
 import requests  # type: ignore[import]
 import psycopg2  # type: ignore[import]
+import threading
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
@@ -40,7 +41,7 @@ if PROJECT_ROOT not in sys.path:
 print("[INIT] Importing core modules (this may block if testing API keys)...")
 from ai_engine.core.epistemic_trust import EpistemicTrustScorer  # type: ignore[import]
 from ai_engine.core.logger import get_printer  # type: ignore[import]
-from ai_engine.core.searxng_client import request_searxng  # type: ignore[import]
+from ai_engine.core.searxng_client import request_searxng_rotating  # type: ignore[import]
 print("[INIT] Importing inference_pool...")
 from ai_engine.core.inference_pool import inference_pool as hf_pool  # type: ignore[import]
 print = get_printer(5)  # Bright Green
@@ -66,6 +67,10 @@ NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 
 from tenacity import retry, wait_exponential, stop_after_attempt, retry_if_exception_type  # type: ignore[import]
 
+
+class Neo4jUnavailable(RuntimeError):
+    """Raised when Stage 5 cannot complete its required Neo4j lookup."""
+
 def embed_text(text: str) -> Optional[list]:
     """Returns a 768-dim embedding via HF Inference API (key-rotating pool)."""
     try:
@@ -77,19 +82,38 @@ def embed_text(text: str) -> Optional[list]:
 print("[INIT] Importing groq_pool...")
 from ai_engine.core.groq_pool import groq_pool  # type: ignore[import]
 
-print("[INIT] Initializing Neo4j Driver globally...")
-neo4j_driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+print("[INIT] Preparing Neo4j driver lifecycle...")
+neo4j_driver = None
+_neo4j_driver_lock = threading.Lock()
+
+
+def _get_neo4j_driver():
+    """Create one thread-safe driver per Stage 5 batch, on demand."""
+    global neo4j_driver
+    with _neo4j_driver_lock:
+        if neo4j_driver is None:
+            neo4j_driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+        return neo4j_driver
+
+
+def _close_neo4j_driver() -> None:
+    """Close the current batch driver and allow the next batch to recreate it."""
+    global neo4j_driver
+    with _neo4j_driver_lock:
+        driver = neo4j_driver
+        neo4j_driver = None
+    if driver is not None:
+        driver.close()
 
 llm_client   = groq_pool
 # Keep resolution concurrency low on HF Spaces to reduce Serper/HF load.
 # Increased from 2 to 10 per request.
-MAX_WORKERS = 6
+MAX_WORKERS = 2
 
 WAYBACK_CDX = os.getenv(
     "WAYBACK_CDX_URL",
     f"{os.getenv('CC_PROXY_BASE', 'https://cc-proxy-qvem3ril2q-uc.a.run.app')}/wayback/cdx/search/cdx"
 )
-SEARXNG_SEARCH_URL = f"{SEARXNG_URL}/search"
 CC_PROXY_BASE = os.getenv("CC_PROXY_BASE", "https://cc-proxy-qvem3ril2q-uc.a.run.app")
 
 _cc_index_url_cache: str | None = None
@@ -153,8 +177,8 @@ def searxng_search(query: str, date_before: Optional[str] = None) -> list[dict]:
     }
     # We rely on Wayback CDX for exact timestamp validation anyway.
     
-    resp = request_searxng(
-        SEARXNG_SEARCH_URL,
+    resp, _active_searxng_url = request_searxng_rotating(
+        None,
         params=payload,
         headers=headers,
         method="post",
@@ -291,7 +315,7 @@ def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embeddin
     result: dict = {"stance": "ORIGINAL", "matched_claim_id": None, "similarity": 0.0, "contradiction_weights": []}
 
     try:
-        with neo4j_driver.session() as session:
+        with _get_neo4j_driver().session() as session:
 
             # ── PRIMARY PATH: Neo4j 5.x vector index ──────────────────────────
             # Requires: CREATE VECTOR INDEX claim_embedding_idx IF NOT EXISTS
@@ -386,6 +410,7 @@ Reply with exactly one word: DUPLICATE, CONTRADICTS, CORROBORATES, or EVOLVES.
 
     except Exception as e:
         print(f"  [NEO4J ERROR] {e}")
+        raise Neo4jUnavailable(f"Neo4j cross-reference failed: {e}") from e
 
     return result
 
@@ -511,8 +536,9 @@ def resolution_worker(worker_id: int):
                     # ── B. Neo4j Cross-Reference ──────────────────────────────
                     neo4j_result = {"stance": "ORIGINAL", "matched_claim_id": None,
                                     "similarity": 0.0, "contradiction_weights": []}
-                    if claim_embed:
-                        neo4j_result = neo4j_cross_reference(subject, predicate, obj, list(claim_embed))  # type: ignore[arg-type]
+                    if not claim_embed:
+                        raise RuntimeError("Embedding unavailable; claim remains queued for retry")
+                    neo4j_result = neo4j_cross_reference(subject, predicate, obj, list(claim_embed))  # type: ignore[arg-type]
 
                     final_stance = neo4j_result["stance"]
 
@@ -625,9 +651,13 @@ def process_resolution_queue():
 
     except KeyboardInterrupt:
         print("Stopping Resolution Engine.")
-        neo4j_driver.close()
     except Exception as e:
         print(f"Fatal error: {e}")
+    finally:
+        try:
+            _close_neo4j_driver()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

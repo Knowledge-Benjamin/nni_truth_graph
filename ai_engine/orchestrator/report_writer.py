@@ -115,6 +115,15 @@ class ChapterSection(BaseModel):
 # Data Fetchers
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _ensure_report_schema(pg_conn) -> None:
+    """Add report fields required by the writer to legacy databases."""
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "ALTER TABLE extracted_claims "
+            "ADD COLUMN IF NOT EXISTS claim_statement TEXT"
+        )
+    pg_conn.commit()
+
 def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
     """Pull all pipeline-completed claims for this investigation."""
     with pg_conn.cursor() as cur:
@@ -122,6 +131,7 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
             SELECT
                 ec.id            AS claim_id,
                 ec.subject,
+                ec.claim_statement,
                 ec.predicate,
                 ec.object_entity,
                 ec.temporal_anchor,
@@ -421,7 +431,9 @@ def _claim_line(c: dict) -> str:
     source_strength = "high" if corroboration >= 3 else "medium" if corroboration == 2 else "low"
     badge = "🥇 " if corroboration >= 3 else "🥈 " if corroboration == 2 else ""
     pred  = str(c.get('predicate') or '').replace('_', ' ').lower()
-    line  = f"{badge}[REF:{c['claim_id']}] {c['subject']} {pred} {c['object_entity']}"
+    statement = str(c.get('claim_statement') or '').strip()
+    fallback_statement = f"{c['subject']} {pred} {c['object_entity']}"
+    line  = f"{badge}[REF:{c['claim_id']}] {statement or fallback_statement}"
     if c.get('temporal_anchor'): line += f" (when: {c['temporal_anchor']})"
     if c.get('spatial_anchor'):  line += f" (where: {c['spatial_anchor']})"
     if c.get('quote_context'):   line += f'\n   > "{str(c["quote_context"])[:200]}"'
@@ -973,6 +985,7 @@ def run_report_tick(
         load_conn = _ensure_pg_connection(load_conn, DATABASE_URL)
 
     try:
+        _ensure_report_schema(load_conn)
         claims  = _fetch_investigation_claims(load_conn, investigation_id)
         leads   = _fetch_investigation_leads(load_conn, investigation_id)
         sources = _fetch_investigation_sources(load_conn, investigation_id)
@@ -1065,14 +1078,23 @@ def run_report_tick(
                 print(f"      [WARN] Chapter '{title}' generated empty content; preserved prior draft.")
 
             final_content = content
-            remaining_claims = [c for c in remaining_claims if str(c.get('claim_id')) not in {str(x.get('claim_id')) for x in existing_claims + new_claims}]
+            processed_claims = existing_claims[:20] + new_claims[:20]
+            remaining_claims = [c for c in remaining_claims if str(c.get('claim_id')) not in {
+                str(x.get('claim_id')) for x in processed_claims
+            }]
             if not new_claims:
                 print(f"      [DONE] Chapter '{title}' exhausted new evidence items after {iterations} iteration(s); moving to next chapter.")
                 break
 
-            chapter_state["relevant_claim_ids"] = list(set(chapter_state.get("relevant_claim_ids", [])) | {str(c.get('claim_id')) for c in new_claims})
-            chapter_state["ignored_claim_ids"] = list(set(chapter_state.get("ignored_claim_ids", [])) | {str(c.get('claim_id')) for c in context_claims})
-            chapter_state["context_claim_ids"] = list(set(chapter_state.get("context_claim_ids", [])) | {str(c.get('claim_id')) for c in context_claims})
+            chapter_state["relevant_claim_ids"] = list(set(chapter_state.get("relevant_claim_ids", [])) | {
+                str(c.get('claim_id')) for c in new_claims[:20]
+            })
+            chapter_state["ignored_claim_ids"] = list(set(chapter_state.get("ignored_claim_ids", [])) | {
+                str(c.get('claim_id')) for c in context_claims[:20]
+            })
+            chapter_state["context_claim_ids"] = list(set(chapter_state.get("context_claim_ids", [])) | {
+                str(c.get('claim_id')) for c in context_claims[:20]
+            })
             _save_chapter_relevance_state(updated_report, key, chapter_state)
 
         if not final_content:

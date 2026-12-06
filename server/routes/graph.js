@@ -926,8 +926,12 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
         await client.query('BEGIN');
 
         const statusMap = {
-            APPROVE: 'GRAPH_COMMITTED', REJECT: 'AUTO_REJECT',
+            APPROVE: 'PROCESSING', REJECT: 'AUTO_REJECT',
             RETRACT: 'RETRACTED'
+        };
+        const stageMap = {
+            APPROVE: 'STAGE_6_DEDUP', REJECT: 'STAGE_HELD_FOR_REVIEW',
+            RETRACT: 'COMPLETE'
         };
         const lifecycleMap = {
             APPROVE: 'ACTIVE', REJECT: 'REJECTED',
@@ -937,10 +941,16 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
         // 1. Update PostgreSQL
         await client.query(`
       UPDATE extracted_claims
-      SET status    = $1,
-          lifecycle = $2
-      WHERE id = $3
-    `, [statusMap[decision], lifecycleMap[decision], claimId]);
+            SET status         = $1,
+                    pipeline_stage = $2,
+                  lifecycle      = $3,
+                  ai_metadata    = CASE
+                      WHEN $1 = 'PROCESSING' THEN
+                          COALESCE(ai_metadata, '{}'::jsonb) || '{"human_review_approved": true}'::jsonb
+                      ELSE ai_metadata
+                  END
+            WHERE id = $4
+        `, [statusMap[decision], stageMap[decision], lifecycleMap[decision], claimId]);
 
         // 2. Insert into the Graph Outbox for Neo4j background processing
         // This ensures the Neo4j write and Postgres state-change succeed or fail as a single atomic unit.

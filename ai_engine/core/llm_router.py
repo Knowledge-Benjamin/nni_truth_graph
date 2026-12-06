@@ -1,15 +1,8 @@
 """
-ai_engine/core/llm_router.py
-────────────────────────────────────────────────────────────────────────────
-Self-Hosted Gemma 2 (Ollama) Router.
+LLM provider router for pipeline LIGHT, HEAVY, and VISION requests.
 
-Routes all LLM requests exclusively to the self-hosted Gemma 2 Ollama
-backend running on Hugging Face Spaces. An Ollama shim translates
-OpenAI-compat .chat.completions.create() calls into Ollama /api/chat
-requests so the rest of the pipeline requires zero changes.
-
-All third-party cloud providers (Google AI Studio, DeepInfra, OpenRouter,
-Groq, GitHub) are weight-zeroed and disabled.
+An enabled Runpod vLLM endpoint takes precedence over the existing local and
+cloud provider modes and exposes the same OpenAI-compatible client interface.
 """
 
 import json
@@ -24,7 +17,7 @@ import instructor
 from dotenv import load_dotenv
 from google.auth import default as google_default
 from google.auth.transport.requests import AuthorizedSession
-from pydantic.fields import PydanticUndefined
+from pydantic_core import PydanticUndefined
 
 # Ensure the ai_engine .env is loaded at import time for any script that imports this module first.
 env_path = os.path.join(os.path.dirname(__file__), '..', '.env')
@@ -35,6 +28,10 @@ load_dotenv(dotenv_path=env_path, override=False)
 AIR_GAPPED_MODE = os.getenv("AIR_GAPPED_MODE", "false").lower() == "true"
 LOCAL_INFERENCE_URL = os.getenv("LOCAL_INFERENCE_URL", "http://localhost:8000/v1")
 EXECUTION_MODE = os.getenv("EXECUTION_MODE", "cloud").strip().lower()
+RUNPOD_LLM_ENABLED = os.getenv("RUNPOD_LLM_ENABLED", "false").strip().lower() == "true"
+RUNPOD_LLM_URL = os.getenv("RUNPOD_LLM_URL", "").rstrip("/")
+RUNPOD_LLM_API_KEY = os.getenv("RUNPOD_LLM_API_KEY", "").strip()
+RUNPOD_MODEL_NAME = os.getenv("RUNPOD_MODEL_NAME", "gemma-4-26B-A4B-it").strip()
 
 # Self-hosted Ollama backend (Hugging Face Spaces)
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "https://bravadoben-gemma-proto-backend.hf.space")
@@ -334,7 +331,9 @@ class _OllamaCompletionsShim:
                 resp.raise_for_status()
                 break
             except _requests.exceptions.HTTPError as e:
-                last_error = RuntimeError(f"[OllamaShim] HTTP {getattr(resp, 'status_code', 'unknown')} from {url}: {e}")
+                response = e.response
+                status_code = response.status_code if response is not None else "unknown"
+                last_error = RuntimeError(f"[OllamaShim] HTTP {status_code} from {url}: {e}")
                 if attempt == 2:
                     raise last_error from e
             except _requests.exceptions.Timeout as e:
@@ -399,6 +398,15 @@ class RoutedClient:
                 api_key="ollama",  # Accepts any non-empty key string for local compat servers
                 timeout=DEFAULT_LLM_TIMEOUT_SECONDS,
                 max_retries=0
+            )
+            self.raw_client = openai_compat  # type: ignore
+            self.client = instructor.from_openai(openai_compat, mode=instructor.Mode.JSON)  # type: ignore[assignment]
+        elif provider_name == "RUNPOD_VLLM":
+            openai_compat = OpenAI(
+                base_url=p_config["base_url"],
+                api_key=api_key,
+                timeout=DEFAULT_LLM_TIMEOUT_SECONDS,
+                max_retries=0,
             )
             self.raw_client = openai_compat  # type: ignore
             self.client = instructor.from_openai(openai_compat, mode=instructor.Mode.JSON)  # type: ignore[assignment]
@@ -1039,7 +1047,12 @@ class MultiProviderRouter:
         # preferring `entity_name`, `query`, `text`, or `name` fields.
         try:
             if isinstance(parsed, dict):
-                iq = parsed.get('initial_queries')
+                normalized_parsed: dict[str, Any] = {}
+                for key, value in parsed.items():
+                    if isinstance(key, str):
+                        normalized_parsed[key] = value
+
+                iq = normalized_parsed.get('initial_queries')
                 if isinstance(iq, list) and iq:
                     need_norm = any(isinstance(x, dict) for x in iq)
                     if need_norm:
@@ -1058,7 +1071,7 @@ class MultiProviderRouter:
                                 new_iq.append(s)
                                 continue
                             new_iq.append(str(item))
-                        parsed['initial_queries'] = new_iq
+                        normalized_parsed['initial_queries'] = new_iq
 
                 # Ensure required top-level fields exist with safe defaults.
                 # For triage, prefer context-derived, non-UNKNOWN defaults so the
@@ -1066,32 +1079,33 @@ class MultiProviderRouter:
                 model_name = getattr(response_model, '__name__', '')
                 target_context = self._extract_target_from_context(fallback_kwargs.get('messages', []))
                 if model_name == 'TriageResult':
-                    if not parsed.get('goal_type') or str(parsed.get('goal_type')).upper() == 'UNKNOWN':
-                        parsed['goal_type'] = 'PROFILING'
-                    if not parsed.get('target_type') or str(parsed.get('target_type')).upper() == 'UNKNOWN':
-                        parsed['target_type'] = 'QUESTION'
-                    if 'canonical_target' not in parsed or not parsed.get('canonical_target'):
-                        parsed['canonical_target'] = target_context.strip().lower() if target_context else ''
-                    if 'rationale' not in parsed or not parsed.get('rationale'):
-                        parsed['rationale'] = (
+                    if not normalized_parsed.get('goal_type') or str(normalized_parsed.get('goal_type')).upper() == 'UNKNOWN':
+                        normalized_parsed['goal_type'] = 'PROFILING'
+                    if not normalized_parsed.get('target_type') or str(normalized_parsed.get('target_type')).upper() == 'UNKNOWN':
+                        normalized_parsed['target_type'] = 'QUESTION'
+                    if 'canonical_target' not in normalized_parsed or not normalized_parsed.get('canonical_target'):
+                        normalized_parsed['canonical_target'] = target_context.strip().lower() if target_context else ''
+                    if 'rationale' not in normalized_parsed or not normalized_parsed.get('rationale'):
+                        normalized_parsed['rationale'] = (
                             f"Triage fallback derived from the provided investigation target '{target_context}'."
                             if target_context else 'Triage fallback generated from the supplied target context.'
                         )
                 else:
-                    if 'goal_type' not in parsed or not parsed.get('goal_type'):
-                        parsed.setdefault('goal_type', 'UNKNOWN')
-                    if 'target_type' not in parsed or not parsed.get('target_type'):
-                        parsed.setdefault('target_type', 'UNKNOWN')
-                    if 'canonical_target' not in parsed:
-                        parsed.setdefault('canonical_target', '')
-                    if 'rationale' not in parsed:
-                        parsed.setdefault('rationale', '')
+                    if 'goal_type' not in normalized_parsed or not normalized_parsed.get('goal_type'):
+                        normalized_parsed.setdefault('goal_type', 'UNKNOWN')
+                    if 'target_type' not in normalized_parsed or not normalized_parsed.get('target_type'):
+                        normalized_parsed.setdefault('target_type', 'UNKNOWN')
+                    if 'canonical_target' not in normalized_parsed:
+                        normalized_parsed.setdefault('canonical_target', '')
+                    if 'rationale' not in normalized_parsed:
+                        normalized_parsed.setdefault('rationale', '')
 
                 # Debugging aid: compact print of the normalized parsed JSON
                 try:
-                    print(f"[LLM Router] Parsed structured JSON (normalized): {json.dumps(parsed, separators=(',',':'))[:1000]}")
+                    print(f"[LLM Router] Parsed structured JSON (normalized): {json.dumps(normalized_parsed, separators=(',',':'))[:1000]}")
                 except Exception:
                     pass
+                parsed = normalized_parsed
         except Exception:
             pass
 
@@ -1181,6 +1195,26 @@ class MultiProviderRouter:
         segmentation by tier. Any key can serve any tier request.
         """
         seen_keys: set[str] = set()
+
+        if RUNPOD_LLM_ENABLED:
+            if not RUNPOD_LLM_URL or not RUNPOD_LLM_API_KEY:
+                raise RuntimeError(
+                    "[LLM Router] RUNPOD_LLM_ENABLED requires RUNPOD_LLM_URL and RUNPOD_LLM_API_KEY."
+                )
+            if not RUNPOD_MODEL_NAME:
+                raise RuntimeError("[LLM Router] RUNPOD_MODEL_NAME must not be empty.")
+            p_config = {
+                "base_url": RUNPOD_LLM_URL,
+                "weight": 100,
+                "model_light": RUNPOD_MODEL_NAME,
+                "model_heavy": RUNPOD_MODEL_NAME,
+                "model_vision": RUNPOD_MODEL_NAME,
+            }
+            self.clients_universal.append(
+                RoutedClient("RUNPOD_VLLM", RUNPOD_LLM_API_KEY, p_config)
+            )
+            print("[LLM Router] Routing all LLM tiers to the configured Runpod vLLM endpoint.")
+            return
 
         if AIR_GAPPED_MODE:
             print("[LLM Router] AIR_GAPPED_MODE ENABLED. Forcing all requests to local vLLM.")
@@ -1312,7 +1346,7 @@ class MultiProviderRouter:
                 # client only when necessary. Otherwise, use the raw OpenAI/Groq
                 # client for plain text generations.
                 if structured_response:
-                    if client_wrapper.provider in {"GOOGLE_AI_STUDIO", "VERTEX_AI", "SELF_HOSTED_OLLAMA"}:
+                    if client_wrapper.provider in {"GOOGLE_AI_STUDIO", "VERTEX_AI", "SELF_HOSTED_OLLAMA", "RUNPOD_VLLM"}:
                         # The local Ollama path and Gemini fallback both work better with a
                         # plain-text JSON response that we parse locally instead of the
                         # instructor wrapper, which is prone to timeouts and schema issues.
@@ -1361,8 +1395,8 @@ class MultiProviderRouter:
                 
             except (GroqRateLimitError, OpenAIRateLimitError, NotFoundError, InternalServerError) as e:
                 reason = f"provider failure: {type(e).__name__} {str(e)[:200]}"
-                if client_wrapper.provider == "SELF_HOSTED_OLLAMA" and _is_transient_local_network_error(e):
-                    print(f"[LLM Router] Transient local provider issue from {client_wrapper.provider}; retrying without disabling provider: {e}")
+                if client_wrapper.provider in {"SELF_HOSTED_OLLAMA", "RUNPOD_VLLM"} and _is_transient_local_network_error(e):
+                    print(f"[LLM Router] Transient inference provider issue from {client_wrapper.provider}; retrying without disabling provider: {e}")
                     client_wrapper.cooldown_until = time.time() + 5
                 else:
                     client_wrapper.disable(reason)
@@ -1372,18 +1406,20 @@ class MultiProviderRouter:
                 err_type = str(type(e)).lower()
                 reason = f"error: {type(e).__name__} {str(e)[:200]}"
 
-                if client_wrapper.provider == "SELF_HOSTED_OLLAMA" and any(x in err_str for x in ["timeout", "timed out", "connection", "temporarily unavailable", "retry", "failed_attempts", "validation", "json", "parse"]):
+                if client_wrapper.provider == "RUNPOD_VLLM" and any(x in err_str for x in ["timeout", "timed out", "connection", "temporarily unavailable", "retry"]):
+                    print(f"[LLM Router] Transient Runpod issue; retrying without disabling provider: {e}")
+                    client_wrapper.cooldown_until = time.time() + 5
+                elif client_wrapper.provider == "SELF_HOSTED_OLLAMA" and any(x in err_str for x in ["timeout", "timed out", "connection", "temporarily unavailable", "retry", "failed_attempts", "validation", "json", "parse"]):
                     print(f"[LLM Router] Local provider fallback issue from {client_wrapper.provider}; returning safe fallback instead of disabling provider: {e}")
                     client_wrapper.cooldown_until = time.time() + 5
-                    if "response_model" in kwargs and kwargs.get("response_model") is not None:
+                    response_model = kwargs.get("response_model")
+                    if response_model is not None:
                         try:
-                            response_model = kwargs["response_model"]
                             return self._build_safe_model_instance(response_model, {})
                         except Exception:
-                            try:
+                            if callable(response_model):
                                 return response_model()
-                            except Exception:
-                                return {}
+                            return {}
                     return {}
                 elif any(x in err_str for x in ["429", "too many requests", "timeout", "500", "404", "401", "400", "unauthorized", "bad request"]):
                     client_wrapper.disable(reason)

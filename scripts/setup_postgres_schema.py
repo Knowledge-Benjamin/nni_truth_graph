@@ -98,6 +98,7 @@ def setup_postgres_schema():
                 
                 -- Atomic structure
                 subject TEXT NOT NULL,
+                claim_statement TEXT NOT NULL,
                 predicate TEXT NOT NULL,
                 object_entity TEXT NOT NULL,
                 

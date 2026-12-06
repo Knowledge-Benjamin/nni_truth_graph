@@ -122,23 +122,24 @@ def _repair_graph_duplicates(session) -> dict[str, int]:
 
         for duplicate_id in duplicate_ids:
             try:
-                result = session.run("""
+                session.run("""
+                    MATCH (canonical:Claim {id: $canonical_id})
+                    MATCH (dup:Claim {id: $duplicate_id})
+                    MATCH (source)-[incoming]->(dup)
+                    WHERE canonical <> dup AND source <> canonical
+                    MERGE (source)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(canonical)
+                """, canonical_id=canonical_id, duplicate_id=duplicate_id)
+                session.run("""
+                    MATCH (canonical:Claim {id: $canonical_id})
+                    MATCH (dup:Claim {id: $duplicate_id})
+                    MATCH (dup)-[outgoing]->(target)
+                    WHERE canonical <> dup AND target <> canonical
+                    MERGE (canonical)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(target)
+                """, canonical_id=canonical_id, duplicate_id=duplicate_id)
+                session.run("""
                     MATCH (canonical:Claim {id: $canonical_id})
                     MATCH (dup:Claim {id: $duplicate_id})
                     WHERE canonical <> dup
-                    WITH canonical, dup
-                    OPTIONAL MATCH (dup)-[incoming]->(source)
-                    WHERE source <> canonical
-                    WITH canonical, dup, collect(incoming) AS incoming_rels
-                    OPTIONAL MATCH (target)<-[outgoing]-(dup)
-                    WHERE target <> canonical
-                    WITH canonical, dup, incoming_rels, collect(outgoing) AS outgoing_rels
-                    FOREACH (rel IN incoming_rels |
-                        CREATE (canonical)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(rel.endNode)
-                    )
-                    FOREACH (rel IN outgoing_rels |
-                        CREATE (rel.startNode)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(canonical)
-                    )
                     SET dup.is_current = false,
                         dup.lifecycle = COALESCE(dup.lifecycle, 'MERGED'),
                         dup.valid_until = datetime(),
@@ -168,7 +169,7 @@ neo4j_driver = GraphDatabase.driver(
     NEO4J_URI or "",
     auth=(NEO4J_USER or "", NEO4J_PASSWORD or "")
 )
-MAX_WORKERS  = 6
+MAX_WORKERS  = 4
 
 # ── Entity Disambiguator — shared across all worker threads ──────────────────
 _disambiguator = get_disambiguator(
@@ -791,6 +792,24 @@ def process_mutation_queue():
           "Starting Stage 8: Neo4j Graph Mutation Engine (Single Pass)")
 
     try:
+        conn = psycopg2.connect(DATABASE_URL)
+        conn.autocommit = True
+        cur = conn.cursor()
+        cur.execute("""
+            UPDATE extracted_claims
+            SET pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
+            WHERE pipeline_stage = 'STAGE_8_MUTATION_IN_PROGRESS'
+              AND status IN ('AUTO_APPROVE', 'PROCESSING', 'FAILED_MUTATION')
+        """)
+        recovered = cur.rowcount
+        cur.close()
+        conn.close()
+        if recovered:
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Requeued {recovered} interrupted mutation claim(s).")
+    except Exception as exc:
+        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Mutation recovery failed: {exc}")
+
+    try:
         with neo4j_driver.session() as session:
             repair_stats = _repair_graph_duplicates(session)
             if repair_stats and any(repair_stats.values()):
@@ -815,14 +834,14 @@ def process_mutation_queue():
                 SELECT COUNT(*) FROM extracted_claims ec
                 JOIN raw_articles ra ON ec.article_id = ra.id
                 JOIN raw_urls ru ON ra.url_id = ru.id
-                WHERE ec.pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
+                                WHERE ec.pipeline_stage IN ('STAGE_8_MUTATION_QUEUE', 'STAGE_8_MUTATION_IN_PROGRESS')
                   AND ec.status IN ('AUTO_APPROVE', 'PROCESSING')
                   AND ru.metadata->>'investigation_id' IS NOT NULL;
             """)
         else:
             cur.execute("""
                 SELECT COUNT(*) FROM extracted_claims
-                WHERE pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
+                                WHERE pipeline_stage IN ('STAGE_8_MUTATION_QUEUE', 'STAGE_8_MUTATION_IN_PROGRESS')
                   AND status IN ('AUTO_APPROVE', 'PROCESSING');
             """)
         row = cur.fetchone()

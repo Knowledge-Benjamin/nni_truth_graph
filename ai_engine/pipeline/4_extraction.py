@@ -17,6 +17,7 @@ from ai_engine.core.epistemic_trust import EpistemicTrustScorer  # type: ignore
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine/.env'))
 
 from ai_engine.core.logger import get_printer  # type: ignore
+from ai_engine.core.vision_client import vision_auth_headers  # type: ignore
 print = get_printer(4)  # Bright Magenta
 
 # Force the 70B environment key check
@@ -34,6 +35,7 @@ MAX_WORKERS = 1
 
 class AtomicClaim(BaseModel):
     subject: str = Field(description="The normalized main entity. MUST be a proper noun, specific event name, or core concept (e.g., 'Donald Trump', 'Knowledge', 'World War II'). Do NOT use descriptive statements. Max 3-5 words. MUST resolve all pronouns (anaphoric resolution) e.g., 'He' -> 'John Smith'.")
+    claim_statement: str = Field(description="A complete, standalone sentence stating the entire fact. Resolve every pronoun and include the relevant object, circumstances, time, place, actors, and reason or subject of the action when the article provides them. A reader must understand this sentence without reading the article. Never write vague fragments such as 'Ali had suspicions.'")
     predicate: str = Field(description="The action or relationship. Use a strict standardized ontology (e.g., IS_A, REPORTED, INCREASED, DECREASED, LAUNCHED, DISCOVERED, GOT_PHD).")
     object_entity: Optional[str] = Field(None, description="The target entity, concept, or value of the predicate. MUST be a standalone noun, entity name, or specific value. Do NOT use descriptive statements.")
     temporal_anchor: Optional[str] = Field(None, description="When does this claim apply according to the text? e.g., '2026-02-24', 'Future', 'Ongoing', 'In the 1990s', '27th Feb 2025'.")
@@ -184,7 +186,7 @@ You are a world-class Knowledge Graph extraction engine for the Living Truth Gra
 Your task is to comprehensively analyze the following article and extract standalone, verifiable facts as atomic claims.
 
 STRICT CONSTRAINTS (CRITICAL):
-1. Stand-alone facts: Each claim MUST make perfect sense out of context.
+1. Stand-alone facts: Each `claim_statement` MUST make perfect sense out of context and must be a complete sentence, not a fragment or shorthand SPO label.
 2. Strict Entity Normalization (Nouns Only): `subject` and `object_entity` MUST be pure names or nouns (e.g., 'Donald Trump', 'MIT University', 'Knowledge'). Do NOT extract full sentences or descriptive statements. Max 3-5 words.
 3. Pronoun resolution (Anaphoric): You MUST completely replace "he", "she", "it", "they", "the company" with the actual normalized entity name from the text.
 4. Predicate Ontology: Standardize relationships. (e.g., OWNED_BY, ACQUIRED, STATED, DEVELOPED, GOT_PHD).
@@ -192,6 +194,7 @@ STRICT CONSTRAINTS (CRITICAL):
 6. Verifiability constraint: Only extract claims that can be objectively proven true or false.
 7. Contradiction Pre-computation: Capture nuance that might contradict other facts.
 8. Epistemic Domain: Categorize the claim into its NOMA magisterium ('EMPIRICAL', 'THEOLOGICAL', 'PHILOSOPHICAL', 'LEXICAL'). Most news is 'EMPIRICAL'.
+9. Self-contained claim statements: Write a complete sentence in `claim_statement`. Include the specific thing acted on or suspected, relevant time and place, and the reason, source attribution, or circumstances when stated in the article. If the article does not provide enough context to make a claim standalone, do not extract it. `subject`, `predicate`, and `object_entity` remain normalized graph fields; `claim_statement` is the human-readable, fully contextual fact.
 
 FORMATTING INSTRUCTION:
 You are a JSON-only API. Output ONLY a valid JSON object. No conversational text, no markdown code blocks (do not wrap in ```json), no preambles.
@@ -201,6 +204,7 @@ Your output must EXACTLY match this structure:
   "claims": [
     {{
       "subject": "Entity Name",
+    "claim_statement": "Moses Ali was appointed Minister of Finance in Uganda in 1971.",
       "predicate": "ACTION_VERB",
       "object_entity": "Target Entity",
       "temporal_anchor": "Time or Date",
@@ -275,6 +279,26 @@ def load_extraction_json(raw_text: Optional[str]):
             return ast.literal_eval(raw_text_python)
 
 
+VAGUE_CLAIM_TERMS = {
+    "suspicions", "concerns", "issues", "problems", "matters", "things",
+    "allegations", "claims", "support", "opposition", "involvement",
+}
+
+
+def is_self_contained_claim(claim: AtomicClaim) -> bool:
+    """Reject empty, fragmentary, or context-dependent claim statements."""
+    statement = re.sub(r"\s+", " ", str(getattr(claim, "claim_statement", "") or "")).strip()
+    if len(statement) < 20 or len(statement.split()) < 4:
+        return False
+    if statement[-1] not in ".!?":
+        return False
+    if re.match(r"^(he|she|it|they|this|that|these|those|the man|the woman|the company)\b", statement, re.I):
+        return False
+    object_text = str(claim.object_entity or "").strip().lower()
+    predicate_text = str(claim.predicate or "").strip().lower().replace("_", " ")
+    if object_text in VAGUE_CLAIM_TERMS and any(term in predicate_text for term in ("have", "had", "express", "raise", "face")):
+        return False
+    return True
 def verify_cross_modal(claim_text: str, article_id: int, cursor) -> tuple[float | None, float | None]:
     """Calculates Cosine Similarity + Returns Model Synthetic Probability if Hero Image exists."""
     try:
@@ -287,7 +311,12 @@ def verify_cross_modal(claim_text: str, article_id: int, cursor) -> tuple[float 
             
         import requests
         VISION_URL = os.getenv("VISION_INFERENCE_URL", "http://localhost:7860")
-        resp = requests.post(f"{VISION_URL}/embed_text", json={"texts": [claim_text]}, timeout=5)
+        resp = requests.post(
+            f"{VISION_URL}/embed_text",
+            json={"texts": [claim_text]},
+            headers=vision_auth_headers(),
+            timeout=5,
+        )
         if resp.status_code == 200:
             text_embed = resp.json()["embeddings"][0]
             
@@ -498,8 +527,10 @@ def extraction_worker(worker_id):
                                     clean_subj = str(claim.subject or "")[:70]
                                     clean_pred = str(claim.predicate or "")[:70]
                                     clean_obj = str(claim.object_entity or "")[:70]
+                                    claim_statement = str(claim.claim_statement or "").strip()[:1000]
 
-                                    if not clean_subj or not clean_pred or not clean_obj:
+                                    if not clean_subj or not clean_pred or not clean_obj or not is_self_contained_claim(claim):
+                                        print(f"      -> [SKIP] Rejected non-self-contained claim: {claim_statement[:120]}")
                                         continue
 
                                     claim_str = f"{clean_subj} {clean_pred} {clean_obj}"
@@ -554,7 +585,7 @@ def extraction_worker(worker_id):
                                     try:
                                         cursor.execute("""
                                             INSERT INTO extracted_claims (
-                                                article_id, subject, predicate, object_entity,
+                                                article_id, subject, claim_statement, predicate, object_entity,
                                                 temporal_anchor, spatial_anchor, is_verifiable, quote_context,
                                                 extraction_confidence, epistemic_score, status, pipeline_stage,
                                                 model_version, prompt_version, ai_metadata, investigation_id
@@ -563,7 +594,7 @@ def extraction_worker(worker_id):
                                             ON CONFLICT (article_id, subject, predicate, object_entity) DO NOTHING
                                             RETURNING id
                                         """, (
-                                            article_id, clean_subj, clean_pred, clean_obj,
+                                                article_id, clean_subj, claim_statement, clean_pred, clean_obj,
                                             str(claim.temporal_anchor or "")[:255],
                                             str(claim.spatial_anchor or "")[:255], bool(claim.is_verifiable), str(claim.quote_context or ""),
                                             float(claim.extraction_confidence or 0.5), preliminary_score,
@@ -681,6 +712,7 @@ def process_extraction_queue():
         _conn.autocommit = True
         _cur = _conn.cursor()
         _cur.execute("ALTER TABLE raw_articles ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0;")
+        _cur.execute("ALTER TABLE extracted_claims ADD COLUMN IF NOT EXISTS claim_statement TEXT;")
         _cur.execute("""
             CREATE TABLE IF NOT EXISTS article_extraction_progress (
                 article_id INTEGER PRIMARY KEY REFERENCES raw_articles(id) ON DELETE CASCADE,

@@ -15,6 +15,7 @@ from groq import Groq
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')))
 from ai_engine.core.logger import get_printer
+from ai_engine.core.vision_client import vision_auth_headers
 from ai_engine.core.llm_router import llm_pool
 
 print = get_printer(1)  # Bright Cyan
@@ -203,7 +204,12 @@ def process_video():
                         try:
                             # Forward frames to VisionInferenceServer
                             VISION_URL = os.getenv("VISION_INFERENCE_URL", "http://localhost:7860")
-                            resp = requests.post(f"{VISION_URL}/embed_media", json={"image_base64": frames_b64}, timeout=25)
+                            resp = requests.post(
+                                f"{VISION_URL}/embed_media",
+                                json={"image_base64": frames_b64},
+                                headers=vision_auth_headers(),
+                                timeout=25,
+                            )
                             
                             if resp.status_code == 200:
                                 data = resp.json()
