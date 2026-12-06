@@ -13,13 +13,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY all-inference/requirements-vision.txt /app/requirements-vision.txt
-RUN python -m pip install --no-cache-dir -r /app/requirements-vision.txt
+RUN python3 -m pip install --no-cache-dir -r /app/requirements-vision.txt
 
 COPY VisionInferenceServer/main.py /app/vision_main.py
 COPY all-inference/serve.py /app/serve.py
 
-RUN python -c "import cv2, filetype, imagehash, torch, transformers, vllm; print('Inference image dependencies OK')"
+RUN python3 -c "import cv2, filetype, imagehash, torch, transformers, vllm; print('Inference image dependencies OK')"
 
 EXPOSE 8000 7860
 
-ENTRYPOINT ["python", "/app/serve.py"]
+ENTRYPOINT ["python3", "/app/serve.py"]
