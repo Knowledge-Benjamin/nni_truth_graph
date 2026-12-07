@@ -28,6 +28,10 @@ class FakeCursor:
                 "context": "",
                 "search_attempts": self.connection.attempt_number - 1,
             }
+        if "INSERT INTO investigation_searches" in self.query:
+            return (701,)
+        if "UPDATE investigation_searches" in self.query:
+            return (701,)
         return None
 
 
@@ -42,6 +46,9 @@ class FakeConnection:
 
     def commit(self):
         self.commits += 1
+
+    def rollback(self):
+        pass
 
 
 def _configure_empty_search(monkeypatch):
@@ -81,6 +88,12 @@ def test_zero_url_search_requeues_lead_with_backoff(monkeypatch):
     processed, connection = _run_empty_search(monkeypatch, attempt_number=1)
 
     assert processed is True
+    completed_search = next(
+        (query, params)
+        for query, params in connection.executed
+        if "UPDATE investigation_searches" in query
+    )
+    assert completed_search[1][:4] == ("COMPLETED", 0, 0, 0)
     retry_update = next(
         (query, params)
         for query, params in connection.executed
@@ -99,3 +112,30 @@ def test_zero_url_search_exhaustion_marks_lead_terminal(monkeypatch):
         if "SET status = 'IRRELEVANT'" in query
     )
     assert "next_search_at = NULL" in terminal_update
+
+
+def test_failed_search_is_recorded_in_the_evidence_ledger(monkeypatch):
+    _configure_empty_search(monkeypatch)
+
+    def fail_search(*_, **__):
+        raise lead_agent.SearXNGUnavailable("offline")
+
+    monkeypatch.setattr(lead_agent, "request_searxng_rotating", fail_search)
+    connection = FakeConnection(attempt_number=1)
+
+    processed = lead_agent.run_lead_agent(
+        investigation_id=20,
+        investigation_target="Jose Chameleone",
+        goal_type="PROFILING",
+        searxng_url="https://search.example",
+        pg_conn=connection,
+        searxng_source_id=1,
+    )
+
+    failed_search = next(
+        params for query, params in connection.executed
+        if "UPDATE investigation_searches" in query
+    )
+    assert processed is True
+    assert failed_search[0] == "FAILED"
+    assert "SearXNG unavailable: offline" in failed_search[4]

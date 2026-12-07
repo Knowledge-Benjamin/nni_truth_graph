@@ -36,9 +36,17 @@ MAX_WORKERS = 1
 
 class AtomicClaim(BaseModel):
     subject: str = Field(description="The normalized main entity. MUST be a proper noun, specific event name, or core concept (e.g., 'Donald Trump', 'Knowledge', 'World War II'). Do NOT use descriptive statements. Max 3-5 words. MUST resolve all pronouns (anaphoric resolution) e.g., 'He' -> 'John Smith'.")
+    subject_entity_type: str = Field(
+        default="UNKNOWN",
+        description="Type of the subject: PERSON, ORGANIZATION, PLACE, CONCEPT, OTHER, or UNKNOWN.",
+    )
     claim_statement: str = Field(description="A complete, standalone sentence stating the entire fact. Resolve every pronoun and include the relevant object, circumstances, time, place, actors, and reason or subject of the action when the article provides them. A reader must understand this sentence without reading the article. Never write vague fragments such as 'Ali had suspicions.'")
     predicate: str = Field(description="The action or relationship. Use a strict standardized ontology (e.g., IS_A, REPORTED, INCREASED, DECREASED, LAUNCHED, DISCOVERED, GOT_PHD).")
     object_entity: Optional[str] = Field(None, description="The target entity, concept, or value of the predicate. MUST be a standalone noun, entity name, or specific value. Do NOT use descriptive statements.")
+    object_entity_type: str = Field(
+        default="UNKNOWN",
+        description="Type of object_entity: PERSON, ORGANIZATION, PLACE, CONCEPT, OTHER, or UNKNOWN.",
+    )
     temporal_anchor: Optional[str] = Field(None, description="When does this claim apply according to the text? e.g., '2026-02-24', 'Future', 'Ongoing', 'In the 1990s', '27th Feb 2025'.")
     spatial_anchor: Optional[str] = Field(None, description="Where did this event or fact take place? e.g., 'Mexico', 'MIT University in Mexico', 'New York City'. Leave empty if not applicable.")
     is_verifiable: bool = Field(description="True if this claim can be objectively proven true or false. False if it is subjective opinion or unprovable.")
@@ -186,9 +194,10 @@ STRICT CONSTRAINTS (CRITICAL):
 4. Predicate Ontology: Standardize relationships. (e.g., OWNED_BY, ACQUIRED, STATED, DEVELOPED, GOT_PHD).
 5. Temporal & Spatial Anchors: Pinpoint the temporal context if mentioned (When: "27th Feb 2025") and the spatial context (Where: "Mexico" or "MIT University").
 6. Verifiability constraint: Only extract claims that can be objectively proven true or false.
-7. Contradiction Pre-computation: Capture nuance that might contradict other facts.
-8. Epistemic Domain: Categorize the claim into its NOMA magisterium ('EMPIRICAL', 'THEOLOGICAL', 'PHILOSOPHICAL', 'LEXICAL'). Most news is 'EMPIRICAL'.
-9. Self-contained claim statements: Write a complete sentence in `claim_statement`. Include the specific thing acted on or suspected, relevant time and place, and the reason, source attribution, or circumstances when stated in the article. If the article does not provide enough context to make a claim standalone, do not extract it. `subject`, `predicate`, and `object_entity` remain normalized graph fields; `claim_statement` is the human-readable, fully contextual fact.
+7. Entity safety: Classify each subject and object as PERSON, ORGANIZATION, PLACE, CONCEPT, OTHER, or UNKNOWN. Use UNKNOWN rather than guessing.
+8. Contradiction Pre-computation: Capture nuance that might contradict other facts.
+9. Epistemic Domain: Categorize the claim into its NOMA magisterium ('EMPIRICAL', 'THEOLOGICAL', 'PHILOSOPHICAL', 'LEXICAL'). Most news is 'EMPIRICAL'.
+10. Self-contained claim statements: Write a complete sentence in `claim_statement`. Include the specific thing acted on or suspected, relevant time and place, and the reason, source attribution, or circumstances when stated in the article. If the article does not provide enough context to make a claim standalone, do not extract it. `subject`, `predicate`, and `object_entity` remain normalized graph fields; `claim_statement` is the human-readable, fully contextual fact.
 
 FORMATTING INSTRUCTION:
 You are a JSON-only API. Output ONLY a valid JSON object. No conversational text, no markdown code blocks (do not wrap in ```json), no preambles.
@@ -198,9 +207,11 @@ Your output must EXACTLY match this structure:
   "claims": [
     {{
       "subject": "Entity Name",
+      "subject_entity_type": "PERSON",
     "claim_statement": "Moses Ali was appointed Minister of Finance in Uganda in 1971.",
       "predicate": "ACTION_VERB",
       "object_entity": "Target Entity",
+      "object_entity_type": "ORGANIZATION",
       "temporal_anchor": "Time or Date",
       "spatial_anchor": "Location",
       "is_verifiable": true,
@@ -559,7 +570,9 @@ def extraction_worker(worker_id):
                                         "cross_modal_similarity": cross_modal_sim,
                                         "synthetic_probability": synth_prob,
                                         "is_verifiable": claim.is_verifiable,
-                                        "epistemic_domain": getattr(claim, "epistemic_domain", "EMPIRICAL")
+                                        "epistemic_domain": getattr(claim, "epistemic_domain", "EMPIRICAL"),
+                                        "subject_entity_type": claim.subject_entity_type,
+                                        "object_entity_type": claim.object_entity_type,
                                     })
 
                                     THREAT_KEYWORDS = ["explosion", "strike", "kidnapping", "breach", "fire", "attack", "casualty", "riot", "terror", "lockdown"]

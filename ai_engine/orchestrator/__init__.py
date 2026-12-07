@@ -39,6 +39,8 @@ SEARXNG_URL  = SEARXNG_URLS[0] if SEARXNG_URLS else ""
 from .triage    import triage_target, persist_triage, ensure_primary_target_lead
 from .lead_agent import run_lead_agent
 from .harvester  import run_harvester
+from .evidence_assessment import refresh_investigation_assessment
+from .investigation_ledger import finish_search, register_search
 from .terminator import check_termination, complete_investigation
 from .report_writer import run_report_tick, _ensure_pg_connection
 from ai_engine.core.license_manager import validate_license
@@ -128,6 +130,13 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
     print(f"[Orchestrator] Triage initial queries for investigation #{investigation_id}: {queries}")
 
     for q in queries:
+        search_id = register_search(
+            pg_conn,
+            investigation_id,
+            None,
+            q,
+            "searxng",
+        )
         try:
             print(f"[Orchestrator] Running initial query #{queries.index(q)+1}/{len(queries)} for investigation #{investigation_id}: {q}")
             resp, active_searxng_url = request_searxng_rotating(
@@ -139,7 +148,7 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                 retries=2,
             )
             if resp.status_code != 200:
-                continue
+                raise RuntimeError(f"SearXNG returned HTTP {resp.status_code}")
             results = []
             if not resp.headers.get("Content-Type", "").startswith("text/html"):
                 payload = resp.json()
@@ -161,10 +170,18 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
             if results:
                 print(f"[Orchestrator] SearXNG URLs for query '{q}' (investigation #{investigation_id}): {[r.get('url', '') for r in results if isinstance(r, dict) and r.get('url')]}")
 
+            query_url_count = sum(
+                1 for result in results
+                if isinstance(result, dict) and isinstance(result.get("url"), str)
+                and result["url"].strip()
+            )
+            attached_url_count = 0
             with pg_conn.cursor() as cur:
                 for r in results:
+                    if not isinstance(r, dict):
+                        continue
                     url = r.get("url", "")
-                    if not url:
+                    if not isinstance(url, str) or not url.strip():
                         continue
                     source_id = resolve_source_for_url(
                         cur,
@@ -179,6 +196,7 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                         INSERT INTO raw_urls (source_id, url, metadata, status)
                         VALUES (%s, %s, %s, 'PENDING_SCRAPE')
                         ON CONFLICT (url) DO NOTHING
+                        RETURNING id
                         """,
                         (
                             source_id, url,
@@ -191,12 +209,43 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                             }),
                         )
                     )
+                    if cur.fetchone() is not None:
+                        attached_url_count += 1
+                    else:
+                        cur.execute(
+                            "SELECT metadata ->> 'investigation_id' FROM raw_urls WHERE url = %s",
+                            (url,),
+                        )
+                        existing = cur.fetchone()
+                        if existing and existing[0] == str(investigation_id):
+                            attached_url_count += 1
             pg_conn.commit()
-            time.sleep(0.5)
         except SearXNGUnavailable as e:
+            pg_conn.rollback()
             print(f"[Orchestrator] Initial query search unavailable; URLs were not inserted: {e}")
+            finish_search(
+                pg_conn, search_id, status="FAILED",
+                error=f"SearXNG unavailable: {e}",
+            )
+            continue
         except Exception as e:
+            pg_conn.rollback()
             print(f"[Orchestrator] Initial query failed: '{q}': {e}")
+            finish_search(
+                pg_conn, search_id, status="FAILED",
+                error=f"{type(e).__name__}: {e}",
+            )
+            continue
+
+        finish_search(
+            pg_conn,
+            search_id,
+            status="COMPLETED",
+            result_count=len(results),
+            url_count=query_url_count,
+            attached_url_count=attached_url_count,
+        )
+        time.sleep(0.5)
 
 
 def run_orchestrator_tick(neo4j_driver=None) -> None:
@@ -335,6 +384,32 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
             except Exception as e:
                 _checkpoint_investigation_state(pg_conn, inv_id, findings, phase="harvest_failed", extra={"error": str(e)})
                 print(f"[Orchestrator] Harvester failed for #{inv_id}: {e}")
+
+            try:
+                assessment = refresh_investigation_assessment(pg_conn, inv_id)
+                _checkpoint_investigation_state(
+                    pg_conn,
+                    inv_id,
+                    findings,
+                    phase="evidence_assessment",
+                    extra={
+                        "evidence_assessment_summary": {
+                            "strength": assessment["strength"],
+                            "hard_anchor_path_count": assessment["hard_anchor_path_count"],
+                            "soft_anchor_path_count": assessment["soft_anchor_path_count"],
+                            "computed_at": assessment["computed_at"],
+                        }
+                    },
+                )
+            except Exception as e:
+                _checkpoint_investigation_state(
+                    pg_conn,
+                    inv_id,
+                    findings,
+                    phase="evidence_assessment_failed",
+                    extra={"evidence_assessment_error": str(e)},
+                )
+                print(f"[Orchestrator] Evidence assessment failed for #{inv_id}: {e}")
 
             # ── Step 2b: Incrementally update the living investigation report ─────
             report_conn = None

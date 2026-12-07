@@ -432,6 +432,50 @@ async function runMigrations() {
 
         // Additive pipeline migrations shared with the Python stage bootstraps.
         await client.query(`
+            ALTER TABLE sources
+                ADD COLUMN IF NOT EXISTS source_type VARCHAR(32) NOT NULL DEFAULT 'UNKNOWN',
+                ADD COLUMN IF NOT EXISTS anchor_type VARCHAR(32) NOT NULL DEFAULT 'NONE',
+                ADD COLUMN IF NOT EXISTS source_origin_key TEXT,
+                ADD COLUMN IF NOT EXISTS classification_reviewed BOOLEAN NOT NULL DEFAULT FALSE;
+            CREATE INDEX IF NOT EXISTS idx_sources_origin_key
+                ON sources (source_origin_key);
+            CREATE TABLE IF NOT EXISTS investigation_searches (
+                id BIGSERIAL PRIMARY KEY,
+                investigation_id INTEGER NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                lead_id INTEGER REFERENCES investigation_leads(id) ON DELETE SET NULL,
+                query TEXT NOT NULL,
+                query_fingerprint CHAR(64) NOT NULL,
+                provider TEXT NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'RUNNING'
+                    CHECK (status IN ('RUNNING', 'COMPLETED', 'FAILED')),
+                started_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP WITH TIME ZONE,
+                result_count INTEGER CHECK (result_count IS NULL OR result_count >= 0),
+                url_count INTEGER CHECK (url_count IS NULL OR url_count >= 0),
+                attached_url_count INTEGER CHECK (
+                    attached_url_count IS NULL OR attached_url_count >= 0
+                ),
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_investigation_searches_timeline
+                ON investigation_searches (investigation_id, started_at);
+            CREATE TABLE IF NOT EXISTS investigation_predictions (
+                id BIGSERIAL PRIMARY KEY,
+                investigation_id INTEGER NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                prediction TEXT NOT NULL,
+                verification_plan TEXT NOT NULL,
+                fingerprint CHAR(64) NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'REGISTERED'
+                    CHECK (status IN ('REGISTERED', 'CONFIRMED', 'REFUTED', 'INCONCLUSIVE')),
+                registered_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                checked_at TIMESTAMP WITH TIME ZONE,
+                outcome_notes TEXT,
+                verification_search_id BIGINT REFERENCES investigation_searches(id) ON DELETE SET NULL,
+                UNIQUE (investigation_id, fingerprint),
+                CHECK (checked_at IS NULL OR checked_at >= registered_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_investigation_predictions_status
+                ON investigation_predictions (investigation_id, status, registered_at);
             ALTER TABLE raw_urls
                 ADD COLUMN IF NOT EXISTS archive_url TEXT;
             ALTER TABLE extracted_claims
@@ -450,6 +494,7 @@ async function runMigrations() {
                 ADD COLUMN IF NOT EXISTS is_verifiable BOOLEAN,
                 ADD COLUMN IF NOT EXISTS article_incorporated BOOLEAN DEFAULT FALSE,
                 ADD COLUMN IF NOT EXISTS enrichment_target_neo4j_id TEXT,
+                ADD COLUMN IF NOT EXISTS ai_metadata JSONB,
                 ADD COLUMN IF NOT EXISTS investigation_id INTEGER REFERENCES investigations(id) ON DELETE CASCADE;
             ALTER TABLE claim_provenance
                 ADD COLUMN IF NOT EXISTS internet_original_date TIMESTAMP WITH TIME ZONE,
@@ -460,6 +505,10 @@ async function runMigrations() {
                 ON claim_provenance (claim_id);
             CREATE INDEX IF NOT EXISTS idx_raw_articles_sha256
                 ON raw_articles (content_sha256);
+            CREATE INDEX IF NOT EXISTS idx_claims_subject_lower
+                ON extracted_claims (LOWER(subject));
+            CREATE INDEX IF NOT EXISTS idx_claims_object_lower
+                ON extracted_claims (LOWER(object_entity));
         `);
 
         await client.query(`

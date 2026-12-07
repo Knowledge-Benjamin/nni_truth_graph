@@ -848,6 +848,9 @@ router.get('/human-review', requireAdmin, async (req, res) => {
                ec.temporal_anchor, ec.extraction_confidence,
                ec.epistemic_score, ec.lifecycle,
                ec.valid_from, ec.valid_until,
+               ec.ai_metadata->>'subject_entity_type' AS subject_entity_type,
+               ec.ai_metadata->>'object_entity_type' AS object_entity_type,
+               ec.ai_metadata->>'human_review_reason' AS human_review_reason,
                ra.title AS article_title, ru.url AS article_url,
                s.name AS source_name, s.epistemic_trust_score,
                cp.neo4j_stance, cp.internet_original_source

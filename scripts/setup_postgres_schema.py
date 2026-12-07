@@ -65,6 +65,45 @@ def setup_postgres_schema():
             CREATE INDEX IF NOT EXISTS idx_inv_leads_lookup
             ON investigation_leads (investigation_id, status, priority DESC);
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS investigation_searches (
+                id BIGSERIAL PRIMARY KEY,
+                investigation_id INTEGER NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                lead_id INTEGER REFERENCES investigation_leads(id) ON DELETE SET NULL,
+                query TEXT NOT NULL,
+                query_fingerprint CHAR(64) NOT NULL,
+                provider TEXT NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'RUNNING'
+                    CHECK (status IN ('RUNNING', 'COMPLETED', 'FAILED')),
+                started_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP WITH TIME ZONE,
+                result_count INTEGER CHECK (result_count IS NULL OR result_count >= 0),
+                url_count INTEGER CHECK (url_count IS NULL OR url_count >= 0),
+                attached_url_count INTEGER CHECK (
+                    attached_url_count IS NULL OR attached_url_count >= 0
+                ),
+                error TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_investigation_searches_timeline
+                ON investigation_searches (investigation_id, started_at);
+            CREATE TABLE IF NOT EXISTS investigation_predictions (
+                id BIGSERIAL PRIMARY KEY,
+                investigation_id INTEGER NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                prediction TEXT NOT NULL,
+                verification_plan TEXT NOT NULL,
+                fingerprint CHAR(64) NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'REGISTERED'
+                    CHECK (status IN ('REGISTERED', 'CONFIRMED', 'REFUTED', 'INCONCLUSIVE')),
+                registered_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                checked_at TIMESTAMP WITH TIME ZONE,
+                outcome_notes TEXT,
+                verification_search_id BIGINT REFERENCES investigation_searches(id) ON DELETE SET NULL,
+                UNIQUE (investigation_id, fingerprint),
+                CHECK (checked_at IS NULL OR checked_at >= registered_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_investigation_predictions_status
+                ON investigation_predictions (investigation_id, status, registered_at);
+        """)
         
         # 1. sources (Dynamic Trust Tracking)
         cursor.execute("""
@@ -81,6 +120,15 @@ def setup_postgres_schema():
                 feed_modified TEXT,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
+        """)
+        cursor.execute("""
+            ALTER TABLE sources
+                ADD COLUMN IF NOT EXISTS source_type VARCHAR(32) NOT NULL DEFAULT 'UNKNOWN',
+                ADD COLUMN IF NOT EXISTS anchor_type VARCHAR(32) NOT NULL DEFAULT 'NONE',
+                ADD COLUMN IF NOT EXISTS source_origin_key TEXT,
+                ADD COLUMN IF NOT EXISTS classification_reviewed BOOLEAN NOT NULL DEFAULT FALSE;
+            CREATE INDEX IF NOT EXISTS idx_sources_origin_key
+                ON sources (source_origin_key);
         """)
         print("- Created sources table")
 
@@ -190,7 +238,8 @@ def setup_postgres_schema():
         cursor.execute("""
             ALTER TABLE extracted_claims
                 ADD COLUMN IF NOT EXISTS resolution_started_at TIMESTAMP WITH TIME ZONE,
-                ADD COLUMN IF NOT EXISTS last_revalidated_at TIMESTAMP WITH TIME ZONE;
+                ADD COLUMN IF NOT EXISTS last_revalidated_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS ai_metadata JSONB;
         """)
         print("- Created extracted_claims table")
         
@@ -200,6 +249,10 @@ def setup_postgres_schema():
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_claims_spo ON extracted_claims(spo_fingerprint);
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_claims_subject_lower ON extracted_claims (LOWER(subject));
+            CREATE INDEX IF NOT EXISTS idx_claims_object_lower ON extracted_claims (LOWER(object_entity));
         """)
 
         # 4. claim_provenance (Neo4j cross-reference tracking)

@@ -1,6 +1,25 @@
 import React, { useMemo } from 'react';
 import { BookOpen, ExternalLink, AlertTriangle, Clock, ArrowDown } from 'lucide-react';
 
+const getReferenceKey = (ref) => (
+    ref.uuid || ref.claim_id || ref.claim_uuid || ref.id || ref._id || ref.source_id
+);
+
+const getReferenceDomId = (ref, index) => {
+    const key = getReferenceKey(ref);
+    return `ref-${encodeURIComponent(String(key || index + 1))}`;
+};
+
+const getSafeHttpUrl = (value) => {
+    if (!value) return '';
+    try {
+        const url = new URL(value);
+        return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+    } catch {
+        return '';
+    }
+};
+
 /**
  * ArticleRenderer
  *
@@ -20,7 +39,7 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
                 </div>
                 <p style={{ fontSize: '14px', fontWeight: 500, margin: '0 0 8px 0' }}>Generating article…</p>
                 <p style={{ fontSize: '12px', textAlign: 'center', maxWidth: '320px', margin: 0 }}>
-                    Our AI is synthesizing verified facts and source excerpts. Check back soon.
+                    The report is being assembled from available claims and source records. Check back soon.
                 </p>
             </div>
         );
@@ -48,15 +67,20 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
     const isLegacyString = typeof article === 'string';
 
     // References either come from top-level or from _references key inside article
-    const refs = references
-        || (isSectioned && Array.isArray(article._references) ? article._references : []);
+    const refs = Array.isArray(references) && references.length > 0
+        ? references
+        : (isSectioned && Array.isArray(article._references) ? article._references : []);
 
     const refMap = useMemo(() => {
         const map = {};
         refs.forEach((ref, index) => {
-            const refKey = ref.uuid || ref.claim_id || ref.claim_uuid || ref.id || ref._id || ref.source_id;
+            const refKey = getReferenceKey(ref);
             if (refKey) {
-                map[String(refKey)] = { ...ref, displayIndex: index + 1 };
+                map[String(refKey)] = {
+                    ...ref,
+                    displayIndex: index + 1,
+                    domId: getReferenceDomId(ref, index),
+                };
             }
         });
         return map;
@@ -65,8 +89,15 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
     // ── Inline text renderer (entity links + [REF:uuid] citations) ─────────────
     const renderInline = (text, keyPrefix) => {
         if (!text) return null;
-        const parts = text.split(/(\[\[.*?\]\]|\[(?:REF|ref):[a-zA-Z0-9\-_]+\])/g);
+        const parts = text.split(/(\[\[.*?\]\]|\[(?:REF|ref):[a-zA-Z0-9\-_]+\]|\*\*.*?\*\*)/g);
         return parts.map((part, i) => {
+            if (part.startsWith('**') && part.endsWith('**')) {
+                return (
+                    <strong key={`${keyPrefix}-b${i}`}>
+                        {renderInline(part.slice(2, -2), `${keyPrefix}-b${i}`)}
+                    </strong>
+                );
+            }
             if (part.startsWith('[[') && part.endsWith(']]')) {
                 const entityName = part.slice(2, -2);
                 return (
@@ -89,21 +120,33 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
             if (citationMatch) {
                 const refKey = citationMatch[1];
                 const refInfo = refMap[refKey];
-                if (!refInfo) return null;
-                const targetUrl = refInfo.source_url || refInfo.original_url || `#ref-${refKey}`;
-                const isExternal = /^https?:\/\//i.test(targetUrl);
+                if (!refInfo) {
+                    return (
+                        <span
+                            key={`${keyPrefix}-missing-ref${i}`}
+                            title="This citation has no matching source record."
+                            style={{ color: 'var(--color-amber)', fontWeight: 700 }}
+                        >
+                            {part}
+                        </span>
+                    );
+                }
+                const externalUrl = getSafeHttpUrl(refInfo.source_url || refInfo.original_url);
+                const targetUrl = externalUrl || `#${refInfo.domId}`;
+                const isExternal = Boolean(externalUrl);
                 return (
                     <sup key={`${keyPrefix}-r${i}`} style={{ marginLeft: '2px' }}>
                         <a
                             href={targetUrl}
                             target={isExternal ? '_blank' : undefined}
                             rel={isExternal ? 'noopener noreferrer' : undefined}
+                            aria-label={`Source reference ${refInfo.displayIndex}: ${refInfo.source_name || refInfo.source || refKey}`}
                             title={`Source: ${refInfo.source_name || refInfo.source || refKey}`}
                             style={{
                                 display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-                                width: '16px', height: '16px', borderRadius: '50%',
+                                width: '18px', height: '18px', borderRadius: '50%',
                                 background: 'rgba(255,255,255,0.1)', color: 'var(--color-blue-light)',
-                                fontSize: '10px', fontWeight: 700, textDecoration: 'none'
+                                fontSize: '11px', fontWeight: 700, textDecoration: 'none'
                             }}
                         >
                             {refInfo.displayIndex}
@@ -133,7 +176,7 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
         return (
             <div key={`${keyPrefix}-diagram`} style={{ margin: '20px 0 22px', background: 'rgba(15,23,42,0.72)', border: '1px solid rgba(148,163,184,0.18)', borderRadius: '12px', padding: '14px 12px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px', color: '#93c5fd', fontSize: '11px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em' }}>
-                    <ArrowDown size={12} /> Relationship chain
+                    <ArrowDown size={12} /> Reported relationship chain
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
                     {nodes.map((node, idx) => (
@@ -169,36 +212,86 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
     // ── Paragraph renderer for a block of plain text ───────────────────────────
     const renderParagraphs = (text, sectionKey) => {
         if (!text) return null;
-        return text.split('\n').map((para, pIdx) => {
-            const line = para.trim();
-            if (!line) return null;
+        const blocks = [];
+        let listType = null;
+        let listItems = [];
 
-            if (line.startsWith('## ')) {
-                const h = line.replace('## ', '').trim();
+        const flushList = () => {
+            if (!listType || listItems.length === 0) return;
+            const List = listType;
+            blocks.push(
+                <List
+                    key={`${sectionKey}-list-${blocks.length}`}
+                    style={{ margin: '0 0 16px', paddingLeft: 24, color: '#cbd5e1', lineHeight: 1.75, fontSize: 15 }}
+                >
+                    {listItems}
+                </List>
+            );
+            listType = null;
+            listItems = [];
+        };
+
+        text.split(/\r?\n/).forEach((para, pIdx) => {
+            const line = para.trim();
+            if (!line) {
+                flushList();
+                return;
+            }
+
+            const headingMatch = /^(#{2,3})\s+(.+)$/.exec(line);
+            if (headingMatch) {
+                flushList();
+                const Heading = headingMatch[1].length === 2 ? 'h4' : 'h5';
+                const h = headingMatch[2].trim();
                 const isControversy = h.toLowerCase() === 'controversies';
-                return (
+                blocks.push(
                     <div key={`${sectionKey}-h${pIdx}`} style={{ marginTop: 24, marginBottom: 12, display: 'flex', alignItems: 'center', gap: 8, borderBottom: '1px solid var(--border-subtle)', paddingBottom: 8 }}>
                         {isControversy && <AlertTriangle size={18} color="var(--color-amber)" />}
-                        <h3 style={{ fontSize: 16, fontWeight: 600, color: isControversy ? 'var(--color-amber)' : '#e2e8f0', margin: 0 }}>{h}</h3>
+                        <Heading style={{ fontSize: 16, fontWeight: 600, color: isControversy ? 'var(--color-amber)' : '#e2e8f0', margin: 0 }}>
+                            {renderInline(h, `${sectionKey}-h${pIdx}`)}
+                        </Heading>
                     </div>
                 );
+                return;
             }
 
             if (/^(GRAPH|RELATIONSHIP_MAP|DIAGRAM)\s*:/i.test(line)) {
-                return renderRelationshipMap(line, `${sectionKey}-graph-${pIdx}`);
+                flushList();
+                blocks.push(renderRelationshipMap(line, `${sectionKey}-graph-${pIdx}`));
+                return;
             }
 
-            return (
-                <p key={`${sectionKey}-p${pIdx}`} style={{ marginBottom: 14, color: '#cbd5e1', lineHeight: 1.75, fontSize: 14 }}>
+            const unorderedMatch = /^[-*]\s+(.+)$/.exec(line);
+            const orderedMatch = /^\d+[.)]\s+(.+)$/.exec(line);
+            if (unorderedMatch || orderedMatch) {
+                const nextListType = orderedMatch ? 'ol' : 'ul';
+                if (listType && listType !== nextListType) flushList();
+                listType = nextListType;
+                const itemText = (orderedMatch || unorderedMatch)[1];
+                listItems.push(
+                    <li key={`${sectionKey}-li${pIdx}`} style={{ paddingLeft: 4, marginBottom: 6 }}>
+                        {renderInline(itemText, `${sectionKey}-li${pIdx}`)}
+                    </li>
+                );
+                return;
+            }
+
+            flushList();
+            blocks.push(
+                <p key={`${sectionKey}-p${pIdx}`} style={{ marginBottom: 16, color: '#cbd5e1', lineHeight: 1.75, fontSize: 15 }}>
                     {renderInline(line, `${sectionKey}-p${pIdx}`)}
                 </p>
             );
         });
+        flushList();
+        return blocks;
     };
 
     // ── Sectioned format renderer ──────────────────────────────────────────────
     const renderSectioned = () => {
-        const sections = Object.entries(article).filter(([key]) => key !== '_references');
+        const sections = Object.entries(article)
+            .filter(([key, section]) => !key.startsWith('_') && section && typeof section.content === 'string')
+            .sort(([, a], [, b]) => (a.order ?? 999) - (b.order ?? 999));
         return sections.map(([title, section], idx) => {
             const isControversy = title.toLowerCase() === 'controversies';
             const updatedDate = section.last_updated
@@ -206,12 +299,12 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
                 : null;
 
             return (
-                <div key={`section-${idx}`} style={{ marginBottom: 32 }}>
+                <section key={`section-${title}`} style={{ marginBottom: 36 }}>
                     {/* Section heading */}
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--border-subtle)', paddingBottom: 8, marginBottom: 14 }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                             {isControversy && <AlertTriangle size={16} color="var(--color-amber)" />}
-                            <h3 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: isControversy ? 'var(--color-amber)' : '#e2e8f0' }}>
+                            <h3 style={{ margin: 0, fontSize: 18, fontWeight: 650, color: isControversy ? 'var(--color-amber)' : '#e2e8f0' }}>
                                 {title}
                             </h3>
                         </div>
@@ -223,7 +316,7 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
                     </div>
                     {/* Section content */}
                     {renderParagraphs(section.content, `s${idx}`)}
-                </div>
+                </section>
             );
         });
     };
@@ -239,9 +332,9 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
                 <h3 style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 16, marginTop: 0 }}>
                     References
                 </h3>
-                <ol style={{ paddingLeft: 20, margin: 0, color: 'var(--text-muted)', fontSize: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <ol style={{ paddingLeft: 20, margin: 0, color: 'var(--text-muted)', fontSize: 13, lineHeight: 1.5, display: 'flex', flexDirection: 'column', gap: 12 }}>
                     {refs.map((ref, i) => (
-                        <li key={ref.uuid || i} id={`ref-${ref.uuid}`} style={{ paddingLeft: 8, scrollMarginTop: 80 }}>
+                        <li key={getReferenceKey(ref) || i} id={getReferenceDomId(ref, i)} style={{ paddingLeft: 8, scrollMarginTop: 80 }}>
                             <div>
                                 <span style={{ fontWeight: 500, color: '#cbd5e1' }}>{ref.source_name || ref.source || 'Source'}</span>
                                 {ref.publish_date && ` · ${ref.publish_date.split('T')[0]}`}
@@ -253,9 +346,9 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
                             </div>
                             <div style={{ marginTop: 4, paddingLeft: 16, borderLeft: '2px solid rgba(255,255,255,0.05)', display: 'flex', flexDirection: 'column', gap: 4 }}>
                                 {ref.article_title && <div style={{ fontStyle: 'italic', color: 'var(--text-secondary)' }}>"{ref.article_title}"</div>}
-                                {ref.source_url && (
-                                    <a href={ref.source_url} target="_blank" rel="noopener noreferrer"
-                                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-blue-light)', textDecoration: 'none', fontSize: 11 }}>
+                                {getSafeHttpUrl(ref.source_url || ref.original_url) && (
+                                    <a href={getSafeHttpUrl(ref.source_url || ref.original_url)} target="_blank" rel="noopener noreferrer"
+                                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--color-blue-light)', textDecoration: 'underline', textUnderlineOffset: 2, fontSize: 12 }}>
                                         <span>Original Source</span><ExternalLink size={10} />
                                     </a>
                                 )}
@@ -268,7 +361,7 @@ export default function ArticleRenderer({ articleObj, onEntityClick }) {
     };
 
     return (
-        <div style={{ paddingBottom: 32 }}>
+        <div style={{ maxWidth: 1040, margin: '0 auto', paddingBottom: 32, fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif' }}>
             {isSectioned ? renderSectioned() : isLegacyString ? renderLegacy() : null}
             {renderReferences()}
         </div>

@@ -27,6 +27,7 @@ if PROJECT_ROOT not in sys.path:
 
 from ai_engine.core.searxng_client import SearXNGUnavailable, request_searxng_rotating
 from ai_engine.core.source_utils import resolve_source_for_url
+from .investigation_ledger import finish_search, register_search
 
 SEARXNG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 MAX_SEARCH_ATTEMPTS = 5
@@ -434,6 +435,13 @@ def run_lead_agent(
     while query_index < len(queries) and query_index < 6:
         query = queries[query_index]
         query_index += 1
+        search_id = register_search(
+            pg_conn,
+            investigation_id,
+            lead_id,
+            query,
+            "searxng",
+        )
         try:
             resp, active_searxng_url = request_searxng_rotating(
                 None,
@@ -444,8 +452,7 @@ def run_lead_agent(
                 retries=2,
             )
             if resp.status_code != 200:
-                search_failures.append(f"HTTP {resp.status_code}")
-                continue
+                raise RuntimeError(f"SearXNG returned HTTP {resp.status_code}")
 
             results = []
             if not resp.headers.get("Content-Type", "").startswith("text/html"):
@@ -469,13 +476,20 @@ def run_lead_agent(
                     results = [{"url": url} for url in fallback_urls]
 
             search_results_seen.extend(r for r in results if isinstance(r, dict))
+            query_url_count = sum(
+                1 for result in results
+                if isinstance(result, dict) and isinstance(result.get("url"), str)
+                and result["url"].strip()
+            )
+            query_inserted = 0
+            query_already_attached = 0
 
             with pg_conn.cursor() as cur:
                 for r in results:
                     if not isinstance(r, dict):
                         continue
                     url = r.get("url", "")
-                    if not url:
+                    if not isinstance(url, str) or not url.strip():
                         continue
                     source_id = resolve_source_for_url(
                         cur,
@@ -491,6 +505,7 @@ def run_lead_agent(
                             (source_id, url, metadata, status)
                         VALUES (%s, %s, %s, 'PENDING_SCRAPE')
                         ON CONFLICT (url) DO NOTHING
+                        RETURNING id
                         """,
                         (
                             source_id,
@@ -508,6 +523,7 @@ def run_lead_agent(
                     )
                     if cur.fetchone() is not None:
                         injected += 1
+                        query_inserted += 1
                     else:
                         cur.execute(
                             "SELECT metadata ->> 'investigation_id' FROM raw_urls WHERE url = %s",
@@ -516,8 +532,8 @@ def run_lead_agent(
                         existing = cur.fetchone()
                         if existing and existing[0] == str(investigation_id):
                             already_attached += 1
+                            query_already_attached += 1
             pg_conn.commit()
-            time.sleep(0.5)  # polite gap between SearXNG calls
 
             if query_index == 1 and not followups_generated and search_results_seen:
                 grounding = _extract_search_grounding(search_results_seen)
@@ -537,11 +553,33 @@ def run_lead_agent(
                     print(f"[LeadAgent] Lead #{lead_id}: added {len(followups)} evidence-grounded follow-up queries")
 
         except SearXNGUnavailable as e:
+            pg_conn.rollback()
             print(f"[LeadAgent] Search unavailable for '{query}'; URLs were not inserted: {e}")
             search_failures.append("SearXNG unavailable")
+            finish_search(
+                pg_conn, search_id, status="FAILED",
+                error=f"SearXNG unavailable: {e}",
+            )
+            continue
         except Exception as e:
+            pg_conn.rollback()
             print(f"[LeadAgent] SearXNG query failed for '{query}': {e}")
             search_failures.append(type(e).__name__)
+            finish_search(
+                pg_conn, search_id, status="FAILED",
+                error=f"{type(e).__name__}: {e}",
+            )
+            continue
+
+        finish_search(
+            pg_conn,
+            search_id,
+            status="COMPLETED",
+            result_count=len(results),
+            url_count=query_url_count,
+            attached_url_count=query_inserted + query_already_attached,
+        )
+        time.sleep(0.5)  # polite gap between SearXNG calls
 
     attached_url_count = injected + already_attached
     with pg_conn.cursor() as cur:

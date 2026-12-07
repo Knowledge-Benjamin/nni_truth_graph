@@ -43,13 +43,19 @@ function Investigations() {
     const [leadsLoading, setLeadsLoading] = useState(false);
 
     // Tabs
-    const [activeTab, setActiveTab] = useState('overview'); // overview | report | graph
+    const [activeTab, setActiveTab] = useState('overview'); // overview | report | evidence | graph
     const [graphElements, setGraphElements] = useState([]);
     const [graphLoading, setGraphLoading] = useState(false);
     const [graphQuery, setGraphQuery] = useState('');
     const [graphError, setGraphError] = useState('');
     const [showDownloadOptions, setShowDownloadOptions] = useState(false);
     const cyRef = useRef(null);
+    const [evidenceLedger, setEvidenceLedger] = useState({ searches: [], predictions: [] });
+    const [evidenceSources, setEvidenceSources] = useState([]);
+    const [evidenceError, setEvidenceError] = useState('');
+    const [evidenceLoading, setEvidenceLoading] = useState(false);
+    const [sourceDrafts, setSourceDrafts] = useState({});
+    const [verificationDrafts, setVerificationDrafts] = useState({});
 
     // New investigation form state
     const [target, setTarget] = useState('');
@@ -110,6 +116,12 @@ function Investigations() {
         }
     }, [activeTab, selectedInvestigation?.target]);
 
+    useEffect(() => {
+        if (activeTab === 'evidence' && selectedInvId) {
+            fetchEvidence(selectedInvId);
+        }
+    }, [activeTab, selectedInvId]);
+
     const fetchGraph = async (targetEntity) => {
         if (!targetEntity) return;
         setGraphLoading(true);
@@ -142,6 +154,52 @@ function Investigations() {
             console.error(err);
         } finally {
             setLeadsLoading(false);
+        }
+    };
+
+    const fetchEvidence = async (id) => {
+        setEvidenceLoading(true);
+        setEvidenceError('');
+        try {
+            const [ledger, sources] = await Promise.all([
+                api.getInvestigationEvidenceLedger(id),
+                api.getInvestigationSources(id),
+            ]);
+            setEvidenceLedger(ledger);
+            setEvidenceSources(sources);
+        } catch (err) {
+            setEvidenceError(err.message || 'Unable to load evidence ledger');
+        } finally {
+            setEvidenceLoading(false);
+        }
+    };
+
+    const saveSourceClassification = async (source) => {
+        const draft = sourceDrafts[source.id] || {};
+        try {
+            const updated = await api.classifyInvestigationSource(source.id, {
+                source_type: draft.source_type ?? source.source_type,
+                anchor_type: draft.anchor_type ?? source.anchor_type,
+                source_origin_key: draft.source_origin_key ?? source.source_origin_key ?? null,
+            });
+            setEvidenceSources(current => current.map(item => item.id === updated.id ? updated : item));
+            setEvidenceError('');
+        } catch (err) {
+            setEvidenceError(err.message || 'Unable to save source classification');
+        }
+    };
+
+    const verifyPrediction = async (prediction) => {
+        const draft = verificationDrafts[prediction.id] || {};
+        try {
+            await api.verifyInvestigationPrediction(selectedInvId, prediction.id, {
+                verification_search_id: draft.verification_search_id,
+                status: draft.status || 'INCONCLUSIVE',
+                outcome_notes: draft.outcome_notes || '',
+            });
+            await fetchEvidence(selectedInvId);
+        } catch (err) {
+            setEvidenceError(err.message || 'Unable to verify prediction');
         }
     };
 
@@ -204,46 +262,105 @@ function Investigations() {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
 
+    const safeHttpUrl = (value) => {
+        try {
+            const url = new URL(value);
+            return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : '';
+        } catch {
+            return '';
+        }
+    };
+
+    const renderPrintInline = (value, includeReferences, referenceIds) => escapeHtml(value)
+        .replace(/\[\[(.*?)\]\]/g, '$1')
+        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+        .replace(/\[(?:REF|ref):([a-zA-Z0-9\-_]+)\]/g, (_match, id) => {
+            const escapedId = escapeHtml(id);
+            return includeReferences && referenceIds.has(String(id))
+                ? `<a class="citation" href="#ref-${encodeURIComponent(id)}">[${escapedId}]</a>`
+                : `<sup class="citation">[${escapedId}]</sup>`;
+        });
+
     const renderReportHtmlForPrint = (report, includeReferences = false) => {
         if (!report || typeof report !== 'object') return '';
         const chapterEntries = Object.entries(report)
             .filter(([key]) => !key.startsWith('_'))
             .sort(([, a], [, b]) => (a?.order ?? 999) - (b?.order ?? 999));
+        const refs = Array.isArray(report._references) ? report._references : [];
+        const referenceIds = new Set(refs.map(ref => String(ref?.claim_id || ref?.uuid || ref?.id || '')));
 
         const docSections = chapterEntries.map(([key, chapter]) => {
             const content = chapter?.content || chapter?.text || chapter?.body || '';
             const title = chapter?.title || key;
-            const blocks = (content || '')
-                .split('\n')
-                .map((line) => line.trim())
-                .filter(Boolean)
-                .map((line) => {
-                    const graphMatch = /^(GRAPH|RELATIONSHIP_MAP|DIAGRAM)\s*:\s*(.+)$/i.exec(line);
-                    if (graphMatch) {
-                        const nodes = graphMatch[2]
-                            .split(/\s*(?:\|\s*|\s*↓\s*|\s*->\s*|\s*→\s*)\s*/)
-                            .map(node => node.trim())
-                            .filter(Boolean);
-                        const chainHtml = nodes.map((node, idx) => {
-                            const cell = `<div class="graph-node">${escapeHtml(node)}</div>`;
-                            const arrow = idx < nodes.length - 1 ? '<div class="graph-arrow">↓</div>' : '';
-                            return `${cell}${arrow}`;
-                        }).join('');
-                        return `<div class="graph-block">${chainHtml}</div>`;
-                    }
-                    return `<p>${escapeHtml(line)}</p>`;
-                })
-                .join('');
+            let listType = null;
+            let listItems = [];
+            const blocks = [];
+            const flushList = () => {
+                if (!listType || listItems.length === 0) return;
+                blocks.push(`<${listType}>${listItems.join('')}</${listType}>`);
+                listType = null;
+                listItems = [];
+            };
 
-            return `<section class="chapter"><h2>${escapeHtml(title)}</h2>${blocks}</section>`;
+            (content || '').split(/\r?\n/).forEach((rawLine) => {
+                const line = rawLine.trim();
+                if (!line) {
+                    flushList();
+                    return;
+                }
+
+                const graphMatch = /^(GRAPH|RELATIONSHIP_MAP|DIAGRAM)\s*:\s*(.+)$/i.exec(line);
+                if (graphMatch) {
+                    flushList();
+                    const nodes = graphMatch[2]
+                        .split(/\s*(?:\|\s*|\s*↓\s*|\s*->\s*|\s*→\s*)\s*/)
+                        .map(node => node.trim())
+                        .filter(Boolean);
+                    const chainHtml = nodes.map((node, idx) => {
+                        const cell = `<div class="graph-node">${renderPrintInline(node, includeReferences, referenceIds)}</div>`;
+                        const arrow = idx < nodes.length - 1 ? '<div class="graph-arrow" aria-hidden="true">↓</div>' : '';
+                        return `${cell}${arrow}`;
+                    }).join('');
+                    blocks.push(`<figure class="graph-block"><figcaption>Reported relationship chain</figcaption>${chainHtml}</figure>`);
+                    return;
+                }
+
+                const headingMatch = /^(#{2,3})\s+(.+)$/.exec(line);
+                if (headingMatch) {
+                    flushList();
+                    const headingTag = headingMatch[1].length === 2 ? 'h3' : 'h4';
+                    blocks.push(`<${headingTag}>${renderPrintInline(headingMatch[2], includeReferences, referenceIds)}</${headingTag}>`);
+                    return;
+                }
+
+                const unorderedMatch = /^[-*]\s+(.+)$/.exec(line);
+                const orderedMatch = /^\d+[.)]\s+(.+)$/.exec(line);
+                if (unorderedMatch || orderedMatch) {
+                    const nextListType = orderedMatch ? 'ol' : 'ul';
+                    if (listType && listType !== nextListType) flushList();
+                    listType = nextListType;
+                    listItems.push(`<li>${renderPrintInline((orderedMatch || unorderedMatch)[1], includeReferences, referenceIds)}</li>`);
+                    return;
+                }
+
+                flushList();
+                blocks.push(`<p>${renderPrintInline(line, includeReferences, referenceIds)}</p>`);
+            });
+            flushList();
+
+            return `<section class="chapter"><h2>${escapeHtml(title)}</h2>${blocks.join('')}</section>`;
         }).join('');
 
-        const refs = Array.isArray(report._references) ? report._references : [];
         const refsHtml = includeReferences && refs.length > 0
-            ? `<section class="references"><h2>References</h2><ol>${refs.map((ref, idx) => `<li><strong>${escapeHtml(ref.source_name || ref.source || ref.original_source || 'Source')}</strong>${ref.publish_date ? ` · ${escapeHtml(ref.publish_date.split('T')[0])}` : ''}${ref.stance === 'CONTRADICTS' ? ' <span class="warn">CONTRADICTED</span>' : ''}<br />${escapeHtml(ref.article_title || '')}${ref.source_url ? `<br /><a href="${escapeHtml(ref.source_url)}">${escapeHtml(ref.source_url)}</a>` : ''}</li>`).join('')}</ol></section>`
+            ? `<section class="references"><h2>References</h2><ol>${refs.map((ref, idx) => {
+                const claimId = ref?.claim_id || ref?.uuid || ref?.id || idx + 1;
+                const referenceDomId = encodeURIComponent(String(claimId));
+                const sourceUrl = safeHttpUrl(ref?.source_url || ref?.original_url);
+                return `<li id="ref-${escapeHtml(referenceDomId)}"><strong>[${escapeHtml(claimId)}] ${escapeHtml(ref.source_name || ref.source || ref.original_source || 'Source')}</strong>${ref.publish_date ? ` · ${escapeHtml(String(ref.publish_date).split('T')[0])}` : ''}${ref.stance === 'CONTRADICTS' ? ' <span class="warn">CONTRADICTED</span>' : ''}<br />${escapeHtml(ref.article_title || '')}${sourceUrl ? `<br /><a href="${escapeHtml(sourceUrl)}">${escapeHtml(sourceUrl)}</a>` : ''}</li>`;
+            }).join('')}</ol></section>`
             : '';
 
-        return `<h1>Investigation Dossier</h1><div class="meta">Investigation ID: #${selectedInvestigation?.id || 'unknown'}<br />Target: ${selectedInvestigation?.target || 'Unknown'}</div>${docSections}${refsHtml}`;
+        return `<h1>Investigation Dossier</h1><div class="meta">Investigation ID: #${escapeHtml(selectedInvestigation?.id || 'unknown')}<br />Target: ${escapeHtml(selectedInvestigation?.target || 'Unknown')}</div>${docSections}${refsHtml}`;
     };
 
     const performDownloadReport = (includeReferences = false) => {
@@ -260,21 +377,26 @@ function Investigations() {
     <meta charset="utf-8" />
     <title>Investigation Report</title>
     <style>
-      body { font-family: Arial, sans-serif; color: #111; line-height: 1.5; margin: 24px; }
-      h1, h2, h3 { color: #0f172a; }
-      h1 { font-size: 24px; margin-bottom: 8px; }
-      h2 { font-size: 16px; margin-top: 24px; margin-bottom: 8px; }
-      p { margin: 0 0 10px; }
-      .meta { color: #475569; margin-bottom: 16px; }
-      .chapter { page-break-inside: avoid; margin-bottom: 18px; }
+      body { max-width: 46rem; font: 11pt/1.6 Georgia, "Times New Roman", serif; color: #111827; margin: 32px auto; }
+      h1, h2, h3, h4 { color: #0f172a; font-family: Arial, sans-serif; break-after: avoid; }
+      h1 { font-size: 24pt; margin-bottom: 8pt; }
+      h2 { font-size: 16pt; margin-top: 24pt; margin-bottom: 8pt; }
+      h3 { font-size: 13pt; margin-top: 18pt; }
+      p { margin: 0 0 10pt; }
+      .meta { color: #334155; margin-bottom: 18pt; font-family: Arial, sans-serif; }
+      .chapter { margin-bottom: 20pt; }
+      .chapter h2 { border-bottom: 1px solid #cbd5e1; padding-bottom: 5pt; }
       .graph-block { display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 12px 0 18px; }
+      .graph-block figcaption { font: 700 9pt Arial, sans-serif; color: #334155; text-transform: uppercase; }
       .graph-node { min-width: 180px; max-width: 420px; width: 100%; padding: 9px 12px; border-radius: 10px; background: #eaf2ff; border: 1px solid #93c5fd; color: #0f172a; text-align: center; font-size: 13px; font-weight: 600; }
-      .graph-arrow { color: #2563eb; font-size: 16px; line-height: 1; }
-      .warn { color: #b45309; font-weight: 700; }
-      a { color: #2563eb; }
-      ol { padding-left: 20px; }
-      li { margin-bottom: 8px; }
-      @media print { body { margin: 18mm; } }
+      .graph-arrow { color: #1d4ed8; font-size: 16px; line-height: 1; }
+      .warn { color: #92400e; font-weight: 700; }
+      .citation { font: 700 8pt Arial, sans-serif; color: #1d4ed8; }
+      a { color: #1d4ed8; overflow-wrap: anywhere; }
+      ol, ul { padding-left: 22px; margin-top: 0; margin-bottom: 12pt; }
+      li { margin-bottom: 5pt; }
+      .references li { break-inside: avoid; margin-bottom: 10pt; }
+      @media print { body { max-width: none; margin: 18mm; } }
     </style>
   </head>
   <body>
@@ -563,6 +685,12 @@ function Investigations() {
                                 <BookOpen size={16} /> Live Report
                             </button>
                             <button
+                                onClick={() => setActiveTab('evidence')}
+                                style={{ padding: '12px 16px', background: 'transparent', border: 'none', color: activeTab === 'evidence' ? '#3b82f6' : '#94a3b8', borderBottom: activeTab === 'evidence' ? '2px solid #3b82f6' : '2px solid transparent', cursor: 'pointer', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}
+                            >
+                                <BookOpen size={16} /> Evidence Ledger
+                            </button>
+                            <button
                                 onClick={() => setActiveTab('graph')}
                                 style={{ padding: '12px 16px', background: 'transparent', border: 'none', color: activeTab === 'graph' ? '#3b82f6' : '#94a3b8', borderBottom: activeTab === 'graph' ? '2px solid #3b82f6' : '2px solid transparent', cursor: 'pointer', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6 }}
                             >
@@ -654,6 +782,136 @@ function Investigations() {
                                             </div>
                                         )}
                                     </div>
+                                </div>
+                            )}
+                            {activeTab === 'evidence' && (
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: '18px', color: '#cbd5e1' }}>
+                                    {evidenceError && (
+                                        <div role="alert" style={{ padding: '10px 12px', borderRadius: '8px', background: '#451a1a', color: '#fecaca' }}>
+                                            {evidenceError}
+                                        </div>
+                                    )}
+                                    {evidenceLoading ? (
+                                        <div style={{ color: '#94a3b8' }}>Loading evidence ledger...</div>
+                                    ) : (
+                                        <>
+                                            <section style={{ padding: '16px', border: '1px solid #334155', borderRadius: '10px', background: '#0f172a' }}>
+                                                <h3 style={{ margin: '0 0 6px', color: '#f8fafc' }}>Anchor-path assessment</h3>
+                                                <div style={{ fontSize: '12px', color: '#fbbf24', marginBottom: '12px' }}>
+                                                    The support index is not a calibrated probability. Only reviewed source classifications establish typed anchors; path counts use bounded greedy search and are not guaranteed maxima.
+                                                </div>
+                                                {selectedInvestigation?.findings?.evidence_assessment ? (
+                                                    <div style={{ display: 'flex', gap: '18px', flexWrap: 'wrap', fontSize: '13px' }}>
+                                                        <span>Strength: <strong>{selectedInvestigation.findings.evidence_assessment.strength}</strong></span>
+                                                        <span>Hard-anchor paths: <strong>{selectedInvestigation.findings.evidence_assessment.hard_anchor_path_count}</strong></span>
+                                                        <span>Soft-anchor paths: <strong>{selectedInvestigation.findings.evidence_assessment.soft_anchor_path_count}</strong></span>
+                                                        <span>Support index: <strong>{selectedInvestigation.findings.evidence_assessment.support_index}</strong></span>
+                                                        <span>Search truncated: <strong>{String(selectedInvestigation.findings.evidence_assessment.path_search_truncated)}</strong></span>
+                                                    </div>
+                                                ) : (
+                                                    <div style={{ fontSize: '13px', color: '#94a3b8' }}>No path assessment has been recorded yet.</div>
+                                                )}
+                                            </section>
+
+                                            <section style={{ padding: '16px', border: '1px solid #334155', borderRadius: '10px', background: '#0f172a' }}>
+                                                <h3 style={{ margin: '0 0 12px', color: '#f8fafc' }}>Source classification</h3>
+                                                {evidenceSources.length === 0 ? (
+                                                    <div style={{ color: '#94a3b8', fontSize: '13px' }}>No sources are attached to this investigation.</div>
+                                                ) : evidenceSources.map(source => {
+                                                    const draft = sourceDrafts[source.id] || {};
+                                                    return (
+                                                        <div key={source.id} style={{ display: 'grid', gridTemplateColumns: 'minmax(160px, 1fr) 130px 130px minmax(160px, 1fr) auto', gap: '8px', alignItems: 'center', padding: '10px 0', borderTop: '1px solid #1e293b' }}>
+                                                            <div style={{ minWidth: 0 }}>
+                                                                <div style={{ color: '#f8fafc', overflow: 'hidden', textOverflow: 'ellipsis' }}>{source.name}</div>
+                                                                <div style={{ color: '#64748b', fontSize: '11px', overflow: 'hidden', textOverflow: 'ellipsis' }}>{source.domain} · {source.classification_reviewed ? 'reviewed' : 'unreviewed'}</div>
+                                                            </div>
+                                                            <input
+                                                                aria-label={`Source type for ${source.name}`}
+                                                                value={draft.source_type ?? source.source_type ?? 'UNKNOWN'}
+                                                                onChange={event => setSourceDrafts(current => ({ ...current, [source.id]: { ...current[source.id], source_type: event.target.value.toUpperCase() } }))}
+                                                                placeholder="Source type"
+                                                                style={{ minWidth: 0, padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
+                                                            />
+                                                            <select
+                                                                aria-label={`Anchor type for ${source.name}`}
+                                                                value={draft.anchor_type ?? source.anchor_type ?? 'NONE'}
+                                                                onChange={event => setSourceDrafts(current => ({ ...current, [source.id]: { ...current[source.id], anchor_type: event.target.value } }))}
+                                                                style={{ padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
+                                                            >
+                                                                {['NONE', 'SOFT', 'REGULATOR', 'COURT', 'REGISTRY'].map(type => <option key={type} value={type}>{type}</option>)}
+                                                            </select>
+                                                            <input
+                                                                aria-label={`Shared origin key for ${source.name}`}
+                                                                value={draft.source_origin_key ?? source.source_origin_key ?? ''}
+                                                                onChange={event => setSourceDrafts(current => ({ ...current, [source.id]: { ...current[source.id], source_origin_key: event.target.value } }))}
+                                                                placeholder="Shared-origin key (optional)"
+                                                                style={{ minWidth: 0, padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
+                                                            />
+                                                            <button type="button" onClick={() => saveSourceClassification(source)} style={{ padding: '7px 10px', border: '1px solid #334155', borderRadius: '6px', background: '#1d4ed8', color: '#fff', cursor: 'pointer' }}>Save</button>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </section>
+
+                                            <section style={{ padding: '16px', border: '1px solid #334155', borderRadius: '10px', background: '#0f172a' }}>
+                                                <h3 style={{ margin: '0 0 12px', color: '#f8fafc' }}>Pre-registered predictions</h3>
+                                                {evidenceLedger.predictions?.length ? evidenceLedger.predictions.map(prediction => {
+                                                    const draft = verificationDrafts[prediction.id] || {};
+                                                    const laterSearches = (evidenceLedger.searches || []).filter(search =>
+                                                        search.status === 'COMPLETED' && new Date(search.started_at) > new Date(prediction.registered_at)
+                                                    );
+                                                    return (
+                                                        <div key={prediction.id} style={{ padding: '12px 0', borderTop: '1px solid #1e293b' }}>
+                                                            <div style={{ color: '#f8fafc', fontWeight: 600 }}>{prediction.prediction}</div>
+                                                            <div style={{ margin: '5px 0 10px', fontSize: '12px', color: '#94a3b8' }}>Plan: {prediction.verification_plan} · Status: {prediction.status}</div>
+                                                            {prediction.status === 'REGISTERED' && (
+                                                                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 1fr) 140px minmax(180px, 1fr) auto', gap: '8px' }}>
+                                                                    <select
+                                                                        aria-label="Later completed verification search"
+                                                                        value={draft.verification_search_id ?? ''}
+                                                                        onChange={event => setVerificationDrafts(current => ({ ...current, [prediction.id]: { ...current[prediction.id], verification_search_id: event.target.value } }))}
+                                                                        style={{ minWidth: 0, padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
+                                                                    >
+                                                                        <option value="">Select later completed search</option>
+                                                                        {laterSearches.map(search => <option key={search.id} value={search.id}>{search.query}</option>)}
+                                                                    </select>
+                                                                    <select
+                                                                        aria-label="Prediction outcome"
+                                                                        value={draft.status || 'INCONCLUSIVE'}
+                                                                        onChange={event => setVerificationDrafts(current => ({ ...current, [prediction.id]: { ...current[prediction.id], status: event.target.value } }))}
+                                                                        style={{ padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
+                                                                    >
+                                                                        {['CONFIRMED', 'REFUTED', 'INCONCLUSIVE'].map(status => <option key={status} value={status}>{status}</option>)}
+                                                                    </select>
+                                                                    <input
+                                                                        aria-label="Prediction verification notes"
+                                                                        value={draft.outcome_notes || ''}
+                                                                        onChange={event => setVerificationDrafts(current => ({ ...current, [prediction.id]: { ...current[prediction.id], outcome_notes: event.target.value } }))}
+                                                                        placeholder="Outcome notes"
+                                                                        style={{ minWidth: 0, padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
+                                                                    />
+                                                                    <button type="button" onClick={() => verifyPrediction(prediction)} disabled={!draft.verification_search_id || !draft.outcome_notes?.trim()} style={{ padding: '7px 10px', border: '1px solid #334155', borderRadius: '6px', background: '#047857', color: '#fff', cursor: 'pointer' }}>Record</button>
+                                                                </div>
+                                                            )}
+                                                            {prediction.outcome_notes && <div style={{ marginTop: '8px', fontSize: '12px' }}>Outcome: {prediction.outcome_notes}</div>}
+                                                        </div>
+                                                    );
+                                                }) : <div style={{ color: '#94a3b8', fontSize: '13px' }}>No predictions have been registered.</div>}
+                                            </section>
+
+                                            <section style={{ padding: '16px', border: '1px solid #334155', borderRadius: '10px', background: '#0f172a' }}>
+                                                <h3 style={{ margin: '0 0 12px', color: '#f8fafc' }}>Search log</h3>
+                                                {evidenceLedger.searches?.length ? evidenceLedger.searches.map(search => (
+                                                    <div key={search.id} style={{ display: 'grid', gridTemplateColumns: 'minmax(180px, 1fr) 90px 90px 100px', gap: '10px', padding: '8px 0', borderTop: '1px solid #1e293b', fontSize: '12px' }}>
+                                                        <span>{search.query}</span>
+                                                        <span>{search.status}</span>
+                                                        <span>{search.result_count ?? '—'} results</span>
+                                                        <span>{search.attached_url_count ?? '—'} attached</span>
+                                                    </div>
+                                                )) : <div style={{ color: '#94a3b8', fontSize: '13px' }}>No searches have been logged.</div>}
+                                            </section>
+                                        </>
+                                    )}
                                 </div>
                             )}
                             {activeTab === 'graph' && (

@@ -19,11 +19,12 @@ Chapter Map:
   Chapter 2:  Target Profile & Background
   Chapter 3:  Chronological Event Timeline
   Chapter 4:  Key Actors & Network Map
-  Chapter 5+: Evidence Dossier (auto-paginated, 1 sub-chapter per PAGE_SIZE)
-  Chapter N-3: Source Intelligence Assessment
-  Chapter N-2: Lead Threads & OSINT Coverage
-  Chapter N-1: Contradictions & Disputes
-  Chapter N:   Knowledge Gaps & Open Questions
+  Chapter 5:   Source Intelligence Assessment
+  Chapter 6:   Lead Threads & OSINT Coverage
+  Chapter 7:   Search Coverage & Pre-registered Predictions
+  Chapter 8:   Contradictions & Disputes
+  Chapter 9:   Knowledge Gaps & Open Questions
+  Chapter 10+: Evidence Dossier (auto-paginated, 1 sub-chapter per PAGE_SIZE)
 """
 
 import os
@@ -32,7 +33,7 @@ import json
 import hashlib
 import re
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 from pydantic import BaseModel, Field
 
@@ -141,9 +142,19 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
                 ec.extraction_confidence,
                 ec.status        AS claim_status,
                 COALESCE((
-                    SELECT COUNT(*) FROM extracted_claims sub
+                    SELECT COUNT(DISTINCT COALESCE(
+                        NULLIF(origin_src.source_origin_key, ''),
+                        NULLIF(LOWER(origin_src.domain), ''),
+                        origin_src.id::text
+                    ))
+                    FROM extracted_claims sub
+                    JOIN raw_articles sub_ra ON sub_ra.id = sub.article_id
+                    JOIN raw_urls sub_ru ON sub_ru.id = sub_ra.url_id
+                    JOIN sources origin_src ON origin_src.id = sub_ru.source_id
                     WHERE sub.spo_fingerprint = ec.spo_fingerprint
                       AND ec.spo_fingerprint IS NOT NULL
+                      AND sub.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE')
+                      AND COALESCE(sub.lifecycle, 'ACTIVE') NOT IN ('RETRACTED', 'REJECTED')
                 ), 1) AS corroboration_count,
                 ra.title         AS article_title,
                 ra.publish_date,
@@ -161,7 +172,8 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
             JOIN sources       s ON ru.source_id = s.id
             LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
             WHERE (ru.metadata->>'investigation_id')::int = %s
-              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE', 'CONTRADICTED', 'PROCESSING', 'HUMAN_REVIEW')
+              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE')
+              AND COALESCE(ec.lifecycle, 'ACTIVE') NOT IN ('RETRACTED', 'REJECTED')
             ORDER BY corroboration_count DESC, ec.epistemic_score DESC
             LIMIT 5000
         """, (investigation_id,))
@@ -193,6 +205,8 @@ def _fetch_investigation_sources(pg_conn, investigation_id: int) -> list[dict]:
             JOIN raw_urls     ru ON ra.url_id = ru.id
             JOIN sources       s ON ru.source_id = s.id
             WHERE (ru.metadata->>'investigation_id')::int = %s
+              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE')
+              AND COALESCE(ec.lifecycle, 'ACTIVE') NOT IN ('RETRACTED', 'REJECTED')
             GROUP BY s.name, s.domain, s.epistemic_trust_score
             ORDER BY claim_count DESC, s.epistemic_trust_score DESC
             LIMIT 200
@@ -202,44 +216,252 @@ def _fetch_investigation_sources(pg_conn, investigation_id: int) -> list[dict]:
 
 
 def _fetch_investigation_evidence_counts(pg_conn, investigation_id: int) -> dict:
-    """Return document/source/witness/reference counts and an investigation confidence score."""
+    """Return evidence volume and uncalibrated path/prediction support metrics."""
     with pg_conn.cursor() as cur:
         cur.execute("""
             SELECT
                 COUNT(DISTINCT ec.article_id) AS document_count,
                 COUNT(DISTINCT ru.source_id) AS source_count,
-                COUNT(DISTINCT cc.raw_article_id) AS witness_count,
-                COUNT(DISTINCT ec.id) AS reference_count,
-                ROUND(AVG(COALESCE(ec.epistemic_score, 0.5))::numeric * 100.0, 2) AS confidence_score
+                COUNT(DISTINCT cc.raw_article_id) AS corroborating_article_count,
+                COUNT(DISTINCT ec.id) AS reference_count
             FROM extracted_claims ec
             JOIN raw_articles ra ON ec.article_id = ra.id
             JOIN raw_urls ru ON ra.url_id = ru.id
             LEFT JOIN claim_corroborations cc ON cc.claim_id = ec.id
             WHERE (ru.metadata->>'investigation_id')::int = %s
-              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE', 'CONTRADICTED', 'PROCESSING', 'HUMAN_REVIEW')
+              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE')
+              AND COALESCE(ec.lifecycle, 'ACTIVE') NOT IN ('RETRACTED', 'REJECTED')
         """, (investigation_id,))
         row = cur.fetchone()
         cols = [d[0] for d in cur.description]
         if not row:
-            return {"document_count": 0, "source_count": 0, "witness_count": 0, "reference_count": 0, "confidence_score": 0.0}
-        data = dict(zip(cols, row))
+            data = {
+                "document_count": 0,
+                "source_count": 0,
+                "corroborating_article_count": 0,
+                "reference_count": 0,
+            }
+        else:
+            data = dict(zip(cols, row))
+
+        cur.execute(
+            "SELECT findings->'evidence_assessment' FROM investigations WHERE id = %s",
+            (investigation_id,),
+        )
+        assessment_row = cur.fetchone()
+        assessment = assessment_row[0] if assessment_row else {}
+        assessment = assessment if isinstance(assessment, dict) else {}
+        cur.execute(
+            """
+            SELECT status, COUNT(*)
+            FROM investigation_predictions
+            WHERE investigation_id = %s
+            GROUP BY status
+            """,
+            (investigation_id,),
+        )
+        prediction_counts = {status: int(count) for status, count in cur.fetchall()}
         return {
             "document_count": int(data.get('document_count') or 0),
             "source_count": int(data.get('source_count') or 0),
-            "witness_count": int(data.get('witness_count') or 0),
+            "corroborating_article_count": int(data.get('corroborating_article_count') or 0),
             "reference_count": int(data.get('reference_count') or 0),
-            "confidence_score": float(data.get('confidence_score') or 0.0),
+            "hard_anchor_path_count": int(assessment.get('hard_anchor_path_count') or 0),
+            "soft_anchor_path_count": int(assessment.get('soft_anchor_path_count') or 0),
+            "path_search_truncated": bool(assessment.get('path_search_truncated', False)),
+            "confirmed_predictions": prediction_counts.get('CONFIRMED', 0),
+            "refuted_predictions": prediction_counts.get('REFUTED', 0),
+            "inconclusive_predictions": prediction_counts.get('INCONCLUSIVE', 0),
         }
+
+
+def _fetch_investigation_ledger(pg_conn, investigation_id: int) -> tuple[list[dict], list[dict]]:
+    """Fetch the complete search and prediction records for report provenance."""
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, lead_id, query, provider, status, started_at, completed_at,
+                   result_count, url_count, attached_url_count, error
+            FROM investigation_searches
+            WHERE investigation_id = %s
+            ORDER BY started_at ASC, id ASC
+            """,
+            (investigation_id,),
+        )
+        columns = [column[0] for column in cur.description]
+        searches = [dict(zip(columns, row)) for row in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT id, prediction, verification_plan, status, registered_at,
+                   checked_at, outcome_notes, verification_search_id
+            FROM investigation_predictions
+            WHERE investigation_id = %s
+            ORDER BY registered_at ASC, id ASC
+            """,
+            (investigation_id,),
+        )
+        columns = [column[0] for column in cur.description]
+        predictions = [dict(zip(columns, row)) for row in cur.fetchall()]
+    return searches, predictions
+
+
+def _format_report_time(value: object) -> str:
+    if isinstance(value, datetime):
+        timestamp = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return timestamp.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return str(value) if value is not None else "time not recorded"
+
+
+def _one_report_line(value: object, max_length: int = 500) -> str:
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    return text[:max_length]
+
+
+def _build_search_prediction_ledger(searches: list[dict], predictions: list[dict]) -> str:
+    """Render auditable search misses and registered prediction outcomes without synthesis."""
+    lines = [
+        "Search records describe what was queried and what the provider returned; "
+        "a zero-result search is a recorded miss, not proof that something does not exist.",
+        "",
+        "## Search log",
+    ]
+    if searches:
+        for search in searches:
+            result_count = search.get("result_count")
+            result_summary = (
+                "zero results (search miss; not proof of absence)"
+                if result_count == 0
+                else f"{result_count} results"
+                if result_count is not None
+                else "result count not recorded"
+            )
+            metrics = [
+                f"{result_summary}; provider: {_one_report_line(search.get('provider')) or 'unknown'}",
+                f"URLs: {search.get('url_count') if search.get('url_count') is not None else 'not recorded'}",
+                f"attached: {search.get('attached_url_count') if search.get('attached_url_count') is not None else 'not recorded'}",
+            ]
+            query = _one_report_line(search.get("query"))
+            line = (
+                f"- Search #{search.get('id')} · {_format_report_time(search.get('started_at'))} · "
+                f"{_one_report_line(search.get('status')) or 'UNKNOWN'} · {query} — "
+                + ", ".join(metrics)
+            )
+            if search.get("completed_at"):
+                line += f" · completed {_format_report_time(search.get('completed_at'))}"
+            if search.get("error"):
+                line += f" · error: {_one_report_line(search.get('error'), 300)}"
+            lines.append(line)
+    else:
+        lines.append("- No searches have been logged; search coverage cannot be assessed.")
+
+    lines.extend(["", "## Pre-registered predictions"])
+    searches_by_id = {str(search.get("id")): search for search in searches}
+    if predictions:
+        for prediction in predictions:
+            line = (
+                f"- Prediction #{prediction.get('id')} · registered "
+                f"{_format_report_time(prediction.get('registered_at'))} · "
+                f"{_one_report_line(prediction.get('status')) or 'UNKNOWN'}: "
+                f"{_one_report_line(prediction.get('prediction'))}"
+            )
+            plan = _one_report_line(prediction.get("verification_plan"))
+            if plan:
+                line += f" · verification plan: {plan}"
+            if prediction.get("checked_at"):
+                line += f" · checked {_format_report_time(prediction.get('checked_at'))}"
+            if prediction.get("outcome_notes"):
+                line += f" · outcome: {_one_report_line(prediction.get('outcome_notes'))}"
+            verification_id = prediction.get("verification_search_id")
+            if verification_id is not None:
+                search = searches_by_id.get(str(verification_id))
+                if search:
+                    line += (
+                        f" · verification search #{verification_id} "
+                        f"({_format_report_time(search.get('started_at'))}; "
+                        f"{_one_report_line(search.get('query'))})"
+                    )
+                else:
+                    line += f" · verification search #{verification_id} is not present in the search log"
+            lines.append(line)
+    else:
+        lines.append("- No pre-registered predictions have been recorded.")
+    return "\n".join(lines)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Utilities
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _chapter_hash(items: list) -> str:
-    """MD5 of sorted claim IDs — same as article_worker's section hash."""
-    key = sorted([str(i.get('claim_id', i)) for i in items])
-    return hashlib.md5("".join(key).encode()).hexdigest()
+def _chapter_hash(
+    items: object,
+    support_metrics: Optional[dict] = None,
+    target: Optional[str] = None,
+) -> str:
+    """Hash all report inputs that can change a chapter, not only its claim IDs."""
+    payload = {
+        "version": 2,
+        "items": items,
+        "support_metrics": support_metrics or {},
+        "target": target,
+    }
+    serialized = json.dumps(payload, sort_keys=True, default=str, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+_TIMELINE_DATE_FORMATS = (
+    "%Y-%m-%d",
+    "%Y-%m",
+    "%Y",
+    "%d %B %Y",
+    "%d %b %Y",
+    "%B %d, %Y",
+    "%b %d, %Y",
+    "%B %Y",
+    "%b %Y",
+)
+
+
+def _parse_temporal_anchor(value: object) -> Optional[datetime]:
+    """Parse common date anchors; keep unparseable or relative dates explicitly unordered."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+    if isinstance(value, date):
+        return datetime(value.year, value.month, value.day)
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    iso_text = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = datetime.fromisoformat(iso_text)
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
+    except ValueError:
+        pass
+
+    for date_format in _TIMELINE_DATE_FORMATS:
+        try:
+            return datetime.strptime(text, date_format)
+        except ValueError:
+            continue
+
+    year_match = re.search(r"\b((?:19|20)\d{2})\b", text)
+    if year_match:
+        return datetime(int(year_match.group(1)), 1, 1)
+    return None
+
+
+def _timeline_sort_key(claim: dict) -> tuple:
+    anchor = claim.get("temporal_anchor")
+    parsed = _parse_temporal_anchor(anchor)
+    return (
+        parsed is None,
+        parsed or datetime.max,
+        str(anchor or "").casefold(),
+        str(claim.get("claim_id") or ""),
+    )
 
 
 def _load_chapter_relevance_state(report: dict, chapter_key: str) -> dict:
@@ -354,32 +576,40 @@ def _persist_open_intelligence_gaps(pg_conn, investigation_id: int, report: dict
         unique_by_entity[gap["entity_name"]] = gap
 
     conn = _ensure_pg_connection(pg_conn)
+    owns_connection = conn is not pg_conn
     inserted = 0
-    with conn.cursor() as cur:
-        for gap in unique_by_entity.values():
-            cur.execute(
-                """
-                INSERT INTO investigation_leads
-                    (investigation_id, entity_name, lead_type, priority, status, context)
-                VALUES (%s, %s, %s, %s, 'PENDING', %s)
-                ON CONFLICT (investigation_id, entity_name)
-                DO UPDATE SET
-                    lead_type = EXCLUDED.lead_type,
-                    priority = GREATEST(investigation_leads.priority, EXCLUDED.priority),
-                    status = 'PENDING',
-                    context = EXCLUDED.context
-                """,
-                (
-                    investigation_id,
-                    gap["entity_name"],
-                    gap["lead_type"],
-                    gap["priority"],
-                    gap["context"],
-                ),
-            )
-            inserted += 1
-    conn.commit()
-    return inserted
+    try:
+        with conn.cursor() as cur:
+            for gap in unique_by_entity.values():
+                cur.execute(
+                    """
+                    INSERT INTO investigation_leads
+                        (investigation_id, entity_name, lead_type, priority, status, context)
+                    VALUES (%s, %s, %s, %s, 'PENDING', %s)
+                    ON CONFLICT (investigation_id, entity_name)
+                    DO UPDATE SET
+                        lead_type = EXCLUDED.lead_type,
+                        priority = GREATEST(investigation_leads.priority, EXCLUDED.priority),
+                        context = EXCLUDED.context
+                    WHERE investigation_leads.status = 'PENDING'
+                    """,
+                    (
+                        investigation_id,
+                        gap["entity_name"],
+                        gap["lead_type"],
+                        gap["priority"],
+                        gap["context"],
+                    ),
+                )
+                inserted += cur.rowcount
+        conn.commit()
+        return inserted
+    finally:
+        if owns_connection:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _normalize_response_content(response: object) -> str:
@@ -424,17 +654,14 @@ def _normalize_response_content(response: object) -> str:
 
 
 def _claim_line(c: dict) -> str:
-    """Format a single claim for LLM context with confidence, source-strength, and stance cues."""
+    """Format a claim with its uncalibrated score, source-origin count, and stance."""
     corroboration = int(c.get('corroboration_count') or 1)
     epistemic_score = float(c.get('epistemic_score') or 0.5)
-    confidence_label = "high" if epistemic_score >= 0.8 else "medium" if epistemic_score >= 0.6 else "low"
-    source_strength = "high" if corroboration >= 3 else "medium" if corroboration == 2 else "low"
-    badge = "🥇 " if corroboration >= 3 else "🥈 " if corroboration == 2 else ""
     pred  = str(c.get('predicate') or '').replace('_', ' ').lower()
     statement = str(c.get('claim_statement') or '').strip()
     fallback_statement = f"{c['subject']} {pred} {c['object_entity']}"
-    line  = f"{badge}[REF:{c['claim_id']}] {statement or fallback_statement}"
-    if c.get('temporal_anchor'): line += f" (when: {c['temporal_anchor']})"
+    line  = f"[REF:{c['claim_id']}] {statement or fallback_statement}"
+    if c.get('temporal_anchor'): line += f" (event date as recorded: {c['temporal_anchor']})"
     if c.get('spatial_anchor'):  line += f" (where: {c['spatial_anchor']})"
     if c.get('quote_context'):   line += f'\n   > "{str(c["quote_context"])[:200]}"'
     src = c.get('original_source') or c.get('source_name') or 'Unknown'
@@ -451,10 +678,25 @@ def _claim_line(c: dict) -> str:
             stance_suffix += f" | Similarity: {round(float(similarity), 2)}"
     line += (
         f"\n   Source: {src} | URL: {url} | "
-        f"Confidence: {confidence_label} ({round(epistemic_score, 2)}) | "
-        f"Corroboration: {corroboration} | Source strength: {source_strength}{stance_suffix}"
+        f"Source publication date: {str(c.get('publish_date') or 'Unknown')} | "
+        f"Internal epistemic score (uncalibrated): {round(epistemic_score, 2)} | "
+        f"Distinct source origins: {corroboration}{stance_suffix}"
     )
     return line
+
+
+def _reference_record(claim: dict) -> dict:
+    return {
+        "claim_id": str(claim.get('claim_id') or ''),
+        "source_name": claim.get('original_source') or claim.get('source_name') or 'Unknown',
+        "source_url": claim.get('original_url') or claim.get('source_url') or '',
+        "publish_date": str(claim.get('publish_date') or ''),
+        "article_title": claim.get('article_title') or '',
+        "quote_context": claim.get('quote_context') or '',
+        "epistemic_score": float(claim.get('epistemic_score') or 0.5),
+        "corroboration_count": claim.get('corroboration_count', 1),
+        "stance": claim.get('neo4j_stance') or '',
+    }
 
 
 def _fetch_evidence_context(pg_conn, claims: list[dict], max_claims: int = 12) -> list[str]:
@@ -526,27 +768,37 @@ def _build_support_summary(claims: list[dict], support_metrics: Optional[dict] =
     """Create a compact evidence-support block for the chapter prompt."""
     document_count = int((support_metrics or {}).get('document_count') or 0)
     source_count = int((support_metrics or {}).get('source_count') or 0)
-    witness_count = int((support_metrics or {}).get('witness_count') or 0)
+    corroborating_article_count = int(
+        (support_metrics or {}).get('corroborating_article_count') or 0
+    )
     reference_count = int((support_metrics or {}).get('reference_count') or 0)
-    confidence_score = float((support_metrics or {}).get('confidence_score') or 0.0)
+    hard_paths = int((support_metrics or {}).get('hard_anchor_path_count') or 0)
+    soft_paths = int((support_metrics or {}).get('soft_anchor_path_count') or 0)
 
-    if not any([document_count, source_count, witness_count, reference_count]):
+    if not any([
+        document_count,
+        source_count,
+        corroborating_article_count,
+        reference_count,
+    ]):
         document_count = len({c.get('article_id') for c in claims if c.get('article_id')})
         source_count = len({c.get('source_id') or c.get('source_name') or c.get('original_source') or c.get('source_url') for c in claims if c.get('source_id') or c.get('source_name') or c.get('original_source') or c.get('source_url')})
-        witness_count = max(1, len({c.get('claim_id') for c in claims if c.get('quote_context')}))
         reference_count = len(claims)
-
-    if not confidence_score and claims:
-        confidence_score = sum(float(c.get('epistemic_score') or 0.5) for c in claims) / len(claims)
-    confidence_pct = int(round(confidence_score))
 
     return "\n".join([
         "### Evidence Support Summary",
         f"- Documents: {document_count}",
-        f"- Sources: {source_count}",
-        f"- Witnesses: {witness_count}",
-        f"- References: {reference_count}",
-        f"- Confidence: {confidence_pct}%",
+        f"- Source records: {source_count}",
+        f"- Corroborating articles: {corroborating_article_count}",
+        f"- Claim references: {reference_count}",
+        f"- Independent hard-anchor paths found: {hard_paths}",
+        f"- Soft-anchor paths found: {soft_paths}",
+        f"- Pre-registered predictions confirmed: {int((support_metrics or {}).get('confirmed_predictions') or 0)}",
+        f"- Pre-registered predictions refuted: {int((support_metrics or {}).get('refuted_predictions') or 0)}",
+        f"- Pre-registered predictions inconclusive: {int((support_metrics or {}).get('inconclusive_predictions') or 0)}",
+        f"- Path search truncated: {bool((support_metrics or {}).get('path_search_truncated', False))}",
+        "- Path counts come from a bounded greedy search and are not guaranteed maximum counts.",
+        "- No calibrated probability is available.",
     ])
 
 
@@ -563,6 +815,11 @@ def _generate_chapter(
     support_metrics: Optional[dict] = None,
 ) -> str:
     """Revise an existing chapter in place using the local LLM."""
+    support_summary = (
+        _build_support_summary([], support_metrics)
+        if support_metrics is not None
+        else "Not supplied for this chapter. Do not treat missing metrics as zero or infer support."
+    )
 
     parts = [
         f"You are writing a formal intelligence investigation dossier about: \"{investigation_target}\".",
@@ -572,29 +829,29 @@ def _generate_chapter(
         instruction,
         "",
         "EVIDENCE SUPPORT SUMMARY:",
-        _build_support_summary(facts if isinstance(facts, list) and all(isinstance(x, dict) for x in facts) else [], support_metrics),
+        support_summary,
         "",
         "STRICT RULES:",
-        "1. Write in formal investigative report prose. Authoritative, precise, third-person.",
+        "1. Write impartially in precise, third-person report prose. Distinguish recorded claims from analyst assessment.",
         "2. Revise the existing chapter in place. Preserve what remains accurate and useful, but remove or rewrite anything that is stale, unsupported, or out of context.",
-        "3. Do not simply repeat the previous draft. Actively add, modify, enhance, and delete content so the chapter reflects the latest evidence and current understanding.",
-        "4. Produce a detailed chapter, not a summary. Expand the narrative substantially with relevant facts, context, and evidence. There is no length cap; be comprehensive.",
-        "5. Think like a professional investigator. Reason from the evidence provided. Make conclusions, explain the reasoning, and draw connections between facts. Do not merely list facts.",
-        "6. Include a clear Assessment section or paragraph in every chapter that explains why the evidence matters, what significance the pattern has, and how it changes the investigative understanding. This is the 'why this matters' analysis layer.",
-        "7. Compare the NEW EVIDENCE TO INCORPORATE against the ALREADY INTEGRATED EVIDENCE and the existing chapter. Only add material that meaningfully expands the report with relevant new facts and analytical insight.",
+        "3. Do not repeat material already covered elsewhere. Update only what this chapter owns and remove stale or superseded content.",
+        "4. Be concise but sufficient to substantiate the findings. Prioritize material facts and avoid filler, repeated summaries, and unsupported context.",
+        "5. Explain the reasoning from evidence to assessment; label inference, uncertainty, and alternative explanations instead of presenting them as observed facts.",
+        "6. Where an analytical judgment is useful, include a concise Assessment that explains why this matters and what remains uncertain.",
+        "7. Compare NEW EVIDENCE TO INCORPORATE with ALREADY INTEGRATED EVIDENCE; include only material information relevant to this chapter.",
         "8. Every factual statement MUST include an inline citation immediately after the sentence or clause using [REF:<id>]. Do not leave factual claims uncited.",
         "9. Do not rely on a chapter-end references section alone. The paragraph itself must be verifiable on the fly.",
-        "10. You MUST include a '## References' section at the very end of the chapter mapping every [REF:<id>] used to its Source Name and URL.",
+        "10. Do not duplicate a references section in each chapter; citations resolve to the dossier's shared References list.",
         "11. Use markdown: ## for section headers, **bold** for key names.",
         "12. DO NOT hallucinate. Only use the provided facts. Do not invent claims.",
         "13. If a claim is unclear or needs additional context, use the optional evidence context provided below and avoid speculation.",
-        "14. When a claim is weak, single-source, low-confidence, or poorly corroborated, say so explicitly and avoid overstating certainty.",
-        "15. Prefer uncertainty-aware phrasing such as 'Evidence suggests...', 'It is likely...', 'There is moderate confidence...', 'There is insufficient evidence...', and 'Conflicting reporting exists...' when the evidence does not justify a hard assertion.",
-        "16. When multiple claims are strong and corroborated, you may present the conclusion with higher confidence, but still note the degree of support.",
+        "14. When a claim has few distinct source origins, no independent anchor path, or unresolved contradictions, state that limitation explicitly.",
+        "15. Use support language such as 'evidence suggests', 'strongly supported by N independent chains', or 'insufficient evidence'; do not convert internal epistemic scores into probabilities.",
+        "16. Never describe a claim as proven or verified solely because it is present in the graph or has a high internal score.",
         "17. If multiple claims point to the same pattern, explain the implication and the reasoning trail from evidence to conclusion.",
-        "18. Where relevant, explicitly surface graph-intelligence findings: connected entities, evidence clusters, corroboration strength, confidence levels, and contradictions or unresolved disputes.",
-        "19. Explicitly include the Evidence Support Summary block in the chapter body so the reader can see the measurable support behind the claim.",
-        "20. Structure with clear paragraphs. Use bullet points only for lists of names/sources.",
+        "18. Where relevant, surface connected entities, source-origin diversity, typed anchor paths, pre-registered prediction outcomes, search limitations, and contradictions.",
+        "19. Use the Evidence Support Summary as context; report only metrics that materially clarify this chapter and do not repeat the full block in every chapter.",
+        "20. Use clear headings, short paragraphs, and lists when they improve scanning; do not rely on emoji or color alone to convey status.",
         "21. OUTPUT: Return only raw JSON matching the schema. No code blocks. No commentary.",
     ]
 
@@ -649,6 +906,8 @@ def _build_sitrep(target: str, claims: list[dict], leads: list[dict],
                   existing_facts: Optional[list[str]] = None,
                   support_metrics: Optional[dict] = None) -> str:
     """Chapter 1: Executive Situation Report (live-updated)."""
+    if not claims:
+        return f"No claims have been committed for this investigation of {target} yet."
     explored  = sum(1 for l in leads if l['status'] == 'EXPLORED')
     pending   = sum(1 for l in leads if l['status'] == 'PENDING')
     total_cls = len(claims)
@@ -671,6 +930,8 @@ def _build_target_profile(target: str, claims: list[dict], existing: Optional[st
                           existing_facts: Optional[list[str]] = None,
                           support_metrics: Optional[dict] = None) -> str:
     """Chapter 2: Target Profile & Background."""
+    if not claims:
+        return f"No profile evidence about {target} has been committed yet."
     # Filter for identity/classification claims
     profile_preds = {'IS_A','SUBCLASS_OF','IS_TYPE_OF','WAS_BORN_IN','FOUNDED_IN',
                      'ALIAS_OF','ALSO_KNOWN_AS','HAS_NATIONALITY','IS_MEMBER_OF',
@@ -693,16 +954,16 @@ def _build_timeline(target: str, claims: list[dict], existing: Optional[str],
                     support_metrics: Optional[dict] = None) -> str:
     """Chapter 3: Chronological Event Timeline."""
     timed = [c for c in claims if c.get('temporal_anchor') and str(c['temporal_anchor']).strip()]
-    timed.sort(key=lambda c: str(c.get('temporal_anchor') or ''))
+    timed.sort(key=_timeline_sort_key)
     facts = [_claim_line(c) for c in timed[:60]]
     if not facts:
         return ""
     instruction = (
-        "Write a strict chronological timeline of all events and facts that have a date. "
-        "Treat the timeline as a temporal evolution narrative: explain how the situation changed from one year to the next, what accelerated or stalled, and what the visible pattern of progression is across the observed years. "
-        "If a year or years are missing from the evidence, explicitly call out the missing years as a gap in the timeline and avoid inventing intermediate events. "
+        "Analyze the temporal evolution of the investigation in a strict chronological timeline of all dated events and facts. "
+        "Sort by event date, not source publication date. Preserve approximate or ambiguous dates as recorded and distinguish them from exact dates. "
+        "Treat missing years as unobserved, not as proof that nothing happened, and do not invent intermediate events. "
         "Format each entry as: **[DATE]** — Event description [REF:id]. "
-        "Create a true intelligence-style chronology rather than a flat list. "
+        "Use concise entries with the source citation adjacent to each event. "
         "Cover the full span of the investigation from earliest to most recent."
     )
     return _generate_chapter(target, "Chronological Event Timeline", instruction, facts, existing, evidence_context=evidence_context, new_facts=new_facts, existing_facts=existing_facts, support_metrics=support_metrics)
@@ -714,6 +975,8 @@ def _build_actors_map(target: str, claims: list[dict], existing: Optional[str],
                       existing_facts: Optional[list[str]] = None,
                       support_metrics: Optional[dict] = None) -> str:
     """Chapter 4: Key Actors & Network Map."""
+    if not claims:
+        return f"No actor or relationship evidence about {target} has been committed yet."
     actor_preds = {'WORKS_FOR','IS_FUNDED_BY','IS_ASSOCIATED_WITH','CONTROLS','OWNS',
                    'IS_DIRECTOR_OF','IS_CEO_OF','IS_MEMBER_OF','COLLABORATED_WITH',
                    'IS_PARTNER_OF','HIRED','APPOINTED','WAS_ARRESTED_BY'}
@@ -743,8 +1006,8 @@ def _build_evidence_page(target: str, page_claims: list[dict],
         f"Write Evidence Dossier sub-chapter (page {page_num} of {total_pages}). "
         f"Present each claim as a formal evidential finding. "
         f"Group related claims under ## sub-headings by theme. "
-        f"Flag CONTRADICTED claims with ⚠️ WARNING prefix. "
-        f"Flag 🥇 highly corroborated facts (confirmed by 3+ independent sources). "
+        f"Label CONTRADICTED claims explicitly; do not rely on emoji or color to convey status. "
+        f"Identify claims with 3+ distinct source origins, but do not equate origin count with independent evidence paths. "
         f"Every claim MUST have [REF:id] citation."
     )
     return _generate_chapter(
@@ -763,17 +1026,19 @@ def _build_source_assessment(target: str, sources: list[dict], existing: Optiona
                               existing_facts: Optional[list[str]] = None,
                               support_metrics: Optional[dict] = None) -> str:
     """Chapter: Source Intelligence Assessment."""
+    if not sources:
+        return "No source records have been committed for this investigation yet."
     src_lines = []
     for s in sources[:60]:
         score = round(float(s.get('epistemic_trust_score') or 0.5), 2)
-        tier  = "HIGH" if score >= 0.8 else "MEDIUM" if score >= 0.5 else "LOW"
         src_lines.append(
-            f"- **{s['name']}** ({s['domain']}) | Trust: {score} [{tier}] | Claims: {s['claim_count']}"
+            f"- **{s['name']}** ({s['domain']}) | Internal source score (uncalibrated): {score} | Claims: {s['claim_count']}"
         )
     instruction = (
         "Write a source intelligence assessment. "
         "Evaluate the quality, diversity, and reliability of sources used. "
-        "Note which sources provided the most evidence and flag any low-trust sources."
+        "Distinguish source-level reliability indicators from claim truth. "
+        "Do not call internal source scores calibrated confidence or classify them as high, medium, or low."
     )
     return _generate_chapter(target, "Source Intelligence Assessment", instruction, src_lines, existing, evidence_context=evidence_context, new_facts=new_facts, existing_facts=existing_facts, support_metrics=support_metrics)
 
@@ -784,6 +1049,8 @@ def _build_leads_coverage(target: str, leads: list[dict], existing: Optional[str
                           existing_facts: Optional[list[str]] = None,
                           support_metrics: Optional[dict] = None) -> str:
     """Chapter: Lead Threads & OSINT Coverage."""
+    if not leads:
+        return "No investigation leads have been recorded yet."
     explored = [l for l in leads if l['status'] == 'EXPLORED']
     pending  = [l for l in leads if l['status'] == 'PENDING']
     skipped  = [l for l in leads if l['status'] not in ('EXPLORED','PENDING')]
@@ -820,8 +1087,8 @@ def _build_contradictions(target: str, claims: list[dict], existing: Optional[st
     facts = [_claim_line(c) for c in contra[:60]]
     instruction = (
         "Write the contradictions and disputes chapter as a real evidentiary analysis. "
-        "For each dispute, explain the conflicting claims, identify the sources on each side, note the confidence and corroboration of each claim, and assess which version is better supported. "
-        "When one side has stronger provenance or a higher-confidence source, say so clearly. "
+        "For each dispute, explain the conflicting claims, identify the sources on each side, compare their provenance and source-origin diversity, and assess which version has stronger support. "
+        "Do not describe internal scores as calibrated confidence or probabilities. "
         "Treat disagreements as a core investigative finding, not a footnote."
     )
     return _generate_chapter(target, "Contradictions & Disputes", instruction, facts, existing, evidence_context=evidence_context, new_facts=new_facts, existing_facts=existing_facts, support_metrics=support_metrics)
@@ -844,7 +1111,7 @@ def _build_knowledge_gaps(target: str, leads: list[dict], inv_meta: dict,
             f"- Open Intelligence Gap: [{lead_type}] **{entity}** (priority {priority}) — the next step is to investigate this unresolved line of inquiry and close the evidence hole."
         )
     if not gap_lines:
-        gap_lines = ["- Open Intelligence Gap: No significant pending leads remain. The investigation has no clear unresolved line to pursue next."]
+        return "No pending leads are recorded. This does not establish that all knowledge gaps have been resolved."
     instruction = (
         "Write the knowledge gaps chapter as an actionable Open Intelligence Gaps register. "
         "Translate unresolved leads into concrete analyst question statements that tell the reader where to investigate next. "
@@ -879,35 +1146,49 @@ def _save_report(pg_conn, investigation_id: int, report: dict, hashes: dict):
     from psycopg2.extras import Json
 
     conn = _ensure_pg_connection(pg_conn)
-    with conn.cursor() as cur:
-        cur.execute("""
-            UPDATE investigations
-            SET report               = %s,
-                report_chapter_hashes = %s,
-                report_updated_at    = NOW()
-            WHERE id = %s
-        """, (Json(report), Json(hashes), investigation_id))
-    conn.commit()
+    owns_connection = conn is not pg_conn
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE investigations
+                SET report               = %s,
+                    report_chapter_hashes = %s,
+                    report_updated_at    = NOW()
+                WHERE id = %s
+            """, (Json(report), Json(hashes), investigation_id))
+        conn.commit()
+    finally:
+        if owns_connection:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _checkpoint_report_state(pg_conn, investigation_id: int, report: dict, hashes: dict):
     """Durably checkpoint the current report state to DB so an interrupted tick can resume cleanly."""
     save_conn = _ensure_pg_connection(pg_conn)
+    owns_connection = save_conn is not pg_conn
     try:
         _save_report(save_conn, investigation_id, report, hashes)
-        save_conn.commit()
     except Exception as exc:
         if _is_recoverable_db_error(exc):
+            if owns_connection:
+                try:
+                    save_conn.close()
+                except Exception:
+                    pass
             save_conn = _connect_postgres()
+            owns_connection = True
             _save_report(save_conn, investigation_id, report, hashes)
-            save_conn.commit()
         else:
             raise
     finally:
-        try:
-            save_conn.close()
-        except Exception:
-            pass
+        if owns_connection:
+            try:
+                save_conn.close()
+            except Exception:
+                pass
 
 
 def _export_markdown(investigation_id: int, target: str, report: dict, status: str = "ACTIVE") -> str:
@@ -972,7 +1253,6 @@ def run_report_tick(
     """
     print(f"  [ReportWriter] Tick for investigation #{investigation_id}: '{investigation_target[:60]}'")
     
-    import psycopg2
     DATABASE_URL = os.getenv("DATABASE_URL")
 
     # Reuse the orchestrator's connection when provided; otherwise open a temporary one.
@@ -990,6 +1270,7 @@ def run_report_tick(
         leads   = _fetch_investigation_leads(load_conn, investigation_id)
         sources = _fetch_investigation_sources(load_conn, investigation_id)
         evidence_counts = _fetch_investigation_evidence_counts(load_conn, investigation_id)
+        searches, predictions = _fetch_investigation_ledger(load_conn, investigation_id)
         existing_report, existing_hashes = _load_existing_report(load_conn, investigation_id)
         evidence_context = _fetch_evidence_context(load_conn, claims)
     finally:
@@ -999,14 +1280,15 @@ def run_report_tick(
             except Exception:
                 pass
 
-    if not claims:
-        print(f"  [ReportWriter] No claims yet for #{investigation_id} — skipping.")
-        return
-
     updated_report = dict(existing_report)
     updated_hashes = dict(existing_hashes)
-    all_refs: list = list(existing_report.get('_references', []))
+    all_refs = [
+        _reference_record(claim)
+        for claim in claims
+        if claim.get('claim_id')
+    ]
     changed = False
+    active_chapter_keys: set[str] = set()
     save_conn = _connect_postgres(DATABASE_URL)
 
     def _write_chapter(key: str, order: int, title: str, content: str,
@@ -1024,24 +1306,44 @@ def run_report_tick(
         # Accumulate references
         for c in claims_used:
             cid = str(c.get('claim_id', ''))
-            if cid and not any(r.get('claim_id') == cid for r in all_refs):
-                all_refs.append({
-                    "claim_id":       cid,
-                    "source_name":    c.get('original_source') or c.get('source_name') or 'Unknown',
-                    "source_url":     c.get('original_url') or c.get('source_url') or '',
-                    "publish_date":   str(c.get('publish_date') or ''),
-                    "article_title":  c.get('article_title') or '',
-                    "quote_context":  c.get('quote_context') or '',
-                    "epistemic_score": float(c.get('epistemic_score') or 0.5),
-                    "corroboration_count": c.get('corroboration_count', 1),
-                })
+            if cid:
+                existing_index = next(
+                    (i for i, ref in enumerate(all_refs) if str(ref.get('claim_id') or '') == cid),
+                    None,
+                )
+                if existing_index is None:
+                    all_refs.append(_reference_record(c))
+                else:
+                    all_refs[existing_index] = _reference_record(c)
         changed = True
+        updated_report['_references'] = sorted(
+            all_refs,
+            key=lambda ref: ref.get('corroboration_count', 0),
+            reverse=True,
+        )
         _checkpoint_report_state(save_conn, investigation_id, updated_report, updated_hashes)
 
     def _maybe_write(key: str, order: int, title: str,
                       new_hash: str, generator, claims_used: list):
-        print(f"    [REV ] Chapter '{title}'...")
+        nonlocal changed
         existing_content = existing_report.get(key, {}).get('content')
+        if existing_content:
+            active_chapter_keys.add(key)
+        existing_chapter = updated_report.get(key, {})
+        if existing_hashes.get(key) == new_hash and existing_content:
+            active_chapter_keys.add(key)
+            if existing_chapter.get('title') != title or existing_chapter.get('order') != order:
+                updated_report[key] = {
+                    **existing_chapter,
+                    "title": title,
+                    "order": order,
+                }
+                changed = True
+                _checkpoint_report_state(save_conn, investigation_id, updated_report, updated_hashes)
+            print(f"    [SKIP] Chapter '{title}' unchanged.")
+            return
+
+        print(f"    [REV ] Chapter '{title}'...")
         chapter_context = _select_relevant_context(claims_used, evidence_context)
         chapter_state = _load_chapter_relevance_state(updated_report, key)
 
@@ -1049,6 +1351,10 @@ def run_report_tick(
         final_content = existing_content or ""
         iterations = 0
         max_iterations = max(2, min(6, len(claims_used) // 10 + 1))
+        generation_failed = False
+
+        if not remaining_claims:
+            final_content = generator(final_content, chapter_context, [], [])
 
         while remaining_claims and iterations < max_iterations:
             iterations += 1
@@ -1063,6 +1369,7 @@ def run_report_tick(
 
             if not new_evidence and not existing_evidence:
                 print(f"      [DONE] Chapter '{title}' exhausted new evidence items; moving to next chapter.")
+                generation_failed = True
                 break
 
             if new_evidence:
@@ -1074,8 +1381,9 @@ def run_report_tick(
 
             content = generator(final_content, chapter_context, new_evidence, existing_evidence)
             if not content:
-                content = final_content or ""
-                print(f"      [WARN] Chapter '{title}' generated empty content; preserved prior draft.")
+                generation_failed = True
+                print(f"      [WARN] Chapter '{title}' generation returned no content; retaining prior version and hash.")
+                break
 
             final_content = content
             processed_claims = existing_claims[:20] + new_claims[:20]
@@ -1097,26 +1405,33 @@ def run_report_tick(
             })
             _save_chapter_relevance_state(updated_report, key, chapter_state)
 
+        if generation_failed:
+            return
         if not final_content:
-            final_content = existing_content or ""
-            print(f"      [WARN] Chapter '{title}' generated empty content; preserved prior draft.")
+            print(f"      [WARN] Chapter '{title}' generated empty content; not marking it current.")
+            return
 
         chapter_state = _load_chapter_relevance_state(updated_report, key)
         chapter_state["relevant_claim_ids"] = list(set(chapter_state.get("relevant_claim_ids", [])) | {str(c.get('claim_id')) for c in claims_used if c.get('claim_id')})
         _save_chapter_relevance_state(updated_report, key, chapter_state)
 
         _write_chapter(key, order, title, final_content, new_hash, claims_used)
+        active_chapter_keys.add(key)
         time.sleep(1)  # pace the LLM calls
 
     # ── Chapter 1: SITREP ────────────────────────────────────────────────────
-    sitrep_hash = _chapter_hash(claims[:20] + leads[:10])
+    sitrep_hash = _chapter_hash(
+        {"claims": claims, "leads": leads},
+        evidence_counts,
+        investigation_target,
+    )
     _maybe_write("ch1_sitrep", 1, "Executive Situation Report", sitrep_hash,
                   lambda ex, ctx, nf, ef: _build_sitrep(investigation_target, claims, leads, inv_meta, ex, ctx, nf, ef, support_metrics=evidence_counts),
                   claims[:20])
 
     # ── Chapter 2: Target Profile ────────────────────────────────────────────
     profile_claims = claims[:50]
-    profile_hash   = _chapter_hash(profile_claims)
+    profile_hash   = _chapter_hash(profile_claims, evidence_counts, investigation_target)
     _maybe_write("ch2_profile", 2, "Target Profile & Background", profile_hash,
                   lambda ex, ctx, nf, ef: _build_target_profile(investigation_target, profile_claims, ex, ctx, nf, ef, support_metrics=evidence_counts),
                   profile_claims)
@@ -1124,13 +1439,13 @@ def run_report_tick(
     # ── Chapter 3: Timeline ──────────────────────────────────────────────────
     timed = [c for c in claims if c.get('temporal_anchor')]
     if timed:
-        timed_hash = _chapter_hash(timed)
+        timed_hash = _chapter_hash(timed, evidence_counts, investigation_target)
         _maybe_write("ch3_timeline", 3, "Chronological Event Timeline", timed_hash,
                       lambda ex, ctx, nf, ef: _build_timeline(investigation_target, claims, ex, ctx, nf, ef, support_metrics=evidence_counts),
                       timed)
 
     # ── Chapter 4: Actors Map ────────────────────────────────────────────────
-    actors_hash = _chapter_hash(claims[:60])
+    actors_hash = _chapter_hash(claims, evidence_counts, investigation_target)
     _maybe_write("ch4_actors", 4, "Key Actors & Network Map", actors_hash,
                   lambda ex, ctx, nf, ef: _build_actors_map(investigation_target, claims, ex, ctx, nf, ef, support_metrics=evidence_counts),
                   claims[:60])
@@ -1138,56 +1453,98 @@ def run_report_tick(
     # ── Chapters 5+: Evidence Dossier (paginated) ────────────────────────────
     pages = [claims[i:i+PAGE_SIZE] for i in range(0, min(len(claims), MAX_CHAPTERS * PAGE_SIZE), PAGE_SIZE)]
     total_pages = len(pages)
+    evidence_order_base = 10
     for page_num, page_claims in enumerate(pages, start=1):
         key = f"ch5_evidence_p{page_num:03d}"
-        order = 5 + page_num - 1
+        order = evidence_order_base + page_num - 1
         title = f"Evidence Dossier — Page {page_num} of {total_pages}"
-        page_hash = _chapter_hash(page_claims)
+        page_hash = _chapter_hash(
+            {"claims": page_claims, "page": page_num, "total_pages": total_pages},
+            evidence_counts,
+            investigation_target,
+        )
         _maybe_write(key, order, title, page_hash,
                       lambda ex, ctx, nf, ef, pc=page_claims, pn=page_num, tp=total_pages:
                           _build_evidence_page(investigation_target, pc, pn, tp, ex, ctx, nf, ef, support_metrics=evidence_counts),
                       page_claims)
 
-    base_order = 5 + total_pages
-
     # ── Chapter: Source Assessment ───────────────────────────────────────────
-    src_hash = hashlib.md5(json.dumps([s['name'] for s in sources[:60]], sort_keys=True).encode()).hexdigest()
-    _maybe_write("ch_sources", base_order, "Source Intelligence Assessment", src_hash,
+    src_hash = _chapter_hash(sources[:60], evidence_counts, investigation_target)
+    _maybe_write("ch_sources", 5, "Source Intelligence Assessment", src_hash,
                   lambda ex, ctx, nf, ef: _build_source_assessment(investigation_target, sources, ex, ctx, nf, ef, support_metrics=evidence_counts),
                   [])
 
     # ── Chapter: Lead Coverage ───────────────────────────────────────────────
-    leads_hash = _chapter_hash([{'claim_id': l['entity_name']} for l in leads])
-    _maybe_write("ch_leads", base_order + 1, "Lead Threads & OSINT Coverage", leads_hash,
+    leads_hash = _chapter_hash(leads, evidence_counts, investigation_target)
+    _maybe_write("ch_leads", 6, "Lead Threads & OSINT Coverage", leads_hash,
                   lambda ex, ctx, nf, ef: _build_leads_coverage(investigation_target, leads, ex, ctx, nf, ef, support_metrics=evidence_counts),
                   [])
 
+    # ── Chapter: Search Coverage & Predictions ──────────────────────────────
+    ledger_hash = _chapter_hash(
+        {"searches": searches, "predictions": predictions},
+        evidence_counts,
+        investigation_target,
+    )
+    _maybe_write(
+        "ch_search_prediction_ledger",
+        7,
+        "Search Coverage & Pre-registered Predictions",
+        ledger_hash,
+        lambda _ex, _ctx, _nf, _ef: _build_search_prediction_ledger(searches, predictions),
+        [],
+    )
+
     # ── Chapter: Contradictions ──────────────────────────────────────────────
-    contra = [c for c in claims if c.get('claim_status') == 'CONTRADICTED']
+    contra = [c for c in claims if c.get('claim_status') == 'CONTRADICTED' or str(c.get('neo4j_stance') or '').upper() == 'CONTRADICTS']
     if contra:
-        contra_hash = _chapter_hash(contra)
-        _maybe_write("ch_contradictions", base_order + 2, "Contradictions & Disputes", contra_hash,
+        contra_hash = _chapter_hash(contra, evidence_counts, investigation_target)
+        _maybe_write("ch_contradictions", 8, "Contradictions & Disputes", contra_hash,
                       lambda ex, ctx, nf, ef: _build_contradictions(investigation_target, contra, ex, ctx, nf, ef, support_metrics=evidence_counts),
                       contra)
 
     # ── Chapter: Knowledge Gaps ──────────────────────────────────────────────
-    gaps_hash = _chapter_hash([{'claim_id': l['entity_name']} for l in leads if l['status'] == 'PENDING'])
-    _maybe_write("ch_gaps", base_order + 3, "Knowledge Gaps & Open Questions", gaps_hash,
+    pending_leads = [l for l in leads if l['status'] == 'PENDING']
+    gaps_hash = _chapter_hash(pending_leads, evidence_counts, investigation_target)
+    _maybe_write("ch_gaps", 9, "Knowledge Gaps & Open Questions", gaps_hash,
                   lambda ex, ctx, nf, ef: _build_knowledge_gaps(investigation_target, leads, inv_meta, ex, ctx, nf, ef, support_metrics=evidence_counts),
                   [])
 
+    managed_chapter_pattern = re.compile(
+        r"^(?:ch[1-4]_(?:sitrep|profile|timeline|actors)|"
+        r"ch5_evidence_p\d{3}|ch_sources|ch_leads|ch_search_prediction_ledger|"
+        r"ch_contradictions|ch_gaps)$"
+    )
+    relevance_state = updated_report.get('_chapter_evidence_state', {})
+    for key in list(updated_report):
+        if managed_chapter_pattern.fullmatch(key) and key not in active_chapter_keys:
+            updated_report.pop(key, None)
+            updated_hashes.pop(key, None)
+            if isinstance(relevance_state, dict):
+                relevance_state.pop(key, None)
+            changed = True
+    for key in list(updated_hashes):
+        if managed_chapter_pattern.fullmatch(key) and key not in active_chapter_keys:
+            updated_hashes.pop(key, None)
+            changed = True
+
     if not changed:
         print(f"  [ReportWriter] No changes for #{investigation_id}. All chapters current.")
+        try:
+            save_conn.close()
+        except Exception:
+            pass
         return
 
     # Sort and save references
+    active_claim_ids = {str(c.get('claim_id')) for c in claims if c.get('claim_id')}
+    all_refs = [ref for ref in all_refs if str(ref.get('claim_id') or '') in active_claim_ids]
     updated_report['_references'] = sorted(all_refs,
                                             key=lambda x: x.get('corroboration_count', 0),
                                             reverse=True)
 
     try:
         _save_report(save_conn, investigation_id, updated_report, updated_hashes)
-        save_conn.commit()
         seeded_gaps = _persist_open_intelligence_gaps(save_conn, investigation_id, updated_report)
         if seeded_gaps:
             print(f"  [ReportWriter] Re-seeded {seeded_gaps} Open Intelligence Gap lead(s) for #{investigation_id}.")
@@ -1195,7 +1552,6 @@ def run_report_tick(
         if _is_recoverable_db_error(exc):
             save_conn = _connect_postgres(DATABASE_URL)
             _save_report(save_conn, investigation_id, updated_report, updated_hashes)
-            save_conn.commit()
             seeded_gaps = _persist_open_intelligence_gaps(save_conn, investigation_id, updated_report)
             if seeded_gaps:
                 print(f"  [ReportWriter] Re-seeded {seeded_gaps} Open Intelligence Gap lead(s) for #{investigation_id}.")

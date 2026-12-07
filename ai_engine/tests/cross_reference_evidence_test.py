@@ -29,3 +29,28 @@ def test_stance_score_counts_each_source_domain_once(monkeypatch):
 
     assert support_count == 1
     assert contradiction_weights == [0.9]
+
+
+def test_sensitive_entities_require_review_and_approved_claims_bypass(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    cross_reference = importlib.import_module("ai_engine.pipeline.7_cross_reference")
+
+    assert cross_reference._requires_sensitive_entity_review(
+        {"subject_entity_type": "PERSON", "object_entity_type": "OTHER"},
+        None,
+    )
+    assert cross_reference._requires_sensitive_entity_review(
+        {"subject_entity_type": "UNKNOWN", "object_entity_type": "OTHER"},
+        "42",
+    )
+    assert not cross_reference._requires_sensitive_entity_review(
+        {"subject_entity_type": "UNKNOWN", "object_entity_type": "OTHER"},
+        None,
+    )
+    assert not cross_reference._requires_sensitive_entity_review(
+        {
+            "subject_entity_type": "PERSON",
+            "human_review_approved": True,
+        },
+        "42",
+    )

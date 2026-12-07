@@ -15,10 +15,12 @@ import os
 import json
 import hashlib
 from datetime import datetime, timezone
+from typing import Optional
 from psycopg2.extras import Json
 
 from .report_writer import (
     _fetch_investigation_claims,
+    _fetch_investigation_evidence_counts,
     _fetch_investigation_leads,
     _fetch_investigation_sources,
     _load_existing_report,
@@ -32,7 +34,8 @@ REPORT_OUTPUT_DIR = os.getenv("REPORT_OUTPUT_DIR", "./investigation_reports")
 
 
 def _build_executive_summary(target: str, claims: list[dict], leads: list[dict],
-                               termination_reason: str, inv_row: dict) -> str:
+                               termination_reason: str, inv_row: dict,
+                               support_metrics: Optional[dict] = None) -> str:
     """
     Final sealed Executive Summary — comprehensive synthesis of the entire investigation.
     Written once at close with full knowledge of all findings.
@@ -49,8 +52,8 @@ def _build_executive_summary(target: str, claims: list[dict], leads: list[dict],
             pass
 
     reason_map = {
-        "GOAL_ACHIEVED":       "The primary investigation goal was answered with high confidence.",
-        "EXHAUSTION":          "All identified leads have been fully explored.",
+        "GOAL_ACHIEVED":       "The orchestrator marked the primary goal achieved; this status is not proof and must be read alongside the evidence assessment and remaining limitations.",
+        "EXHAUSTION":          "The investigation stopped after identified leads were exhausted; this does not establish that the inquiry was complete.",
         "DIMINISHING_RETURNS": "Consecutive harvests yielded insufficient novel intelligence.",
         "HARD_LIMIT_LEADS":    "The maximum lead exploration limit was reached.",
         "HARD_LIMIT_DAYS":     "The maximum investigation duration was reached.",
@@ -63,18 +66,20 @@ def _build_executive_summary(target: str, claims: list[dict], leads: list[dict],
         f"Write the FINAL SEALED Executive Summary for this completed investigation. "
         f"This is the opening chapter of the formal dossier. "
         f"Cover: (1) Investigation mandate and scope, "
-        f"(2) Key findings and conclusions — what was definitively established, "
+        f"(2) Key findings — what is supported by the available evidence and how strongly, "
         f"(3) Key findings that remain uncertain or contested, "
         f"(4) Final assessment and recommendations. "
         f"Termination reason: {reason_text}. "
         f"Investigation stats: {total_cls} total claims extracted, "
         f"{explored} leads explored, {contra} contradicted claims, "
         f"duration: {duration or 'unknown'}. "
-        f"Write with the gravity and precision of a formal intelligence report conclusion."
+        f"Do not call findings proven or definitive solely because of graph presence, internal scores, path counts, or the termination reason. "
+        f"Write a concise, evidence-led opening summary and state important limitations."
     )
     return _generate_chapter(
         target, "EXECUTIVE SUMMARY — FINAL SEALED REPORT",
-        instruction, top_facts, existing_content=None, max_facts=20
+        instruction, top_facts, existing_content=None, max_facts=20,
+        support_metrics=support_metrics,
     )
 
 
@@ -86,9 +91,8 @@ def _build_investigator_notes(target: str, claims: list[dict], leads: list[dict]
     pending   = sum(1 for l in leads if l['status'] == 'PENDING')
     total_cls = len(claims)
     contra    = sum(1 for c in claims if c['claim_status'] == 'CONTRADICTED')
-    high_corr = sum(1 for c in claims if c.get('corroboration_count', 1) >= 3)
+    multi_origin = sum(1 for c in claims if c.get('corroboration_count', 1) >= 3)
     total_src = len(sources)
-    high_trust_src = sum(1 for s in sources if float(s.get('epistemic_trust_score') or 0) >= 0.8)
 
     duration  = "N/A"
     if inv_row.get('created_at') and inv_row.get('completed_at'):
@@ -106,13 +110,13 @@ def _build_investigator_notes(target: str, claims: list[dict], leads: list[dict]
         f"- Total Duration: {duration}",
         f"- Termination Reason: {termination_reason}",
         f"- Total Claims Extracted: {total_cls}",
-        f"- Highly Corroborated Claims (3+ sources): {high_corr}",
+        f"- Claims with 3+ distinct source origins: {multi_origin}",
         f"- Contradicted Claims: {contra}",
         f"- Total Leads Identified: {len(leads)}",
         f"- Leads Explored: {explored}",
         f"- Leads Pending at Close: {pending}",
         f"- Unique Sources Used: {total_src}",
-        f"- High-Trust Sources (≥0.8): {high_trust_src}",
+        "- Source scores are internal indicators and are not calibrated probabilities.",
         f"- Pipeline model: gemma-4-e4b (self-hosted Ollama)",
     ]
     instruction = (
@@ -158,13 +162,21 @@ def compile_final_report(
     claims  = _fetch_investigation_claims(pg_conn, investigation_id)
     leads   = _fetch_investigation_leads(pg_conn, investigation_id)
     sources = _fetch_investigation_sources(pg_conn, investigation_id)
+    evidence_counts = _fetch_investigation_evidence_counts(pg_conn, investigation_id)
 
     existing_report, existing_hashes = _load_existing_report(pg_conn, investigation_id)
     final_report = dict(existing_report)
 
     # ── Final Executive Summary (overwrites the live SITREP) ─────────────────
     print(f"  [ReportCompiler] Generating final Executive Summary...")
-    exec_summary = _build_executive_summary(target, claims, leads, termination_reason, inv_row)
+    exec_summary = _build_executive_summary(
+        target,
+        claims,
+        leads,
+        termination_reason,
+        inv_row,
+        support_metrics=evidence_counts,
+    )
     if exec_summary:
         final_report['ch0_executive_summary'] = {
             "title": "EXECUTIVE SUMMARY — FINAL SEALED REPORT",

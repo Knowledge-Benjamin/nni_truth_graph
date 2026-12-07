@@ -14,6 +14,7 @@ import os
 import sys
 import time
 import math
+import json
 from datetime import datetime, timezone
 import psycopg2  # type: ignore
 import math
@@ -135,6 +136,23 @@ def _route_claim(
     return "AUTO_APPROVE", "STAGE_8_MUTATION_QUEUE"
 
 
+def _requires_sensitive_entity_review(ai_data: dict, investigation_id) -> bool:
+    if ai_data.get("human_review_approved") is True:
+        return False
+
+    entity_types = [
+        str(ai_data.get("subject_entity_type") or "UNKNOWN").strip().upper(),
+        str(ai_data.get("object_entity_type") or "UNKNOWN").strip().upper(),
+    ]
+    if any(entity_type in {"PERSON", "ORGANIZATION", "ORGANISATION"} for entity_type in entity_types):
+        return True
+
+    recognized_types = {"PERSON", "ORGANIZATION", "ORGANISATION", "PLACE", "CONCEPT", "OTHER"}
+    return investigation_id is not None and any(
+        entity_type not in recognized_types for entity_type in entity_types
+    )
+
+
 def cross_ref_worker(worker_id: int):
     try:
         # ── Two-phase queue: investigation items first, background second ──
@@ -179,7 +197,8 @@ def cross_ref_worker(worker_id: int):
                                        ec.created_at,
                                        ec.enrichment_target_neo4j_id,
                                        s.epistemic_trust_score,
-                                       ec.ai_metadata
+                                       ec.ai_metadata,
+                                       ru.metadata->>'investigation_id'
                                 FROM extracted_claims ec
                                 JOIN raw_articles ra ON ec.article_id = ra.id
                                 JOIN raw_urls ru     ON ra.url_id = ru.id
@@ -199,6 +218,7 @@ def cross_ref_worker(worker_id: int):
                             (
                                 claim_id, subj, pred, obj, temporal, spatial, conf,
                                 claim_created_at, enrich_target, src_trust, ai_metadata,
+                                investigation_id,
                             ) = row
                             cur.execute("UPDATE extracted_claims SET pipeline_stage = 'STAGE_7_CROSS_REF_IN_PROGRESS' WHERE id = %s", (claim_id,))
                             pg_conn.commit()
@@ -362,6 +382,14 @@ def cross_ref_worker(worker_id: int):
                     new_status, out_stage = _route_claim(
                         final_stance, routing, ai_data, media_synthetic_prob
                     )
+                    sensitive_entity_review = _requires_sensitive_entity_review(
+                        ai_data, investigation_id
+                    )
+                    if sensitive_entity_review:
+                        ai_data["human_review_reason"] = (
+                            "Named entity type requires human review before graph mutation"
+                        )
+                        new_status, out_stage = "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
 
                     with psycopg2.connect(DATABASE_URL) as pg_conn:
                         with pg_conn.cursor() as cur:
@@ -369,9 +397,18 @@ def cross_ref_worker(worker_id: int):
                                 UPDATE extracted_claims
                                 SET epistemic_score = %s,
                                     status = %s,
-                                    pipeline_stage = %s
+                                    pipeline_stage = %s,
+                                    ai_metadata = CASE WHEN %s
+                                        THEN COALESCE(ai_metadata, '{}'::jsonb) || %s::jsonb
+                                        ELSE ai_metadata
+                                    END
                                 WHERE id = %s
-                            """, (new_score, new_status, out_stage, claim_id))
+                            """, (
+                                new_score, new_status, out_stage, sensitive_entity_review,
+                                json.dumps({"human_review_reason": ai_data["human_review_reason"]})
+                                if sensitive_entity_review else "{}",
+                                claim_id,
+                            ))
 
                             cur.execute("""
                                 UPDATE claim_provenance

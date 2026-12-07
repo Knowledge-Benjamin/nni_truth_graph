@@ -265,6 +265,45 @@ export const api = {
         return r.json();
     },
 
+    getInvestigationEvidenceLedger: async (id) => {
+        const r = await fetch(`${apiBase}/investigations/${id}/evidence-ledger`, getFetchOptions());
+        if (!r.ok) throw new Error('Failed to fetch investigation evidence ledger');
+        return r.json();
+    },
+
+    getInvestigationSources: async (id) => {
+        const params = new URLSearchParams({ investigation_id: id });
+        const r = await fetch(`${apiBase}/investigations/sources?${params}`, getFetchOptions());
+        if (!r.ok) throw new Error('Failed to fetch investigation sources');
+        return r.json();
+    },
+
+    classifyInvestigationSource: async (id, classification) => {
+        const r = await fetch(`${apiBase}/investigations/sources/${id}/classification`, {
+            ...getFetchOptions(),
+            method: 'PATCH',
+            body: JSON.stringify(classification),
+        });
+        if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            throw new Error(err.error || 'Failed to classify source');
+        }
+        return r.json();
+    },
+
+    verifyInvestigationPrediction: async (id, predictionId, verification) => {
+        const r = await fetch(`${apiBase}/investigations/${id}/predictions/${predictionId}/verify`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify(verification),
+        });
+        if (!r.ok) {
+            const err = await r.json().catch(() => ({}));
+            throw new Error(err.error || 'Failed to verify prediction');
+        }
+        return r.json();
+    },
+
     pauseInvestigation: async (id) => {
         const r = await fetch(`${apiBase}/investigations/${id}/pause`, {
             ...getFetchOptions(),

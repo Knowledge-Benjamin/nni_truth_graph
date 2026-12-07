@@ -1,5 +1,6 @@
 from ai_engine.orchestrator.harvester import (
     HarvestResult,
+    PredictedOutcome,
     ScoredLead,
     run_harvester,
 )
@@ -49,8 +50,16 @@ class FakeConnection:
         self.commits += 1
 
 
-def test_harvester_advances_watermark_when_claims_add_no_novel_leads():
+def test_harvester_advances_watermark_when_claims_add_no_novel_leads(monkeypatch):
     pg_conn = FakeConnection()
+    monkeypatch.setattr(
+        "ai_engine.orchestrator.harvester.llm_pool.chat_completions_create",
+        lambda **kwargs: HarvestResult(
+            leads=[],
+            goal_progress_summary="No additional entities were identified.",
+            goal_achieved=False,
+        ),
+    )
 
     result = run_harvester(
         investigation_id=7,
@@ -66,7 +75,8 @@ def test_harvester_advances_watermark_when_claims_add_no_novel_leads():
         params for query, params in pg_conn.fake_cursor.executed
         if "UPDATE investigations" in query
     )
-    assert watermark_update[0].adapted == {"last_harvested_claim_id": 42}
+    assert watermark_update[0].adapted["last_harvested_claim_id"] == 42
+    assert watermark_update[0].adapted["last_harvest_summary"] == "No additional entities were identified."
 
 
 def test_harvester_counts_only_leads_inserted_after_conflict_checks(monkeypatch):
@@ -111,6 +121,12 @@ def test_harvester_counts_only_leads_inserted_after_conflict_checks(monkeypatch)
             ],
             goal_progress_summary="One new lead.",
             goal_achieved=False,
+            predictions=[
+                PredictedOutcome(
+                    prediction="A later search will find the same payment wallet.",
+                    verification_plan="Search archived pages for the wallet address.",
+                )
+            ],
         ),
     )
 
@@ -123,6 +139,11 @@ def test_harvester_counts_only_leads_inserted_after_conflict_checks(monkeypatch)
     )
 
     assert result["new_leads"] == 1
+    assert result["predictions_registered"] == 1
+    assert any(
+        "INSERT INTO investigation_predictions" in query
+        for query, _ in pg_conn.fake_cursor.executed
+    )
     update = next(
         params for query, params in pg_conn.fake_cursor.executed
         if "novel_discoveries = novel_discoveries + %s" in query

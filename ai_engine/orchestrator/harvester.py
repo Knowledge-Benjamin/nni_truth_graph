@@ -11,6 +11,7 @@ Also tracks novel_discoveries to support Diminishing Returns termination.
 import os
 import sys
 import json
+import hashlib
 import psycopg2
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import BaseModel, Field
@@ -26,6 +27,11 @@ class ScoredLead(BaseModel):
     relevance_reason: str = Field(description="One sentence: why this entity is relevant")
 
 
+class PredictedOutcome(BaseModel):
+    prediction: str = Field(description="A specific, falsifiable outcome to check later")
+    verification_plan: str = Field(description="A concrete search that can confirm or refute the prediction")
+
+
 class HarvestResult(BaseModel):
     leads: list[ScoredLead] = Field(
         description="List of entities worth exploring as new leads. Filter out generic entities."
@@ -38,6 +44,13 @@ class HarvestResult(BaseModel):
     )
     goal_achieved: bool = Field(
         description="True ONLY if you are highly confident the investigation goal has been answered."
+    )
+    predictions: list[PredictedOutcome] = Field(
+        default_factory=list,
+        description=(
+            "Zero to three falsifiable outcomes worth checking later. Register these before "
+            "any verification search; do not describe an already checked outcome as a prediction."
+        ),
     )
 
 
@@ -154,7 +167,12 @@ def run_harvester(
         raw_claims = cur.fetchall()
 
     if not raw_claims:
-        return {"new_leads": 0, "goal_achieved": False, "summary": "No new committed claims to harvest."}
+        return {
+            "new_leads": 0,
+            "predictions_registered": 0,
+            "goal_achieved": False,
+            "summary": "No new committed claims to harvest.",
+        }
 
     last_claim_id = int(raw_claims[-1]["id"])
 
@@ -175,22 +193,6 @@ def run_harvester(
         known_entities = {row[0] for row in cur.fetchall()}
 
     novel_candidates = [e for e in candidate_entities if e not in known_entities]
-
-    if not novel_candidates:
-        with pg_conn.cursor() as cur:
-            cur.execute(
-                """
-                UPDATE investigations
-                SET findings = findings || %s::jsonb
-                WHERE id = %s
-                """,
-                (
-                    Json({"last_harvested_claim_id": last_claim_id}),
-                    investigation_id,
-                )
-            )
-        pg_conn.commit()
-        return {"new_leads": 0, "goal_achieved": False, "summary": "No novel entities found in batch."}
 
     # Build a compact claims summary for the LLM
     claims_summary = "\n".join(
@@ -222,6 +224,11 @@ def run_harvester(
                     f"Recently extracted claims:\n{claims_summary}\n\n"
                     f"Novel entities not yet in our lead queue:\n{entities_list}\n\n"
                     "Score and filter the novel entities. Only include genuinely relevant leads."
+                    " If there are no novel entities, return no leads but still assess whether "
+                    "any specific future outcomes can be pre-registered for verification."
+                    " Also register at most three specific, falsifiable predictions about what "
+                    "later verification searches may find. Each must include a concrete search plan. "
+                    "Do not claim that any prediction has already been checked."
                 ),
             },
         ],
@@ -231,6 +238,7 @@ def run_harvester(
 
     # ── Persist new leads ────────────────────────────────────────────────────
     inserted = 0
+    predictions_registered = 0
     with pg_conn.cursor() as cur:
         for lead in harvest_result.leads:
             if lead.priority < 20:
@@ -247,8 +255,27 @@ def run_harvester(
             if cur.rowcount == 1:
                 inserted += 1
 
+        for prediction in harvest_result.predictions:
+            statement = prediction.prediction.strip()
+            verification_plan = prediction.verification_plan.strip()
+            if not statement or not verification_plan:
+                raise ValueError("Predictions require both a statement and verification plan")
+            fingerprint = hashlib.sha256(
+                " ".join(statement.lower().split()).encode("utf-8")
+            ).hexdigest()
+            cur.execute(
+                """
+                INSERT INTO investigation_predictions
+                    (investigation_id, prediction, verification_plan, fingerprint)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (investigation_id, fingerprint) DO NOTHING
+                """,
+                (investigation_id, statement, verification_plan, fingerprint),
+            )
+            if cur.rowcount == 1:
+                predictions_registered += 1
+
         # Advance the harvest watermark and update novel_discoveries
-        extra_update = ""
         if last_claim_id:
             cur.execute(
                 """
@@ -273,6 +300,7 @@ def run_harvester(
     )
     return {
         "new_leads":    inserted,
+        "predictions_registered": predictions_registered,
         "goal_achieved": harvest_result.goal_achieved,
         "summary":      harvest_result.goal_progress_summary,
     }
