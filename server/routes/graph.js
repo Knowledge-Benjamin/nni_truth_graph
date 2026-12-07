@@ -917,6 +917,10 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
     const claimId = req.params.id;
     const { decision, note } = req.body;
 
+    if (!/^[1-9]\d*$/.test(claimId)) {
+        return res.status(400).json({ error: 'Invalid claim id' });
+    }
+
     if (!['APPROVE', 'REJECT', 'RETRACT'].includes(decision))
         return res.status(400).json({ error: 'decision must be APPROVE, REJECT, or RETRACT' });
 
@@ -939,7 +943,7 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
         };
 
         // 1. Update PostgreSQL
-        await client.query(`
+        const claimUpdate = await client.query(`
       UPDATE extracted_claims
             SET status         = $1,
                     pipeline_stage = $2,
@@ -949,7 +953,8 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
                           COALESCE(ai_metadata, '{}'::jsonb) || '{"human_review_approved": true}'::jsonb
                       ELSE ai_metadata
                   END
-            WHERE id = $5
+            WHERE id = $5 AND status = 'HUMAN_REVIEW'
+            RETURNING id
         `, [
             statusMap[decision],
             stageMap[decision],
@@ -957,9 +962,12 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
             decision === 'APPROVE',
             claimId
         ]);
+        if (claimUpdate.rowCount === 0) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'Claim is not pending human review' });
+        }
 
-        // 2. Insert into the Graph Outbox for Neo4j background processing
-        // This ensures the Neo4j write and Postgres state-change succeed or fail as a single atomic unit.
+        // 2. Persist the graph update intent with the PostgreSQL decision.
         await client.query(`
       INSERT INTO graph_outbox (claim_id, decision, note)
       VALUES ($1, $2, $3)
@@ -1240,7 +1248,7 @@ router.get('/graph/neighborhood/:name', async (req, res) => {
                 object: c.object || '',
                 temporal: c.temporal || '',
                 spatial: c.spatial || '',
-                score: c.epistemic_score || 0,
+                score: c.epistemic_score ?? null,
                 lifecycle: c.lifecycle || 'ACTIVE',
                 is_current: c.is_current,
                 quote_context: c.quote_context || '',
@@ -1336,8 +1344,8 @@ router.get('/graph/neighborhood/:name', async (req, res) => {
                     label: 'Media',
                     url: m.url,
                     phash: m.phash,
-                    synthetic_probability: m.synthetic_probability || 0,
-                    cross_modal_similarity: m.cross_modal_similarity || 0,
+                    synthetic_probability: m.synthetic_probability ?? null,
+                    cross_modal_similarity: m.cross_modal_similarity ?? null,
                 });
                 edgesList.push({
                     id: `msb-${m.claim_id}-${m.url}`,

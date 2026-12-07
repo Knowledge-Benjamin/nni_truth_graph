@@ -13,6 +13,8 @@ For claims reaching STAGE_7_CROSS_REF, this engine:
 import os
 import sys
 import time
+import math
+from datetime import datetime, timezone
 import psycopg2  # type: ignore
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +31,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine/.env'))
 
 from ai_engine.core.epistemic_trust import EpistemicTrustScorer  # type: ignore
+from ai_engine.core.json_utils import parse_json_object
 from ai_engine.core.logger import get_printer  # type: ignore
 print = get_printer(7)  # Cyan
 
@@ -72,11 +75,64 @@ Reply with exactly one word: SUPPORTS, CONTRADICTS, EVOLVES, or NOVEL."""
             ],
             temperature=0.0
         )
-        word = resp.choices[0].message.content.strip().upper().split()[0]
-        return word if word in ("SUPPORTS", "CONTRADICTS", "EVOLVES", "NOVEL") else "NOVEL"
+        content = resp.choices[0].message.content
+        if not content or not content.strip():
+            raise ValueError("Stance detector returned an empty response")
+        word = content.strip().upper().split()[0]
+        if word not in ("SUPPORTS", "CONTRADICTS", "EVOLVES", "NOVEL"):
+            raise ValueError(f"Stance detector returned an invalid label: {word!r}")
+        return word
     except Exception as e:
         print(f"    [STANCE ERROR] {e}")
-        return "NOVEL"
+        raise RuntimeError("Stance detection failed; claim must be retried") from e
+
+
+def _independent_stance_evidence(
+    stance_evidence: list[tuple[int, str, float]],
+    source_by_claim_id: dict[int, str],
+) -> tuple[int, list[float]]:
+    supporting_sources: set[str] = set()
+    contradiction_by_source: dict[str, float] = {}
+
+    for claim_id, stance, score in stance_evidence:
+        source_key = source_by_claim_id.get(claim_id)
+        if not source_key:
+            continue
+        if stance == "SUPPORTS":
+            supporting_sources.add(source_key)
+        elif stance == "CONTRADICTS":
+            contradiction_by_source[source_key] = max(
+                contradiction_by_source.get(source_key, 0.0),
+                score,
+            )
+
+    return len(supporting_sources), list(contradiction_by_source.values())
+
+
+def _route_claim(
+    final_stance: str,
+    routing: str,
+    ai_data: dict,
+    media_synthetic_prob: float | None = None,
+) -> tuple[str, str]:
+    if ai_data.get("human_review_approved") is True:
+        return "PROCESSING", "STAGE_8_MUTATION_QUEUE"
+    if final_stance == "CONTRADICTS":
+        return "PROCESSING", "STAGE_8_MUTATION_QUEUE"
+    if media_synthetic_prob is not None:
+        try:
+            synthetic_probability = float(media_synthetic_prob)
+        except (TypeError, ValueError):
+            return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
+        if (
+            not math.isfinite(synthetic_probability)
+            or not 0.0 <= synthetic_probability <= 1.0
+            or synthetic_probability > 0.85
+        ):
+            return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
+    if routing != "AUTO_APPROVE":
+        return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
+    return "AUTO_APPROVE", "STAGE_8_MUTATION_QUEUE"
 
 
 def cross_ref_worker(worker_id: int):
@@ -87,13 +143,13 @@ def cross_ref_worker(worker_id: int):
         phases = [
             (100, "AND ru.metadata->>'investigation_id' IS NOT NULL"),
         ]
-        try:
-            with psycopg2.connect(DATABASE_URL) as _inv_check:
-                with _inv_check.cursor() as _inv_cur:
-                    _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    _active_inv = _inv_cur.fetchone()[0]
-        except Exception:
-            _active_inv = 0
+        with psycopg2.connect(DATABASE_URL) as _inv_check:
+            with _inv_check.cursor() as _inv_cur:
+                _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
+                active_inv_row = _inv_cur.fetchone()
+                if active_inv_row is None:
+                    raise RuntimeError("Active-investigation count query returned no row")
+                _active_inv = active_inv_row[0]
             
         if _active_inv == 0:
             phases.append((50, "AND ru.metadata->>'investigation_id' IS NULL"))
@@ -110,16 +166,17 @@ def cross_ref_worker(worker_id: int):
                     temporal = None
                     spatial = None
                     conf = None
-                    score = None
                     enrich_target = None
                     src_trust = None
+                    claim_created_at = None
                     ai_metadata = None
 
                     with psycopg2.connect(DATABASE_URL) as pg_conn:
                         with pg_conn.cursor() as cur:
                             cur.execute(f"""
                                 SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
-                                       ec.temporal_anchor, ec.spatial_anchor, ec.extraction_confidence, ec.epistemic_score,
+                                       ec.temporal_anchor, ec.spatial_anchor, ec.extraction_confidence,
+                                       ec.created_at,
                                        ec.enrichment_target_neo4j_id,
                                        s.epistemic_trust_score,
                                        ec.ai_metadata
@@ -139,17 +196,20 @@ def cross_ref_worker(worker_id: int):
                                 pg_conn.rollback()
                                 break
 
-                            claim_id, subj, pred, obj, temporal, spatial, conf, score, enrich_target, src_trust, ai_metadata = row
+                            (
+                                claim_id, subj, pred, obj, temporal, spatial, conf,
+                                claim_created_at, enrich_target, src_trust, ai_metadata,
+                            ) = row
                             cur.execute("UPDATE extracted_claims SET pipeline_stage = 'STAGE_7_CROSS_REF_IN_PROGRESS' WHERE id = %s", (claim_id,))
                             pg_conn.commit()
 
                     if claim_id is None or subj is None or pred is None or obj is None:
                         break
 
-                    import json
                     try:
-                        ai_data = json.loads(ai_metadata) if ai_metadata else {}
-                    except Exception:
+                        ai_data = parse_json_object(ai_metadata)
+                    except (TypeError, ValueError) as metadata_error:
+                        print(f"    [METADATA ERROR] Claim {claim_id}: {metadata_error}")
                         ai_data = {}
                     epistemic_domain = ai_data.get("epistemic_domain", "EMPIRICAL")
 
@@ -158,51 +218,50 @@ def cross_ref_worker(worker_id: int):
                     print(f"  [W-{worker_id}] Cross-Ref: [{pred}] {subj[:25]} -> {obj[:25]}")
 
                     stances = []
-                    contradiction_weights = []
-                    support_count = 0
+                    stance_evidence = []
                     final_matched_id = None
 
                     if enrich_target:
                         stances.append("ENRICHES")
                         final_matched_id = str(enrich_target)
-                        support_count += 1
                         print(f"      -> [W-{worker_id}] ENRICHMENT pass-through. Target: {enrich_target}")
                     else:
-                        try:
-                            with neo4j_driver.session() as session:
-                                records = session.run("""
-                                    MATCH (c:Claim)
-                                    WHERE (toLower(c.subject) CONTAINS toLower($subject)
-                                       OR toLower(c.object) CONTAINS toLower($subject))
-                                      AND coalesce(c.epistemic_domain, 'EMPIRICAL') = $domain
-                                    RETURN c.id AS id, c.subject AS subject,
-                                           c.predicate AS predicate, c.object AS object,
-                                           c.epistemic_score AS score
-                                    LIMIT 20
-                                """, subject=subj[:50], domain=epistemic_domain).data()
+                        with neo4j_driver.session() as session:
+                            records = session.run("""
+                                MATCH (c:Claim)
+                                WHERE (toLower(c.subject) CONTAINS toLower($subject)
+                                   OR toLower(c.object) CONTAINS toLower($subject))
+                                  AND coalesce(c.epistemic_domain, 'EMPIRICAL') = $domain
+                                RETURN c.id AS id, c.subject AS subject,
+                                       c.predicate AS predicate, c.object AS object,
+                                       c.epistemic_score AS score
+                                ORDER BY c.epistemic_score DESC
+                                LIMIT 20
+                            """, subject=subj[:50], domain=epistemic_domain).data()
 
-                                for rec in records:
-                                    if not rec.get("predicate"):
-                                        continue
-                                    existing = {
-                                        "subject": rec["subject"] or "",
-                                        "predicate": rec["predicate"] or "",
-                                        "object": rec["object"] or "",
-                                        "score": float(rec["score"] or 0.4)
-                                    }
-                                    stance = detect_stance(new_claim, existing)
-                                    stances.append(stance)
-
-                                    if stance in ("CONTRADICTS", "EVOLVES", "SUPPORTS") and final_matched_id is None:
-                                        final_matched_id = str(rec["id"])
-
-                                    if stance == "CONTRADICTS":
-                                        contradiction_weights.append(existing["score"])
-                                    elif stance in ("SUPPORTS", "EVOLVES"):
-                                        support_count += 1
-
-                        except Exception as neo_err:
-                            print(f"    [NEO4J] {neo_err}")
+                            for rec in records:
+                                if not rec.get("predicate") or rec.get("id") is None:
+                                    continue
+                                existing = {
+                                    "subject": rec["subject"] or "",
+                                    "predicate": rec["predicate"] or "",
+                                    "object": rec["object"] or "",
+                                    "score": float(
+                                        rec["score"] if rec["score"] is not None else 0.5
+                                    )
+                                }
+                                stance = detect_stance(new_claim, existing)
+                                stances.append(stance)
+                                if stance in ("SUPPORTS", "CONTRADICTS", "EVOLVES"):
+                                    try:
+                                        stance_evidence.append(
+                                            (int(rec["id"]), stance, existing["score"])
+                                        )
+                                    except (TypeError, ValueError):
+                                        print(
+                                            f"    [STANCE PROVENANCE] Non-numeric claim id "
+                                            f"{rec['id']!r}; excluded from evidence count."
+                                        )
 
                     if "ENRICHES" in stances:
                         final_stance = "ENRICHES"
@@ -215,37 +274,94 @@ def cross_ref_worker(worker_id: int):
                     else:
                         final_stance = "NOVEL"
 
-                    src_tier = 1 if src_trust >= 0.80 else (2 if src_trust >= 0.50 else 3)
+                    if enrich_target is None:
+                        matched_stance = next(
+                            (stance for stance in ("CONTRADICTS", "EVOLVES", "SUPPORTS")
+                             if stance in stances),
+                            None,
+                        )
+                        if matched_stance:
+                            for stance_claim_id, stance, _ in stance_evidence:
+                                if stance == matched_stance:
+                                    final_matched_id = str(stance_claim_id)
+                                    break
+
+                    src_tier = _scorer.source_tier_for_reliability(src_trust)
+                    if claim_created_at and claim_created_at.tzinfo is None:
+                        claim_created_at = claim_created_at.replace(tzinfo=timezone.utc)
+                    claim_age_days = (
+                        max(0, (datetime.now(timezone.utc) - claim_created_at).days)
+                        if claim_created_at else 0
+                    )
+                    with psycopg2.connect(DATABASE_URL) as pg_conn:
+                        with pg_conn.cursor() as cur:
+                            cur.execute("""
+                                SELECT cc.discovered_at, cc.source_tier, cc.source_trust,
+                                       COALESCE(ru.source_id, cc.source_id),
+                                       cc.raw_article_id, cc.evidence_source,
+                                       NULLIF(LOWER(s.domain), '')
+                                FROM claim_corroborations cc
+                                LEFT JOIN raw_articles ra ON cc.raw_article_id = ra.id
+                                LEFT JOIN raw_urls ru ON ra.url_id = ru.id
+                                LEFT JOIN sources s ON s.id = COALESCE(ru.source_id, cc.source_id)
+                                WHERE cc.claim_id = %s
+                            """, (claim_id,))
+                            corroboration_records = [
+                                {
+                                    "timestamp": r[0],
+                                    "source_tier": r[1],
+                                    "source_trust": r[2],
+                                    "source_key": r[6] or (
+                                        f"source-id:{r[3]}" if r[3] is not None
+                                        else r[5] if r[5] is not None else r[4]
+                                    ),
+                                }
+                                for r in cur.fetchall()
+                            ]
+
+                            matched_ids = [
+                                claim_id for claim_id, _, _ in stance_evidence
+                            ]
+                            source_by_claim_id = {}
+                            if matched_ids:
+                                cur.execute("""
+                                    SELECT ec.id,
+                                           COALESCE(
+                                               NULLIF(LOWER(s.domain), ''),
+                                               'source-id:' || ru.source_id::text
+                                           ) AS source_key
+                                    FROM extracted_claims ec
+                                    JOIN raw_articles ra ON ec.article_id = ra.id
+                                    JOIN raw_urls ru ON ra.url_id = ru.id
+                                    LEFT JOIN sources s ON ru.source_id = s.id
+                                    WHERE ec.id = ANY(%s)
+                                """, (matched_ids,))
+                                source_by_claim_id = {
+                                    int(row[0]): row[1]
+                                    for row in cur.fetchall()
+                                    if row[1]
+                                }
+
+                    support_count, contradiction_weights = _independent_stance_evidence(
+                        stance_evidence, source_by_claim_id
+                    )
+
                     new_score = _scorer.calculate_epistemic_score(
-                        extraction_confidence=conf or 0.5,
+                        extraction_confidence=conf,
                         source_tier=src_tier,
                         support_count=support_count,
                         contradiction_weights=contradiction_weights,
-                        days_since_extracted=0,
-                        historical_source_reliability=src_trust or 0.40,
-                        media_synthetic_prob=ai_data.get("synthetic_probability")
+                        days_since_extracted=claim_age_days,
+                        historical_source_reliability=src_trust,
+                        corroboration_records=corroboration_records,
                     )
 
                     routing = _scorer.determine_routing(new_score)
 
-                    # ── Routing Decision ──
-                    # If it contradicts the graph, we MUST pass it to S8 (Neo4j) so S9 can
-                    # process the contradiction, create the Controversy node, and route it to
-                    # HUMAN_REVIEW with full context.
-                    if ai_data.get("human_review_approved") is True:
-                        # A human approval is authoritative; do not create a second hold
-                        # merely because the post-dedup score is below the normal threshold.
-                        new_status = "PROCESSING"
-                        out_stage = "STAGE_8_MUTATION_QUEUE"
-                    elif final_stance == "CONTRADICTS":
-                        new_status = "PROCESSING"
-                        out_stage = "STAGE_8_MUTATION_QUEUE"
-                    elif routing in ("HUMAN_REVIEW", "AUTO_REJECT"):
-                        new_status = routing
-                        out_stage = "STAGE_HELD_FOR_REVIEW"
-                    else:
-                        new_status = "AUTO_APPROVE"
-                        out_stage = "STAGE_8_MUTATION_QUEUE"
+                    media_synthetic_prob = ai_data.get("synthetic_probability")
+                    new_status, out_stage = _route_claim(
+                        final_stance, routing, ai_data, media_synthetic_prob
+                    )
 
                     with psycopg2.connect(DATABASE_URL) as pg_conn:
                         with pg_conn.cursor() as cur:
@@ -259,22 +375,42 @@ def cross_ref_worker(worker_id: int):
 
                             cur.execute("""
                                 UPDATE claim_provenance
-                                SET neo4j_stance = %s, neo4j_matched_claim_id = %s
+                                SET neo4j_stance = %s,
+                                    neo4j_matched_claim_id = %s,
+                                    evolution_processed_at = NULL
                                 WHERE claim_id = %s
                             """, (final_stance, final_matched_id, claim_id))
                             pg_conn.commit()
 
-                    print(f"      -> [W-{worker_id}] {final_stance} | Score: {new_score:.3f} | Route: {routing}")
+                    print(
+                        f"      -> [W-{worker_id}] {final_stance} | Score: {new_score:.3f} "
+                        f"| Score route: {routing} | Pipeline: {new_status} -> {out_stage} "
+                        f"| Inputs: extraction_confidence={conf!r}, source_trust={src_trust!r}, "
+                        f"cross_modal_similarity={ai_data.get('cross_modal_similarity')!r}, "
+                        f"synthetic_probability={media_synthetic_prob!r}"
+                    )
                     items_processed += 1
                     time.sleep(0.2)
 
                 except Exception as loop_err:
                     print(f"  [ERROR W-{worker_id}] {loop_err}. Rolling back to keep in queue.")
                     try:
-                        with psycopg2.connect(DATABASE_URL) as rollback_conn:
-                            rollback_conn.rollback()
-                    except Exception:
-                        pass
+                        if claim_id is not None:
+                            with psycopg2.connect(DATABASE_URL) as retry_conn:
+                                with retry_conn.cursor() as retry_cur:
+                                    retry_cur.execute("""
+                                        UPDATE extracted_claims
+                                        SET pipeline_stage = 'STAGE_7_CROSS_REF'
+                                        WHERE id = %s
+                                          AND pipeline_stage = 'STAGE_7_CROSS_REF_IN_PROGRESS'
+                                          AND status = 'PROCESSING'
+                                    """, (claim_id,))
+                                retry_conn.commit()
+                    except Exception as retry_error:
+                        print(
+                            f"  [REQUEUE ERROR W-{worker_id}] Claim {claim_id}: "
+                            f"{retry_error}"
+                        )
                     time.sleep(10)
     except Exception as fatal:
         print(f"[FATAL W-{worker_id}] {fatal}")
@@ -287,8 +423,21 @@ def process_cross_ref_queue():
         conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cur = conn.cursor()
+        cur.execute("""
+            UPDATE extracted_claims
+            SET pipeline_stage = 'STAGE_7_CROSS_REF'
+            WHERE pipeline_stage = 'STAGE_7_CROSS_REF_IN_PROGRESS'
+              AND status = 'PROCESSING'
+        """)
+        recovered = cur.rowcount
+        if recovered:
+            print(f"[Stage 7] Requeued {recovered} interrupted cross-reference claim(s).")
+
         cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv = cur.fetchone()[0]
+        active_inv_row = cur.fetchone()
+        if active_inv_row is None:
+            raise RuntimeError("Active-investigation count query returned no row")
+        active_inv = active_inv_row[0]
 
         if active_inv > 0:
             cur.execute("""

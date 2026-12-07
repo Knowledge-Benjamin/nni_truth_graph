@@ -3,6 +3,7 @@ import sys
 import time
 import json
 import base64
+import math
 import requests
 import psycopg2
 from psycopg2.extras import Json
@@ -215,7 +216,15 @@ def process_video():
                                 data = resp.json()
                                 # We have N outputs for N frames. Average the synth probs.
                                 synth_probs = data.get("synthetic_prob", [])
-                                final_synth_prob = max(synth_probs) if synth_probs else 0.0
+                                valid_synth_probs = []
+                                for probability in synth_probs:
+                                    try:
+                                        probability = float(probability)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if math.isfinite(probability) and 0.0 <= probability <= 1.0:
+                                        valid_synth_probs.append(probability)
+                                final_synth_prob = max(valid_synth_probs) if valid_synth_probs else None
                                 
                                 # Take the middle frame's properties for the graph representation
                                 mid = len(frames_b64) // 2
@@ -229,9 +238,13 @@ def process_video():
                                     cursor.execute("""
                                         INSERT INTO media_provenance (raw_article_id, media_url, phash, clip_embedding, synthetic_probability)
                                         VALUES (%s, %s, %s, %s::vector, %s)
-                                    """, (article_id, data_uri, phash, embed, float(final_synth_prob)))
+                                    """,                                     (
+                                        article_id, data_uri, phash, embed,
+                                        float(final_synth_prob) if final_synth_prob is not None else None,
+                                    ))
                                 
-                                print(f"      -> [VISION SUCCESS] Mapped video keyframes. Deepfake Top Score: {final_synth_prob:.2f}")
+                                synth_label = f"{final_synth_prob:.2f}" if final_synth_prob is not None else "unknown"
+                                print(f"      -> [VISION SUCCESS] Mapped video keyframes. Deepfake Top Score: {synth_label}")
                                 
                                 # Save keyframes into raw_articles metadata so stage 4 can VLM them
                                 cursor.execute("""

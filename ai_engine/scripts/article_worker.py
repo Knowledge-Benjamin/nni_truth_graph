@@ -37,6 +37,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../.env'))
 
 from ai_engine.core.groq_pool import groq_pool  # type: ignore
+from ai_engine.core.json_utils import parse_json_object
 
 logging.basicConfig(level=logging.INFO, format='[ArticleWorker] %(message)s')
 log = logging.getLogger(__name__)
@@ -163,8 +164,8 @@ def fetch_entity_claims(entity_name: str) -> list[dict]:
                 
                 # Parse visual AI metadata
                 try:
-                    c['synthetic_prob'] = json.loads(c.get('ai_metadata') or '{}').get('synthetic_probability')
-                except Exception:
+                    c['synthetic_prob'] = parse_json_object(c.get('ai_metadata')).get('synthetic_probability')
+                except (TypeError, ValueError):
                     c['synthetic_prob'] = None
                     
         pg_conn.close()

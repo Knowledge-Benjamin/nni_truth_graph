@@ -29,6 +29,19 @@ from ai_engine.core.searxng_client import SearXNGUnavailable, request_searxng_ro
 from ai_engine.core.source_utils import resolve_source_for_url
 
 SEARXNG_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+MAX_SEARCH_ATTEMPTS = 5
+SEARCH_RETRY_BASE_SECONDS = 30
+SEARCH_RETRY_MAX_SECONDS = 600
+
+
+def _search_retry_delay(attempt_number: int) -> int:
+    return min(SEARCH_RETRY_BASE_SECONDS * (2 ** max(attempt_number - 1, 0)), SEARCH_RETRY_MAX_SECONDS)
+
+
+def _search_retry_plan(attempt_number: int) -> tuple[str, int]:
+    if attempt_number >= MAX_SEARCH_ATTEMPTS:
+        return "IRRELEVANT", 0
+    return "PENDING", _search_retry_delay(attempt_number)
 
 
 def create_searxng_headers(secret: str = "") -> dict:
@@ -228,10 +241,11 @@ def run_lead_agent(
         # This is the same pattern used by existing worker.py and outbox_worker.js
         cur.execute(
             """
-            SELECT id, entity_name, lead_type, priority, context
+            SELECT id, entity_name, lead_type, priority, context, search_attempts
             FROM investigation_leads
             WHERE investigation_id = %s
               AND status = 'PENDING'
+              AND (next_search_at IS NULL OR next_search_at <= NOW())
             ORDER BY priority DESC, created_at ASC
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -247,18 +261,29 @@ def run_lead_agent(
         entity     = row["entity_name"]
         lead_type  = row["lead_type"]
         lead_context = row.get("context") or ""
+        attempt_number = (row.get("search_attempts") or 0) + 1
 
         # Mark as CLAIMED immediately so no other agent touches it
         cur.execute(
             """
             UPDATE investigation_leads
-            SET status = 'CLAIMED', claimed_at = NOW()
+            SET status = 'CLAIMED',
+                claimed_at = NOW(),
+                search_attempts = search_attempts + 1,
+                next_search_at = NULL,
+                last_search_error = NULL
             WHERE id = %s
             """,
             (lead_id,)
         )
         pg_conn.commit()
-        claimed_lead = {"id": lead_id, "entity": entity, "lead_type": lead_type, "context": lead_context}
+        claimed_lead = {
+            "id": lead_id,
+            "entity": entity,
+            "lead_type": lead_type,
+            "context": lead_context,
+            "attempt_number": attempt_number,
+        }
 
     if not claimed_lead:
         return False
@@ -267,8 +292,12 @@ def run_lead_agent(
     lead_id   = claimed_lead["id"]
     lead_type = claimed_lead["lead_type"]
     lead_context = claimed_lead.get("context") or ""
+    attempt_number = claimed_lead["attempt_number"]
 
-    print(f"[LeadAgent] Claimed lead #{lead_id} [{lead_type}]: '{entity}'")
+    print(
+        f"[LeadAgent] Claimed lead #{lead_id} [{lead_type}] "
+        f"(search attempt {attempt_number}/{MAX_SEARCH_ATTEMPTS}): '{entity}'"
+    )
 
     # ── Execute Domain-Specific Tools ────────────────────────────────────────
     # Based on lead_type, we execute specific OSINT APIs to gather structured data.
@@ -397,8 +426,9 @@ def run_lead_agent(
         ]
 
     # ── Execute queries on SearXNG and inject URLs into raw_urls ────────────
-    injected = 0
     search_results_seen: list[dict] = []
+    already_attached = 0
+    search_failures: list[str] = []
     followups_generated = False
     query_index = 0
     while query_index < len(queries) and query_index < 6:
@@ -414,27 +444,36 @@ def run_lead_agent(
                 retries=2,
             )
             if resp.status_code != 200:
+                search_failures.append(f"HTTP {resp.status_code}")
                 continue
 
             results = []
-            try:
-                results = resp.json().get("results") or resp.json().get("data") or resp.json().get("hits") or []
-            except Exception:
-                pass
+            if not resp.headers.get("Content-Type", "").startswith("text/html"):
+                payload = resp.json()
+                if not isinstance(payload, dict) or not any(
+                    key in payload for key in ("results", "data", "hits")
+                ):
+                    raise ValueError("SearXNG returned an invalid results payload")
+                results = payload.get("results") or payload.get("data") or payload.get("hits") or []
             if isinstance(results, dict):
                 results = results.get("results") or results.get("data") or []
             if not isinstance(results, list):
-                results = []
+                raise ValueError("SearXNG results must be a list")
 
-            search_results_seen.extend(r for r in results if isinstance(r, dict))
+            if not results:
+                print(f"[LeadAgent] SearXNG returned 0 results for lead #{lead_id}, query {query_index}")
 
             if not results and resp.headers.get("Content-Type", "").startswith("text/html"):
                 fallback_urls = extract_searxng_html_links(resp.text)
                 if fallback_urls:
                     results = [{"url": url} for url in fallback_urls]
 
+            search_results_seen.extend(r for r in results if isinstance(r, dict))
+
             with pg_conn.cursor() as cur:
                 for r in results:
+                    if not isinstance(r, dict):
+                        continue
                     url = r.get("url", "")
                     if not url:
                         continue
@@ -467,7 +506,16 @@ def run_lead_agent(
                             }),
                         )
                     )
-                    injected += 1
+                    if cur.fetchone() is not None:
+                        injected += 1
+                    else:
+                        cur.execute(
+                            "SELECT metadata ->> 'investigation_id' FROM raw_urls WHERE url = %s",
+                            (url,),
+                        )
+                        existing = cur.fetchone()
+                        if existing and existing[0] == str(investigation_id):
+                            already_attached += 1
             pg_conn.commit()
             time.sleep(0.5)  # polite gap between SearXNG calls
 
@@ -490,27 +538,70 @@ def run_lead_agent(
 
         except SearXNGUnavailable as e:
             print(f"[LeadAgent] Search unavailable for '{query}'; URLs were not inserted: {e}")
+            search_failures.append("SearXNG unavailable")
         except Exception as e:
             print(f"[LeadAgent] SearXNG query failed for '{query}': {e}")
+            search_failures.append(type(e).__name__)
 
-    # ── Mark the lead as EXPLORED ────────────────────────────────────────────
+    attached_url_count = injected + already_attached
     with pg_conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE investigation_leads
-            SET status = 'EXPLORED', explored_at = NOW()
-            WHERE id = %s
-            """,
-            (lead_id,)
-        )
-        cur.execute(
-            """
-            UPDATE investigations
-            SET leads_explored = leads_explored + 1
-            WHERE id = %s
-            """,
-            (investigation_id,)
-        )
+        if attached_url_count:
+            cur.execute(
+                """
+                UPDATE investigation_leads
+                SET status = 'EXPLORED',
+                    explored_at = NOW(),
+                    last_search_error = NULL
+                WHERE id = %s
+                """,
+                (lead_id,)
+            )
+            cur.execute(
+                """
+                UPDATE investigations
+                SET leads_explored = leads_explored + 1
+                WHERE id = %s
+                """,
+                (investigation_id,)
+            )
+            outcome = "EXPLORED"
+        else:
+            reason = (
+                "SearXNG unavailable or returned no attachable URLs"
+                if search_failures
+                else "Search returned no attachable URLs"
+            )
+            retry_status, retry_delay = _search_retry_plan(attempt_number)
+            if retry_status == "IRRELEVANT":
+                cur.execute(
+                    """
+                    UPDATE investigation_leads
+                    SET status = 'IRRELEVANT',
+                        explored_at = NOW(),
+                        next_search_at = NULL,
+                        last_search_error = %s
+                    WHERE id = %s
+                    """,
+                    (reason, lead_id),
+                )
+                outcome = "IRRELEVANT (retry limit reached)"
+            else:
+                cur.execute(
+                    """
+                    UPDATE investigation_leads
+                    SET status = 'PENDING',
+                        claimed_at = NULL,
+                        explored_at = NULL,
+                        next_search_at = NOW() + (%s * INTERVAL '1 second'),
+                        last_search_error = %s
+                    WHERE id = %s
+                    """,
+                    (retry_delay, reason, lead_id),
+                )
+                outcome = f"deferred for retry in {retry_delay}s"
     pg_conn.commit()
-    print(f"[LeadAgent] Lead #{lead_id} EXPLORED — {injected} URLs injected into pipeline")
+    print(
+        f"[LeadAgent] Lead #{lead_id} {outcome} — "
+        f"{injected} new URLs, {already_attached} already attached"
+    )
     return True

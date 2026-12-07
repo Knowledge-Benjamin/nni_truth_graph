@@ -31,8 +31,22 @@ def run_migration():
             quote_context TEXT,
             source_tier INTEGER DEFAULT 3,
             source_trust FLOAT DEFAULT 0.40,
+            source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+            evidence_url TEXT,
+            evidence_source TEXT,
             discovered_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+        """)
+        cur.execute("""
+        ALTER TABLE claim_corroborations
+            ADD COLUMN IF NOT EXISTS source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+            ADD COLUMN IF NOT EXISTS evidence_url TEXT,
+            ADD COLUMN IF NOT EXISTS evidence_source TEXT;
+        ALTER TABLE extracted_claims
+            ADD COLUMN IF NOT EXISTS last_revalidated_at TIMESTAMPTZ;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_claim_corroborations_evidence_url
+            ON claim_corroborations (claim_id, evidence_url)
+            WHERE evidence_url IS NOT NULL;
         """)
         
         # Index for fast lookups during Graph Mutation / Epistemic Scoring

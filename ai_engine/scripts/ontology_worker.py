@@ -1,9 +1,9 @@
 # pyre-ignore-all-errors
 import os
 import time
-import json
 import sys
 from typing import List
+import psycopg2  # type: ignore
 from pydantic import BaseModel  # type: ignore
 
 # Make console logging safe on Windows terminals that use cp1252 instead of UTF-8.
@@ -33,6 +33,7 @@ load_dotenv()  # also load from current-working directory for safety
 
 from core.llm_router import llm_pool as groq_pool  # type: ignore  # unified multi-provider LLM router
 
+DATABASE_URL = os.getenv("DATABASE_URL")
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
@@ -136,6 +137,24 @@ def mark_ontology_attempt(entity_name, succeeded=False):
                 name=entity_name,
             )
 
+
+def check_active_investigations() -> bool:
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not configured")
+
+    pg_conn = psycopg2.connect(DATABASE_URL)
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
+            row = cur.fetchone()
+        if row is None:
+            raise RuntimeError("The active-investigation query returned no count")
+        active_count = row[0]
+        return active_count > 0
+    finally:
+        pg_conn.close()
+
+
 def run_evaluation_cycle():
     """Main daemon loop for continuously evaluating the graph."""
     print("[Ontology Daemon] Waking up to scan for orphaned Entities...")
@@ -201,16 +220,14 @@ if __name__ == "__main__":
     print("==================================================")
     while True:
         try:
-            pg_conn = psycopg2.connect(DATABASE_URL)
-            with pg_conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                active_inv = cur.fetchone()[0]
-            pg_conn.close()
+            active_inv = check_active_investigations()
         except Exception as e:
             print(f"Failed to check investigations: {e}")
-            active_inv = 0
+            print("[Ontology Daemon] Database gate unavailable. Deferring ontology scan for 30s.")
+            time.sleep(30)
+            continue
 
-        if active_inv > 0:
+        if active_inv:
             print("[LOCKED] Investigation active. Ontology engine sleeping for 30s...")
             time.sleep(30)
             continue

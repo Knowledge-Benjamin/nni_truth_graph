@@ -3,6 +3,7 @@ import time
 import gzip
 import hashlib
 import json
+import math
 import threading
 import psycopg2
 from psycopg2.extras import Json
@@ -361,12 +362,26 @@ def scraper_worker(worker_id):
                                             data = resp.json()
                                             embed = data["embeddings"][0]
                                             phash = data.get("phashes", [None])[0]
-                                            synth_prob = data.get("synthetic_prob", [0.0])[0]
+                                            raw_synthetic_probs = data.get("synthetic_prob")
+                                            synth_prob = (
+                                                raw_synthetic_probs[0]
+                                                if isinstance(raw_synthetic_probs, list) and raw_synthetic_probs
+                                                else None
+                                            )
+                                            if synth_prob is not None:
+                                                synth_prob = float(synth_prob)
+                                                if not math.isfinite(synth_prob) or not 0.0 <= synth_prob <= 1.0:
+                                                    print("      -> [VISION WARNING] Invalid synthetic probability; retaining unknown.")
+                                                    synth_prob = None
                                             cursor.execute(f"""
                                                 INSERT INTO media_provenance (raw_article_id, media_url, phash, clip_embedding, synthetic_probability)
                                                 VALUES (%s, %s, %s, %s::vector, %s)
-                                            """, (article_id, image_url, phash, embed, float(synth_prob)))
-                                            print(f"      -> [VISION W-{worker_id}] Linked Hero Image via SigLIP Vector (Deepfake Prob: {synth_prob:.2f}).")
+                                            """, (
+                                                article_id, image_url, phash, embed,
+                                                float(synth_prob) if synth_prob is not None else None,
+                                            ))
+                                            synth_label = f"{synth_prob:.2f}" if synth_prob is not None else "unknown"
+                                            print(f"      -> [VISION W-{worker_id}] Linked Hero Image via SigLIP Vector (Deepfake Prob: {synth_label}).")
                                         else:
                                             # Store url silently if server offline
                                             cursor.execute("INSERT INTO media_provenance (raw_article_id, media_url) VALUES (%s, %s)", (article_id, image_url))

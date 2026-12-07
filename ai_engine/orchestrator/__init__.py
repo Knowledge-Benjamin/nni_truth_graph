@@ -36,7 +36,7 @@ from ai_engine.core.searxng_client import SearXNGUnavailable, get_searxng_urls, 
 SEARXNG_URLS = get_searxng_urls()
 SEARXNG_URL  = SEARXNG_URLS[0] if SEARXNG_URLS else ""
 
-from .triage    import triage_target, persist_triage
+from .triage    import triage_target, persist_triage, ensure_primary_target_lead
 from .lead_agent import run_lead_agent
 from .harvester  import run_harvester
 from .terminator import check_termination, complete_investigation
@@ -141,14 +141,17 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
             if resp.status_code != 200:
                 continue
             results = []
-            try:
-                results = resp.json().get("results") or resp.json().get("data") or resp.json().get("hits") or []
-            except Exception:
-                results = []
+            if not resp.headers.get("Content-Type", "").startswith("text/html"):
+                payload = resp.json()
+                if not isinstance(payload, dict) or not any(
+                    key in payload for key in ("results", "data", "hits")
+                ):
+                    raise ValueError("SearXNG returned an invalid results payload")
+                results = payload.get("results") or payload.get("data") or payload.get("hits") or []
             if isinstance(results, dict):
                 results = results.get("results") or results.get("data") or []
             if not isinstance(results, list):
-                results = []
+                raise ValueError("SearXNG results must be a list")
             if not results and resp.headers.get("Content-Type", "").startswith("text/html"):
                 fallback_urls = extract_searxng_html_links(resp.text)
                 if fallback_urls:
@@ -279,6 +282,27 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                     _checkpoint_investigation_state(pg_conn, inv_id, findings, phase="triage_failed", extra={"error": str(e)})
                     print(f"[Orchestrator] Triage failed for #{inv_id}: {e}")
 
+            primary_target = findings.get("canonical_target") or target
+            primary_type = findings.get("target_type")
+            primary_target_action = ensure_primary_target_lead(
+                inv_id, primary_target, primary_type, pg_conn
+            )
+            if primary_target_action:
+                print(
+                    f"[Orchestrator] {primary_target_action.capitalize()} primary target lead "
+                    f"for investigation #{inv_id}: '{primary_target}'"
+                )
+            if not findings.get("primary_target_lead_seeded"):
+                findings = dict(findings)
+                findings["primary_target_lead_seeded"] = True
+                _checkpoint_investigation_state(
+                    pg_conn,
+                    inv_id,
+                    findings,
+                    phase="primary_target_seed",
+                    extra={"primary_target_lead_seeded": True},
+                )
+
             # ── Step 2: Harvest — read pipeline output, score new leads ─────────
             try:
                 harvest = run_harvester(
@@ -297,6 +321,7 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                     extra={
                         "last_harvest_summary": harvest.get("summary"),
                         "new_leads": harvest.get("new_leads", 0),
+                        "last_harvest_novel_count": harvest.get("new_leads", 0),
                         "goal_achieved": harvest.get("goal_achieved", False),
                     },
                 )
@@ -312,6 +337,7 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                 print(f"[Orchestrator] Harvester failed for #{inv_id}: {e}")
 
             # ── Step 2b: Incrementally update the living investigation report ─────
+            report_conn = None
             try:
                 report_conn = psycopg2.connect(DATABASE_URL)
                 report_conn.autocommit = False
@@ -332,12 +358,12 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                     extra={"report_writer": "completed"},
                 )
             except Exception as e:
-                try:
-                    pg_conn = _ensure_orchestrator_connection(pg_conn)
-                except Exception:
-                    pass
+                pg_conn = _ensure_orchestrator_connection(pg_conn)
                 _checkpoint_investigation_state(pg_conn, inv_id, findings, phase="report_tick_failed", extra={"error": str(e)})
                 print(f"[Orchestrator] Report writer failed for #{inv_id} (non-fatal): {e}")
+            finally:
+                if report_conn is not None:
+                    report_conn.close()
 
             # ── Step 3: Check termination before spinning up agents ───────────────
             should_stop, reason = check_termination(inv_id, pg_conn)

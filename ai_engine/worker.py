@@ -533,6 +533,16 @@ def _ensure_schema() -> None:
             END
             $$;
         """)
+        cur.execute("""
+            ALTER TABLE investigation_leads
+                ADD COLUMN IF NOT EXISTS search_attempts INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS next_search_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS last_search_error TEXT;
+        """)
+        cur.execute("""
+            ALTER TABLE extracted_claims
+                ADD COLUMN IF NOT EXISTS resolution_started_at TIMESTAMP WITH TIME ZONE;
+        """)
         
         cur.close()
         conn.close()

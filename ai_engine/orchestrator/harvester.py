@@ -117,7 +117,8 @@ def run_harvester(
                                 (investigation_id, neighbor_name, priority, f"Discovered in graph as a neighbor of {entity_name} with relationship: {rec['rel_type']}")
                             )
                             known_entities.add(neighbor_name)
-                            graph_inserted += 1
+                            if cur.rowcount == 1:
+                                graph_inserted += 1
                     pg_conn.commit()
                 except Exception as ne:
                     print(f"[Harvester] Neo4j neighbor fetch for '{entity_name}' failed: {ne}")
@@ -132,14 +133,15 @@ def run_harvester(
     with pg_conn.cursor(cursor_factory=RealDictCursor) as cur:
         cur.execute(
             """
-            SELECT ec.subject, ec.predicate, ec.object_entity,
+            SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
                    ec.epistemic_score, ec.extraction_confidence,
                    ru.metadata->>'lead_entity' AS source_lead
             FROM extracted_claims ec
             JOIN raw_articles ra ON ra.id = ec.article_id
             JOIN raw_urls     ru ON ru.id = ra.url_id
             WHERE (ru.metadata->>'investigation_id')::int = %s
-              AND ec.status = 'GRAPH_COMMITTED'
+              AND ec.pipeline_stage = 'COMPLETE'
+              AND ec.status IN ('GRAPH_COMMITTED', 'HUMAN_REVIEW')
               AND ec.id > COALESCE(
                   (SELECT (findings->>'last_harvested_claim_id')::int FROM investigations WHERE id = %s),
                   0
@@ -154,7 +156,7 @@ def run_harvester(
     if not raw_claims:
         return {"new_leads": 0, "goal_achieved": False, "summary": "No new committed claims to harvest."}
 
-    last_claim_id = int(raw_claims[-1]["id"]) if "id" in raw_claims[0] else None
+    last_claim_id = int(raw_claims[-1]["id"])
 
     # Collect candidate entities from all claims
     candidate_entities: set[str] = set()
@@ -175,6 +177,19 @@ def run_harvester(
     novel_candidates = [e for e in candidate_entities if e not in known_entities]
 
     if not novel_candidates:
+        with pg_conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE investigations
+                SET findings = findings || %s::jsonb
+                WHERE id = %s
+                """,
+                (
+                    Json({"last_harvested_claim_id": last_claim_id}),
+                    investigation_id,
+                )
+            )
+        pg_conn.commit()
         return {"new_leads": 0, "goal_achieved": False, "summary": "No novel entities found in batch."}
 
     # Build a compact claims summary for the LLM
@@ -229,7 +244,8 @@ def run_harvester(
                 """,
                 (investigation_id, lead.entity_name, lead.lead_type, lead.priority, lead.relevance_reason)
             )
-            inserted += 1
+            if cur.rowcount == 1:
+                inserted += 1
 
         # Advance the harvest watermark and update novel_discoveries
         extra_update = ""

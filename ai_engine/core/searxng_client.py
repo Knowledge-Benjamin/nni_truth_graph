@@ -2,8 +2,30 @@ import os
 import re
 import time
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 import requests
+
+
+def _extract_results(response: requests.Response) -> list[Any] | None:
+    try:
+        payload = response.json()
+    except (ValueError, AttributeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+
+    results = payload.get("results") or payload.get("data") or payload.get("hits") or []
+    if isinstance(results, dict):
+        results = results.get("results") or results.get("data") or []
+    return results if isinstance(results, list) else None
+
+
+def _has_empty_json_results(response: requests.Response, params: dict[str, Any] | None) -> bool:
+    if response.status_code != 200 or not params:
+        return False
+    results = _extract_results(response)
+    return results == []
 
 
 def _should_retry_without_time_range(response: requests.Response, params: dict[str, Any] | None) -> bool:
@@ -13,14 +35,7 @@ def _should_retry_without_time_range(response: requests.Response, params: dict[s
         return False
     if params.get("time_range") is None:
         return False
-    try:
-        payload = response.json()
-    except Exception:
-        return False
-    results = payload.get("results") or payload.get("data") or payload.get("hits") or []
-    if isinstance(results, dict):
-        results = results.get("results") or results.get("data") or []
-    return isinstance(results, list) and len(results) == 0
+    return _has_empty_json_results(response, params)
 
 
 DEFAULT_TIMEOUT_SECONDS = int(os.getenv("SEARXNG_TIMEOUT_SECONDS", "10"))
@@ -61,6 +76,7 @@ def request_searxng_rotating(
     """Query configured endpoints and fail over when one is rate-limited or down."""
     endpoints = list(urls) if urls is not None else get_searxng_urls()
     failures: list[str] = []
+    empty_response: tuple[requests.Response, str] | None = None
     for endpoint in endpoints:
         try:
             response = request_searxng(
@@ -72,11 +88,17 @@ def request_searxng_rotating(
                 retries=retries,
                 backoff_seconds=backoff_seconds,
             )
+            if _has_empty_json_results(response, params):
+                empty_response = (response, endpoint)
+                continue
             return response, endpoint
         except requests.RequestException as exc:
             status = getattr(exc.response, "status_code", None)
-            failures.append(f"{endpoint} ({status or type(exc).__name__})")
+            host = urlsplit(endpoint).hostname or "configured endpoint"
+            failures.append(f"{host} ({status or type(exc).__name__})")
 
+    if empty_response:
+        return empty_response
     if not endpoints:
         raise SearXNGUnavailable("No SEARXNG_URL endpoints are configured")
     raise SearXNGUnavailable("All SearXNG endpoints failed: " + ", ".join(failures))

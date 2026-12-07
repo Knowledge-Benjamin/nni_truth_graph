@@ -271,9 +271,11 @@ def common_crawl_first_seen(url: str) -> datetime | None:
         print(f"  [CC ERROR] {repr(e)} | Retrying {url[:30]}...")
         raise e
 
-def fire_new_ingestion(pg_conn, url: str, source_name: str):
+def fire_new_ingestion(url: str, source_name: str):
     """Insert a newly discovered original source URL into the Stage 1 queue."""
+    pg_conn = None
     try:
+        pg_conn = psycopg2.connect(DATABASE_URL)
         with pg_conn.cursor() as cur:
             # Upsert a 'DISCOVERED' source record
             cur.execute("""
@@ -286,6 +288,8 @@ def fire_new_ingestion(pg_conn, url: str, source_name: str):
             if not row:
                 cur.execute("SELECT id FROM sources WHERE url = %s", (url,))
                 row = cur.fetchone()
+            if not row:
+                raise RuntimeError(f"Unable to resolve source record for discovered URL: {url}")
             source_id = row[0]
 
             # Queue the URL for scraping
@@ -297,8 +301,12 @@ def fire_new_ingestion(pg_conn, url: str, source_name: str):
             pg_conn.commit()
             print(f"      -> [FIRED INGESTION] New original source queued: {url[:60]}")  # type: ignore[index]
     except Exception as e:
-        pg_conn.rollback()
+        if pg_conn is not None and not pg_conn.closed:
+            pg_conn.rollback()
         print(f"      [INGESTION FIRE ERROR] {e}")
+    finally:
+        if pg_conn is not None and not pg_conn.closed:
+            pg_conn.close()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # NEO4J CROSS-REFERENCE
@@ -368,7 +376,9 @@ def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embeddin
                 if sim > best_sim:
                     best_sim = sim
                     best_id  = rec["id"]
-                    best_es  = rec.get("es") or 0.4
+                    best_es  = (
+                        rec["es"] if rec.get("es") is not None else 0.5
+                    )
                     best_rec = rec
 
             if best_sim >= 0.80:
@@ -417,209 +427,324 @@ Reply with exactly one word: DUPLICATE, CONTRADICTS, CORROBORATES, or EVOLVES.
 # MAIN WORKER
 # ─────────────────────────────────────────────────────────────────────────────
 
-def resolution_worker(worker_id: int):
+def _claim_resolution_item():
+    pg_conn = psycopg2.connect(DATABASE_URL)
     try:
-        pg_conn = psycopg2.connect(DATABASE_URL)
-        items_processed = 0
+        with pg_conn.cursor() as cur:
+            cur.execute("""
+                SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
+                       ec.temporal_anchor, ec.spatial_anchor, ec.extraction_confidence, ec.epistemic_score,
+                       ec.created_at,
+                       ra.publish_date, ra.title, ru.url, s.epistemic_trust_score
+                FROM extracted_claims ec
+                JOIN raw_articles ra ON ec.article_id = ra.id
+                JOIN raw_urls ru     ON ra.url_id = ru.id
+                JOIN sources s       ON ru.source_id = s.id
+                WHERE ec.status = 'PROCESSING'
+                  AND ec.pipeline_stage = 'STAGE_4_RESOLUTION'
+                ORDER BY CASE WHEN ru.metadata->>'investigation_id' IS NOT NULL THEN 0 ELSE 1 END, ec.id ASC
+                LIMIT 1
+                FOR UPDATE OF ec SKIP LOCKED;
+            """)
+            row = cur.fetchone()
+            if row:
+                cur.execute("""
+                    UPDATE extracted_claims
+                    SET pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS',
+                        resolution_started_at = NOW()
+                    WHERE id = %s
+                """, (row[0],))
+        pg_conn.commit()
+        return row
+    except Exception:
+        if not pg_conn.closed:
+            pg_conn.rollback()
+        raise
+    finally:
+        if not pg_conn.closed:
+            pg_conn.close()
 
-        while items_processed < 20:
+
+def _complete_resolution_item(
+    claim_id: int,
+    new_score: float,
+    status: str,
+    original_url: str | None,
+    original_name: str,
+    original_date: datetime | None,
+    is_our_url_original: bool,
+    final_stance: str,
+    neo4j_result: dict,
+) -> None:
+    pg_conn = psycopg2.connect(DATABASE_URL)
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute("""
+                UPDATE extracted_claims
+                SET epistemic_score = %s,
+                    status = %s,
+                    pipeline_stage = 'STAGE_6_DEDUP',
+                    resolution_started_at = NULL
+                WHERE id = %s
+                  AND pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
+            """, (new_score, status, claim_id))
+            if cur.rowcount != 1:
+                raise RuntimeError(f"Claim {claim_id} is no longer owned by Stage 5")
+
+            cur.execute("""
+                INSERT INTO claim_provenance
+                    (claim_id, internet_original_url, internet_original_source,
+                     internet_original_date, is_our_source_original,
+                     neo4j_stance, neo4j_matched_claim_id, neo4j_similarity)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (claim_id) DO UPDATE SET
+                    internet_original_url = EXCLUDED.internet_original_url,
+                    internet_original_source = EXCLUDED.internet_original_source,
+                    internet_original_date = EXCLUDED.internet_original_date,
+                    is_our_source_original = EXCLUDED.is_our_source_original,
+                    neo4j_stance = EXCLUDED.neo4j_stance,
+                    neo4j_matched_claim_id = EXCLUDED.neo4j_matched_claim_id,
+                    neo4j_similarity = EXCLUDED.neo4j_similarity
+            """, (
+                claim_id, original_url, original_name, original_date,
+                is_our_url_original, final_stance,
+                neo4j_result["matched_claim_id"], neo4j_result["similarity"],
+            ))
+        pg_conn.commit()
+    except Exception:
+        if not pg_conn.closed:
+            pg_conn.rollback()
+        raise
+    finally:
+        if not pg_conn.closed:
+            pg_conn.close()
+
+
+def _release_resolution_item(claim_id: int) -> None:
+    pg_conn = psycopg2.connect(DATABASE_URL)
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute("""
+                UPDATE extracted_claims
+                SET pipeline_stage = 'STAGE_4_RESOLUTION',
+                    resolution_started_at = NULL
+                WHERE id = %s
+                  AND pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
+            """, (claim_id,))
+        pg_conn.commit()
+    except Exception:
+        if not pg_conn.closed:
+            pg_conn.rollback()
+        raise
+    finally:
+        if not pg_conn.closed:
+            pg_conn.close()
+
+
+def _recover_stale_resolution_items() -> int:
+    pg_conn = psycopg2.connect(DATABASE_URL)
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute("""
+                UPDATE extracted_claims
+                SET pipeline_stage = 'STAGE_4_RESOLUTION',
+                    resolution_started_at = NULL
+                WHERE status = 'PROCESSING'
+                  AND pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
+                  AND (
+                    resolution_started_at IS NULL
+                    OR resolution_started_at < NOW() - INTERVAL '90 minutes'
+                  )
+            """)
+            recovered = cur.rowcount
+        pg_conn.commit()
+        return recovered
+    except Exception:
+        if not pg_conn.closed:
+            pg_conn.rollback()
+        raise
+    finally:
+        if not pg_conn.closed:
+            pg_conn.close()
+
+
+def _ensure_resolution_schema() -> None:
+    pg_conn = psycopg2.connect(DATABASE_URL)
+    try:
+        with pg_conn.cursor() as cur:
+            cur.execute("""
+                ALTER TABLE extracted_claims
+                ADD COLUMN IF NOT EXISTS resolution_started_at TIMESTAMP WITH TIME ZONE
+            """)
+        pg_conn.commit()
+    except Exception:
+        if not pg_conn.closed:
+            pg_conn.rollback()
+        raise
+    finally:
+        if not pg_conn.closed:
+            pg_conn.close()
+
+
+def resolution_worker(worker_id: int):
+    items_processed = 0
+    consecutive_failures = 0
+    while items_processed < 20 and consecutive_failures < 3:
+        claim_id = None
+        try:
+            row = _claim_resolution_item()
+            if not row:
+                break
+
+            (claim_id, subject, predicate, obj, temporal, spatial,
+             extr_conf, epist_score, claim_created_at, pub_date, art_title,
+             ingest_url, src_trust) = row
+            print(f"  [W-{worker_id}] Resolving: [{predicate}] {subject[:30]} → {obj[:30]}")
+
+            # ── Build search fingerprint ──────────────────────────────────────
+            spo_text = f"{subject} {predicate.replace('_', ' ')} {obj}"
+            claim_embed = embed_text(spo_text)
+
+            # ── A. Internet Provenance Hunt ───────────────────────────────────
+            pub_date_str = pub_date.strftime("%Y-%m-%d") if pub_date else None
             try:
-                with pg_conn.cursor() as cur:
-                    cur.execute("""
-                        SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
-                               ec.temporal_anchor, ec.spatial_anchor, ec.extraction_confidence, ec.epistemic_score,
-                               ra.publish_date, ra.title, ru.url, s.epistemic_trust_score, ec.ai_metadata
-                        FROM extracted_claims ec
-                        JOIN raw_articles ra ON ec.article_id = ra.id
-                        JOIN raw_urls ru     ON ra.url_id = ru.id
-                        JOIN sources s       ON ru.source_id = s.id
-                        WHERE ec.status = 'PROCESSING'
-                          AND ec.pipeline_stage = 'STAGE_4_RESOLUTION'
-                        ORDER BY CASE WHEN ru.metadata->>'investigation_id' IS NOT NULL THEN 0 ELSE 1 END, ec.id ASC
-                        LIMIT 1
-                        FOR UPDATE OF ec SKIP LOCKED;
-                    """)
-                    row = cur.fetchone()
-                    if not row:
-                        pg_conn.rollback()
-                        break
+                search_results = searxng_search(spo_text, date_before=pub_date_str)
+            except Exception as e:
+                print(f"  [SEARXNG SKIP] Search exhausted retries ({type(e).__name__}). Continuing without internet sources.")
+                search_results = []
 
-                    (claim_id, subject, predicate, obj, temporal, spatial,
-                     extr_conf, epist_score, pub_date, art_title, ingest_url, src_trust, ai_metadata) = row
+            original_url = None
+            original_date = pub_date
+            original_name = "Unknown"
+            is_our_url_original = True
 
-                    print(f"  [W-{worker_id}] Resolving: [{predicate}] {subject[:30]} → {obj[:30]}")
+            for result in search_results[:5]:  # type: ignore[index]
+                candidate_url = result.get("url", "")
+                candidate_date_str = result.get("publishedDate", "")
+                candidate_source = result.get("engine") or result.get("title") or "Unknown Source"
 
-                    # ── Build search fingerprint ──────────────────────────────
-                    spo_text     = f"{subject} {predicate.replace('_',' ')} {obj}"
-                    claim_embed  = embed_text(spo_text)
+                candidate_date = None
+                if candidate_date_str:
+                    import re
+                    rel = re.match(r'(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago', candidate_date_str, re.I)
+                    if rel:
+                        n, unit = int(rel.group(1)), rel.group(2).lower()
+                        deltas = {
+                            'second': timedelta(seconds=n), 'minute': timedelta(minutes=n),
+                            'hour': timedelta(hours=n), 'day': timedelta(days=n),
+                            'week': timedelta(weeks=n), 'month': timedelta(days=n*30),
+                            'year': timedelta(days=n*365)
+                        }
+                        candidate_date = datetime.now(timezone.utc) - deltas.get(unit, timedelta(0))
+                    else:
+                        for fmt in ("%b %d, %Y", "%Y-%m-%d", "%B %d, %Y", "%d %b %Y"):
+                            try:
+                                candidate_date = datetime.strptime(candidate_date_str, fmt).replace(tzinfo=timezone.utc)
+                                break
+                            except ValueError:
+                                continue
 
-                    # ── A. Internet Provenance Hunt ───────────────────────────
-                    pub_date_str = pub_date.strftime("%Y-%m-%d") if pub_date else None
-                    try:
-                        search_results = searxng_search(spo_text, date_before=pub_date_str)
-                    except Exception as e:
-                        print(f"  [SEARXNG SKIP] Search exhausted retries ({type(e).__name__}). Continuing without internet sources.")
-                        search_results = []
+                wayback_date = None
+                cc_date = None
+                try:
+                    wayback_date = wayback_first_seen(candidate_url)
+                except Exception:
+                    pass
+                try:
+                    cc_date = common_crawl_first_seen(candidate_url)
+                except Exception:
+                    pass
 
-                    original_url   = None
-                    original_date  = pub_date
-                    original_name  = "Unknown"
-                    is_our_url_original = True  # assume ours is original until proven otherwise
+                valid_dates = [d for d in (wayback_date, cc_date, candidate_date) if d is not None]
+                earliest = min(valid_dates) if valid_dates else None
+                local_pub = pub_date
+                if local_pub and local_pub.tzinfo is None:
+                    local_pub = local_pub.replace(tzinfo=timezone.utc)
 
-                    for result in search_results[:5]:  # type: ignore[index]
-                        candidate_url  = result.get("url", "")
-                        candidate_date_str = result.get("publishedDate", "")
-                        candidate_source   = result.get("engine") or result.get("title") or "Unknown Source"
+                if earliest:
+                    if local_pub is None:
+                        if original_url is None:
+                            original_url = candidate_url
+                            original_date = earliest
+                            original_name = candidate_source
+                    elif earliest < local_pub:
+                        is_our_url_original = False
+                        original_url = candidate_url
+                        original_date = earliest
+                        original_name = candidate_source
 
-                        # Parse Date - SearXNG formats vary depending on engine
-                        candidate_date = None
-                        if candidate_date_str:
-                            import re
-                            rel = re.match(r'(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago', candidate_date_str, re.I)
-                            if rel:
-                                n, unit = int(rel.group(1)), rel.group(2).lower()
-                                deltas = {
-                                    'second': timedelta(seconds=n), 'minute': timedelta(minutes=n),
-                                    'hour': timedelta(hours=n), 'day': timedelta(days=n),
-                                    'week': timedelta(weeks=n), 'month': timedelta(days=n*30),
-                                    'year': timedelta(days=n*365)
-                                }
-                                candidate_date = (datetime.now(timezone.utc) - deltas.get(unit, timedelta(0)))
-                            else:
-                                for fmt in ("%b %d, %Y", "%Y-%m-%d", "%B %d, %Y", "%d %b %Y"):
-                                    try:
-                                        candidate_date = datetime.strptime(candidate_date_str, fmt).replace(tzinfo=timezone.utc)
-                                        break
-                                    except ValueError:
-                                        continue
+            # ── B. Neo4j Cross-Reference ──────────────────────────────────────
+            neo4j_result = {
+                "stance": "ORIGINAL",
+                "matched_claim_id": None,
+                "similarity": 0.0,
+                "contradiction_weights": [],
+            }
+            if not claim_embed:
+                raise RuntimeError("Embedding unavailable; claim remains queued for retry")
+            neo4j_result = neo4j_cross_reference(subject, predicate, obj, list(claim_embed))
+            final_stance = neo4j_result["stance"]
+            if not is_our_url_original and final_stance == "ORIGINAL":
+                final_stance = "CORROBORATES"
 
-                        # Try Wayback Machine and Common Crawl (Dual Archive Validation)
-                        wayback_date = None
-                        cc_date = None
-                        try:
-                            wayback_date = wayback_first_seen(candidate_url)
-                        except Exception:
-                            pass
-                        
-                        try:
-                            cc_date = common_crawl_first_seen(candidate_url)
-                        except Exception:
-                            pass
-                            
-                        # Take the absolute earliest verified date we have found
-                        valid_dates = [d for d in [wayback_date, cc_date, candidate_date] if d is not None]
-                        earliest = min(valid_dates) if valid_dates else None
+            # ── C. Re-score with new intelligence ─────────────────────────────
+            if claim_created_at and claim_created_at.tzinfo is None:
+                claim_created_at = claim_created_at.replace(tzinfo=timezone.utc)
+            days_old = (
+                max(0, (datetime.now(timezone.utc) - claim_created_at).days)
+                if claim_created_at else 0
+            )
+            support_count = 1 if final_stance == "CORROBORATES" else 0
+            new_score = _scorer.calculate_epistemic_score(
+                extraction_confidence=extr_conf,
+                source_tier=_scorer.source_tier_for_reliability(src_trust),
+                support_count=support_count,
+                contradiction_weights=neo4j_result.get("contradiction_weights", []),
+                days_since_extracted=days_old,
+                historical_source_reliability=src_trust,
+            )
+            routing = _scorer.determine_routing(new_score)
 
-                        # Normalize pub_date timezone for comparison
-                        local_pub = pub_date
-                        if local_pub and local_pub.tzinfo is None:
-                            local_pub = local_pub.replace(tzinfo=timezone.utc)
+            _complete_resolution_item(
+                claim_id,
+                new_score,
+                routing if routing != "AUTO_APPROVE" else "PROCESSING",
+                original_url,
+                original_name,
+                original_date,
+                is_our_url_original,
+                final_stance,
+                neo4j_result,
+            )
+            print(f"      -> [W-{worker_id}] Stance: {final_stance} | Score: {new_score:.2f} | Route: {routing}")
 
-                        if earliest:
-                            if local_pub is None:
-                                # No local date to compare against — record the first internet result
-                                # as the canonical reference source
-                                if original_url is None:
-                                    original_url  = candidate_url
-                                    original_date = earliest
-                                    original_name = candidate_source
-                                    # We cannot confidently say we're NOT the original without a local date
-                                    # so keep is_our_url_original=True but record the reference
-                            elif earliest < local_pub:
-                                # Internet found an earlier source — mark ours as secondary
-                                is_our_url_original = False
-                                original_url  = candidate_url
-                                original_date = earliest
-                                original_name = candidate_source
+            if not is_our_url_original and original_url and original_url != ingest_url:
+                fire_new_ingestion(original_url, original_name)
 
-                    # ── B. Neo4j Cross-Reference ──────────────────────────────
-                    neo4j_result = {"stance": "ORIGINAL", "matched_claim_id": None,
-                                    "similarity": 0.0, "contradiction_weights": []}
-                    if not claim_embed:
-                        raise RuntimeError("Embedding unavailable; claim remains queued for retry")
-                    neo4j_result = neo4j_cross_reference(subject, predicate, obj, list(claim_embed))  # type: ignore[arg-type]
-
-                    final_stance = neo4j_result["stance"]
-
-                    # If internet found an older source, override stance
-                    if not is_our_url_original and final_stance == "ORIGINAL":
-                        final_stance = "CORROBORATES"  # Our article is not the origin
-
-                    # ── C. Re-score with new intelligence ────────────────
-                    days_old = (datetime.now(timezone.utc) - original_date).days if original_date else 0
-                    support_count = 1 if final_stance == "CORROBORATES" else 0
-
-                    try:
-                        ai_data = json.loads(ai_metadata) if ai_metadata else {}
-                    except Exception:
-                        ai_data = {}
-                    media_synth_prob = ai_data.get("synthetic_probability")
-
-                    new_score = _scorer.calculate_epistemic_score(
-                        extraction_confidence=extr_conf,
-                        source_tier=1 if src_trust >= 0.80 else (2 if src_trust >= 0.50 else 3),
-                        support_count=support_count,
-                        contradiction_weights=neo4j_result.get("contradiction_weights", []), # type: ignore
-                        days_since_extracted=days_old,
-                        historical_source_reliability=src_trust,
-                        media_synthetic_prob=media_synth_prob
-                    )
-
-                    routing = _scorer.determine_routing(new_score)
-
-                    # ── D. Persist results ───────────────────────────────────
-                    cur.execute("""
-                        UPDATE extracted_claims
-                        SET epistemic_score  = %s,
-                            status           = %s,
-                            pipeline_stage   = 'STAGE_6_DEDUP'
-                        WHERE id = %s
-                    """, (new_score, routing if routing != "AUTO_APPROVE" else "PROCESSING", claim_id))
-
-                    # Store provenance metadata into a jsonb column (add if needed)
-                    # We'll write a separate provenance record to keep claims table clean
-                    cur.execute("""
-                        INSERT INTO claim_provenance
-                            (claim_id, internet_original_url, internet_original_source,
-                             internet_original_date, is_our_source_original,
-                             neo4j_stance, neo4j_matched_claim_id, neo4j_similarity)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (claim_id) DO UPDATE SET
-                            internet_original_url = EXCLUDED.internet_original_url,
-                            neo4j_stance = EXCLUDED.neo4j_stance;
-                    """, (
-                        claim_id, original_url, original_name,
-                        original_date, is_our_url_original,
-                        final_stance,
-                        neo4j_result["matched_claim_id"],
-                        neo4j_result["similarity"]
-                    ))
-
-                    pg_conn.commit()
-
-                    print(f"      -> [W-{worker_id}] Stance: {final_stance} | Score: {new_score:.2f} | Route: {routing}")
-
-                    # ── E. Fire new ingestion if original is not ours ────────
-                    if not is_our_url_original and original_url and original_url != ingest_url:
-                        fire_new_ingestion(pg_conn, original_url, original_name)
-
-                    items_processed += 1
-                    time.sleep(1.5)  # Respect Serper rate limits
-
-            except Exception as loop_err:
-                print(f"  [ERROR W-{worker_id} Loop] {loop_err}. Rolling back to keep in queue.")
-                pg_conn.rollback()
+            items_processed += 1
+            consecutive_failures = 0
+            time.sleep(1.5)
+        except Exception as loop_err:
+            print(f"  [ERROR W-{worker_id} Loop] {loop_err}. Releasing claim for retry.")
+            if claim_id is not None:
+                try:
+                    _release_resolution_item(claim_id)
+                except Exception as release_err:
+                    print(f"  [ERROR W-{worker_id}] Could not release claim #{claim_id}: {release_err}")
+            consecutive_failures += 1
+            if consecutive_failures < 3:
                 time.sleep(10)
-
-        pg_conn.close()
-    except Exception as fatal_e:
-        print(f"[FATAL W-{worker_id}] {fatal_e}")
 
 
 def process_resolution_queue():
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Stage 5: Provenance Discovery & Neo4j Cross-Reference Engine (Single Pass)")
 
     try:
+        _ensure_resolution_schema()
+        recovered = _recover_stale_resolution_items()
+        if recovered:
+            print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Requeued {recovered} stale Stage 5 claim(s).")
+
         conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cur = conn.cursor()

@@ -22,8 +22,8 @@ import time
 import math
 import hashlib
 import psycopg2  # type: ignore
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
-from groq import RateLimitError  # type: ignore
 from dotenv import load_dotenv  # type: ignore
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
@@ -53,7 +53,7 @@ def _add_corroboration(cur, canonical_id: int, duplicate_id: int):
     and permanently binds it to the CANONICAL claim's Fossil Record.
     """
     cur.execute("""
-        SELECT ec.quote_context, ec.extraction_confidence, ra.publish_date, s.epistemic_trust_score, ec.article_id, s.tier
+        SELECT ec.quote_context, ra.publish_date, s.epistemic_trust_score, ec.article_id, s.tier
         FROM extracted_claims ec
         JOIN raw_articles ra ON ec.article_id = ra.id
         JOIN raw_urls ru ON ra.url_id = ru.id
@@ -63,13 +63,13 @@ def _add_corroboration(cur, canonical_id: int, duplicate_id: int):
     row = cur.fetchone()
     if not row: return
     
-    quote, ex_conf, pub_date, trust, raw_art_id, src_tier = row
+    quote, pub_date, trust, raw_art_id, src_tier = row
     try:
         tier = int(str(src_tier).strip().lower().replace("tier", "", 1))
     except (TypeError, ValueError):
-        tier = 0
+        tier = 3
     if tier not in (1, 2, 3):
-        tier = 1 if (trust or 0) >= 0.80 else (2 if (trust or 0) >= 0.50 else 3)
+        tier = _scorer.source_tier_for_reliability(trust)
     
     # Ensure no duplicates in the corroboration array
     cur.execute("SELECT 1 FROM claim_corroborations WHERE claim_id=%s AND raw_article_id=%s", (canonical_id, raw_art_id))
@@ -78,29 +78,62 @@ def _add_corroboration(cur, canonical_id: int, duplicate_id: int):
     cur.execute("""
         INSERT INTO claim_corroborations (claim_id, raw_article_id, quote_context, source_tier, source_trust, discovered_at)
         VALUES (%s, %s, %s, %s, %s, %s)
-    """, (canonical_id, raw_art_id, quote, tier, trust or 0.40, pub_date))
+    """, (
+        canonical_id, raw_art_id, quote, tier,
+        trust if trust is not None else _scorer.DEFAULT_TIER_TRUST[tier],
+        pub_date,
+    ))
     
     # Recalculate dynamic Epistemic Score
-    cur.execute("SELECT discovered_at, source_tier, source_trust FROM claim_corroborations WHERE claim_id = %s", (canonical_id,))
-    records = [{"timestamp": r[0], "source_tier": r[1], "source_trust": r[2]} for r in cur.fetchall()]
+    cur.execute("""
+        SELECT cc.discovered_at, cc.source_tier, cc.source_trust,
+               COALESCE(ru.source_id, cc.source_id),
+               cc.raw_article_id, cc.evidence_source,
+               NULLIF(LOWER(s.domain), '')
+        FROM claim_corroborations cc
+        LEFT JOIN raw_articles ra ON cc.raw_article_id = ra.id
+        LEFT JOIN raw_urls ru ON ra.url_id = ru.id
+        LEFT JOIN sources s ON s.id = COALESCE(ru.source_id, cc.source_id)
+        WHERE cc.claim_id = %s
+    """, (canonical_id,))
+    records = [
+        {
+            "timestamp": r[0],
+            "source_tier": r[1],
+            "source_trust": r[2],
+            "source_key": r[6] or (
+                f"source-id:{r[3]}" if r[3] is not None
+                else r[5] if r[5] is not None else r[4]
+            ),
+        }
+        for r in cur.fetchall()
+    ]
     
-    cur.execute("SELECT extraction_confidence, ai_metadata FROM extracted_claims WHERE id = %s", (canonical_id,))
+    cur.execute("""
+        SELECT ec.extraction_confidence, s.epistemic_trust_score, ec.created_at
+        FROM extracted_claims ec
+        JOIN raw_articles ra ON ec.article_id = ra.id
+        JOIN raw_urls ru ON ra.url_id = ru.id
+        JOIN sources s ON ru.source_id = s.id
+        WHERE ec.id = %s
+    """, (canonical_id,))
     c_conf_row = cur.fetchone()
-    c_conf = c_conf_row[0] if c_conf_row else 0.5
-    c_ai_metadata = c_conf_row[1] if c_conf_row and len(c_conf_row) > 1 else None
-    
-    import json
-    try:
-        c_ai_data = json.loads(c_ai_metadata) if c_ai_metadata else {}
-    except Exception:
-        c_ai_data = {}
-    synth_prob = c_ai_data.get("synthetic_probability")
+    if not c_conf_row:
+        raise RuntimeError(f"Canonical claim {canonical_id} has no source record")
+    c_conf, canonical_trust, claim_created_at = c_conf_row
+    if claim_created_at and claim_created_at.tzinfo is None:
+        claim_created_at = claim_created_at.replace(tzinfo=timezone.utc)
+    claim_age_days = (
+        max(0, (datetime.now(timezone.utc) - claim_created_at).days)
+        if claim_created_at else 0
+    )
     
     new_score = _scorer.calculate_epistemic_score(
         extraction_confidence=c_conf, 
-        source_tier=tier,
+        source_tier=_scorer.source_tier_for_reliability(canonical_trust),
         corroboration_records=records,
-        media_synthetic_prob=synth_prob
+        historical_source_reliability=canonical_trust,
+        days_since_extracted=claim_age_days,
     )
     cur.execute("UPDATE extracted_claims SET epistemic_score = %s WHERE id = %s", (new_score, canonical_id))
 
@@ -224,7 +257,10 @@ def dedup_worker(worker_id: int):
             with psycopg2.connect(DATABASE_URL) as _inv_check:
                 with _inv_check.cursor() as _inv_cur:
                     _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    _active_inv = _inv_cur.fetchone()[0]
+                    active_inv_row = _inv_cur.fetchone()
+                    if active_inv_row is None:
+                        raise RuntimeError("Active-investigation count query returned no row")
+                    _active_inv = active_inv_row[0]
         except Exception:
             _active_inv = 0
             
@@ -242,7 +278,6 @@ def dedup_worker(worker_id: int):
                     obj = None
                     temporal = None
                     spatial = None
-                    conf = None
                     score = None
                     art_id = None
 
@@ -250,7 +285,7 @@ def dedup_worker(worker_id: int):
                         with pg_conn.cursor() as cur:
                             cur.execute(f"""
                                 SELECT ec.id, ec.subject, ec.predicate, ec.object_entity, ec.temporal_anchor, ec.spatial_anchor,
-                                       ec.extraction_confidence, ec.epistemic_score, ec.article_id
+                                       ec.epistemic_score, ec.article_id
                                 FROM extracted_claims ec
                                 JOIN raw_articles ra ON ec.article_id = ra.id
                                 JOIN raw_urls ru     ON ra.url_id = ru.id
@@ -266,7 +301,7 @@ def dedup_worker(worker_id: int):
                                 pg_conn.rollback()
                                 break
 
-                            claim_id, subj, pred, obj, temporal, spatial, conf, score, art_id = row
+                            claim_id, subj, pred, obj, temporal, spatial, score, art_id = row
                             cur.execute("UPDATE extracted_claims SET pipeline_stage = 'STAGE_6_DEDUP_IN_PROGRESS' WHERE id = %s", (claim_id,))
                             pg_conn.commit()
 
@@ -426,7 +461,10 @@ def process_dedup_queue():
         cur = conn.cursor()
 
         cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv = cur.fetchone()[0]
+        active_inv_row = cur.fetchone()
+        if active_inv_row is None:
+            raise RuntimeError("Active-investigation count query returned no row")
+        active_inv = active_inv_row[0]
 
         if active_inv > 0:
             cur.execute("""

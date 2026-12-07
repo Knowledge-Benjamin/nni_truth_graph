@@ -1,197 +1,185 @@
-from datetime import datetime
+from datetime import datetime, timezone
 import math
-from typing import Optional
+from typing import Any, Optional
+
 
 class EpistemicTrustScorer:
-    """
-    Implements the Epistemic Trust Algorithm for Truth.
-    Calculates the Epistemic Score (ES) based on Extraction confidence,
-    Source reliability, Network consensus, and Temporal decay.
-    """
-    
+    """Calculates bounded evidence confidence from extraction and source evidence."""
+
     def __init__(self, **kwargs):
-        # Configurable mathematical weights for the Epistemic Score optimization
         self.alpha_weight = kwargs.get("alpha_weight", 0.4)
         self.beta_weight = kwargs.get("beta_weight", 0.6)
         self.gamma_corrob_factor = kwargs.get("gamma_corrob_factor", 0.1)
         self.gamma_contra_factor = kwargs.get("gamma_contra_factor", 0.15)
         self.max_corrob_bonus = kwargs.get("max_corrob_bonus", 0.3)
         self.delta_decay_rate = kwargs.get("delta_decay_rate", 0.01)
-
-        # Base source trust initialization (Tiers)
         self.DEFAULT_TIER_TRUST = {
-            1: 0.90,  # Official Gov, Peer-reviewed Journals
-            2: 0.70,  # Major News Outlets
-            3: 0.40,  # Blogs, Social Media
+            1: 0.90,
+            2: 0.70,
+            3: 0.40,
         }
 
-    def calculate_epistemic_score(self, 
-                                  extraction_confidence: float, 
-                                  source_tier: int, 
-                                  support_count: int = 0, 
-                                  contradiction_weights: list[float] = None, 
-                                  days_since_extracted: int = 0,
-                                  historical_source_reliability: Optional[float] = None,
-                                  corroboration_records: Optional[list[dict]] = None,
-                                  media_synthetic_prob: Optional[float] = None) -> float:
+    @staticmethod
+    def _unit_interval(value: Any, name: str) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be a finite number from 0 to 1") from exc
+        if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+            raise ValueError(f"{name} must be a finite number from 0 to 1")
+        return number
+
+    @staticmethod
+    def _days(value: int) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("days_since_extracted must be a non-negative integer")
+        return value
+
+    @staticmethod
+    def _tier(value: Any) -> int:
+        try:
+            tier = int(value)
+        except (TypeError, ValueError):
+            return 3
+        return tier if tier in (1, 2, 3) else 3
+
+    def source_tier_for_reliability(self, reliability: Optional[float]) -> int:
+        if reliability is None:
+            return 3
+        trust = self._unit_interval(reliability, "historical_source_reliability")
+        if trust >= 0.80:
+            return 1
+        if trust >= 0.50:
+            return 2
+        return 3
+
+    def calculate_epistemic_score(
+        self,
+        extraction_confidence: Optional[float],
+        source_tier: int,
+        support_count: int = 0,
+        contradiction_weights: Optional[list[float]] = None,
+        days_since_extracted: int = 0,
+        historical_source_reliability: Optional[float] = None,
+        corroboration_records: Optional[list[dict]] = None,
+        media_synthetic_prob: Optional[float] = None,
+    ) -> float:
+        """Return evidence confidence in [0, 1]; absent confidence is neutral (0.5).
+
+        ``media_synthetic_prob`` is retained for existing callers but deliberately
+        excluded: media authenticity is a separate provenance signal, not a score
+        for factual claims in an article.
         """
-        Calculates the final Epistemic Score [0.0 - 1.0] for a claim.
-        
-        Args:
-            extraction_confidence: Float [0.0 - 1.0] from the AI Extraction (Stage 3).
-            source_tier: Int (1, 2, or 3) representing the domain tier of the origin.
-            support_count: Legacy static count of independent sources.
-            contradiction_weights: List of Epistemic Scores of all contradicting claims.
-            days_since_extracted: Age of the original claim.
-            historical_source_reliability: Dynamically calculated reliability of the source.
-            corroboration_records: Fossil Record array containing dicts of {'timestamp': datetime, 'source_tier': int, 'source_trust': float}.
-            media_synthetic_prob: Float [0.0 - 1.0] from the VisionInferenceServer (Deepfake/AI synthesis likelihood).
-        """
-        # 0. Epsilon (Visual Evidence) Absolute Overrides
-        epsilon_visual = 0.0
-        if media_synthetic_prob is not None:
-            if media_synthetic_prob > 0.85:
-                return 0.0  # Nuclear Epsilon Strike: Deepfake detected. Epistemic credibility is completely shattered.
-            elif media_synthetic_prob > 0.70:
-                epsilon_visual = -0.40  # Massive penalty: High suspicion of synthesis
-            elif media_synthetic_prob < 0.10:
-                epsilon_visual = 0.25   # The Photographic Proof Bonus: Cryptographically raw real media
-            elif media_synthetic_prob < 0.30:
-                epsilon_visual = 0.15   # Generally untouched visual support
-            else:
-                epsilon_visual = 0.0    # Ambiguous/Low-res media, rely on text algorithms
-                
-        if contradiction_weights is None:
-            contradiction_weights = []
+        del media_synthetic_prob
 
-        # 1. Base Extraction Score (Alpha)
-        alpha_ext = extraction_confidence
-        
-        # 2. Source Reliability (Beta)
-        beta_src = historical_source_reliability if historical_source_reliability else self.DEFAULT_TIER_TRUST.get(source_tier, 0.40)
-        
-        # 3. Network Consensus (Gamma Variance) & Temporal Decay (Delta) Integration
-        effective_support_count = support_count
-        effective_days_old = days_since_extracted
-        corroboration_bonus = 0.0
+        alpha_ext = 0.5 if extraction_confidence is None else self._unit_interval(
+            extraction_confidence, "extraction_confidence"
+        )
+        tier = self._tier(source_tier)
+        beta_src = (
+            self.DEFAULT_TIER_TRUST[tier]
+            if historical_source_reliability is None
+            else self._unit_interval(
+                historical_source_reliability, "historical_source_reliability"
+            )
+        )
+        if isinstance(support_count, bool) or not isinstance(support_count, int) or support_count < 0:
+            raise ValueError("support_count must be a non-negative integer")
+        age_days = self._days(days_since_extracted)
 
-        if corroboration_records and len(corroboration_records) > 0:
-            effective_support_count = len(corroboration_records)
-            now = datetime.now()
-            
-            # --- Delta Decay Revitalization ---
-            # Extract the youngest corroboration to reset decay.
-            youngest_days = effective_days_old
-            for rec in corroboration_records:
-                ts = rec.get("timestamp")
-                if ts:
-                    # Ignore naive/timezone differences for the simplistic math engine scale
-                    try:
-                        diff = (now.astimezone() - ts.astimezone()).days if ts.tzinfo else (now - ts).days
-                        if 0 <= diff < youngest_days:
-                            youngest_days = diff
-                    except Exception:
-                        pass
-            effective_days_old = youngest_days
+        contradictions = contradiction_weights or []
+        contradiction_penalty = sum(
+            self._unit_interval(weight, "contradiction weight")
+            for weight in contradictions
+        ) * self.gamma_contra_factor
 
-            # --- Gamma Variance & Breaking News Detection ---
-            from collections import defaultdict
-            windows = defaultdict(list)
-            has_tier_1 = False
-            for rec in corroboration_records:
-                ts = rec.get("timestamp") or now
-                # Check for Tier 1 confirmation
-                if rec.get("source_tier", 3) == 1:
-                    has_tier_1 = True
-                # Group by 4-hour windows for burst detection
+        unique_sources: dict[str, tuple[float, int, Optional[datetime]]] = {}
+        latest_support_days: Optional[int] = None
+        now = datetime.now(timezone.utc)
+        for index, record in enumerate(corroboration_records or []):
+            if not isinstance(record, dict):
+                raise ValueError("each corroboration record must be an object")
+
+            record_tier = self._tier(record.get("source_tier", 3))
+            raw_trust = record.get("source_trust")
+            source_trust = (
+                self.DEFAULT_TIER_TRUST[record_tier]
+                if raw_trust is None
+                else self._unit_interval(raw_trust, "corroboration source_trust")
+            )
+            source_key = record.get("source_key")
+            source_id = (
+                source_key
+                or record.get("source_id")
+                or record.get("source_url")
+                or record.get("raw_article_id")
+                or f"record:{index}"
+            )
+            timestamp = record.get("timestamp")
+            if isinstance(timestamp, str):
                 try:
-                    window_key = ts.strftime('%Y-%m-%d-%H')[:-1] 
-                except AttributeError:
-                    window_key = "unknown"
-                windows[window_key].append(rec)
-            
-            max_window = max(windows.values(), key=len) if windows else []
-            burst_ratio = len(max_window) / effective_support_count if effective_support_count else 0
+                    timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise ValueError("corroboration timestamp must be ISO-8601") from exc
+            if timestamp is not None and not isinstance(timestamp, datetime):
+                raise ValueError("corroboration timestamp must be a datetime or ISO-8601 string")
+            if timestamp is not None:
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=timezone.utc)
+                support_age = (now - timestamp.astimezone(timezone.utc)).days
+                if support_age >= 0:
+                    latest_support_days = (
+                        support_age if latest_support_days is None
+                        else min(latest_support_days, support_age)
+                    )
 
-            if has_tier_1:
-                # Premium Corroboration: A Tier 1 source instantly validates the claim
-                corroboration_bonus = self.max_corrob_bonus
-            elif effective_support_count >= 5 and burst_ratio >= 0.8:
-                # Sudden Burst detected. Check source tiers.
-                tiers = [r.get("source_tier", 3) for r in max_window]
-                if all(t == 3 for t in tiers):
-                    # Flag: Bot Swarm / Syndication
-                    corroboration_bonus = math.log10(effective_support_count + 1) * (self.gamma_corrob_factor * 0.2)
-                elif any(t in (1, 2) for t in tiers):
-                    # Flag: Viral Breaking News (Premium Independent Consensus)
-                    corroboration_bonus = self.max_corrob_bonus
-                else:
-                    corroboration_bonus = min(self.max_corrob_bonus, math.log10(effective_support_count + 1) * self.gamma_corrob_factor)
-            else:
-                # Healthy temporal spread
-                raw_bonus = math.log10(effective_support_count + 1) * self.gamma_corrob_factor
-                # Reward structural multi-domain independence
-                unique_tiers = len(set(r.get("source_tier", 3) for r in corroboration_records))
-                if unique_tiers > 1:
-                    raw_bonus *= 1.2
-                corroboration_bonus = min(self.max_corrob_bonus, raw_bonus)
-                
-        elif effective_support_count > 0:
-             # Legacy linear math fallback
-             corroboration_bonus = min(self.max_corrob_bonus, math.log10(effective_support_count + 1) * self.gamma_corrob_factor)
-             
-        # Calculate contradiction penalty
-        contradiction_penalty = sum((weight * self.gamma_contra_factor) for weight in contradiction_weights)
-        gamma_net = corroboration_bonus - contradiction_penalty
-        
-        # 4. Temporal Decay (Delta) Calculation
-        # Decay slowly kicks in after 30 days of absolute silence
-        delta_decay = 0.0
-        if effective_days_old > 30:
-            months_old = (effective_days_old - 30) / 30.0
-            delta_decay = min(0.2, months_old * self.delta_decay_rate)
-            
-        # Compile final score
-        base_score = (alpha_ext * self.alpha_weight) + (beta_src * self.beta_weight)
-        final_score = base_score + gamma_net - delta_decay + epsilon_visual
-        
-        # Clamp between 0.0 and 1.0
-        return max(0.0, min(1.0, final_score))
-        
+            key = (
+                str(source_key).strip().casefold()
+                if source_key is not None
+                else str(source_id)
+            )
+            existing = unique_sources.get(key)
+            if existing is None or source_trust > existing[0]:
+                unique_sources[key] = (source_trust, record_tier, timestamp)
+
+        effective_support_count = max(support_count, len(unique_sources))
+        corroboration_bonus = 0.0
+        if unique_sources:
+            untracked_support = max(0, support_count - len(unique_sources))
+            average_trust = (
+                sum(item[0] for item in unique_sources.values())
+                + untracked_support * self.DEFAULT_TIER_TRUST[2]
+            ) / effective_support_count
+            corroboration_bonus = min(
+                self.max_corrob_bonus,
+                math.log10(effective_support_count + 1)
+                * self.gamma_corrob_factor
+                * (average_trust / self.DEFAULT_TIER_TRUST[2]),
+            )
+        elif support_count:
+            corroboration_bonus = min(
+                self.max_corrob_bonus,
+                math.log10(support_count + 1) * self.gamma_corrob_factor,
+            )
+
+        if latest_support_days is not None:
+            age_days = min(age_days, latest_support_days)
+        decay = 0.0
+        if age_days > 30:
+            decay = min(0.2, ((age_days - 30) / 30.0) * self.delta_decay_rate)
+
+        base_score = (
+            alpha_ext * self.alpha_weight
+            + beta_src * self.beta_weight
+        )
+        return max(
+            0.0,
+            min(1.0, base_score + corroboration_bonus - contradiction_penalty - decay),
+        )
+
     def determine_routing(self, epistemic_score: float) -> str:
-        """
-        Routes the claim based on its Epistemic Score.
-        """
-        if epistemic_score >= 0.85:
+        """Only strong evidence is auto-approved; weak evidence remains uncertain."""
+        score = self._unit_interval(epistemic_score, "epistemic_score")
+        if score >= 0.85:
             return "AUTO_APPROVE"
-        elif epistemic_score >= 0.40:
-             return "HUMAN_REVIEW"
-        else:
-             return "AUTO_REJECT"
-
-if __name__ == "__main__":
-    # Test Scenarios
-    scorer = EpistemicTrustScorer()
-    
-    print("--- Testing Epistemic Trust Scorer ---")
-    
-    # Scenario 1: Perfect Tier 1 Claim, High Confidence, No Contradictions
-    score1 = scorer.calculate_epistemic_score(0.95, 1, 5, [], 5)
-    print(f"Scenario 1 (Strong Truth):             {score1:.3f} -> {scorer.determine_routing(score1)}")
-    
-    # Scenario 2: Social media claim, low extraction confidence, heavily contradicted
-    score2 = scorer.calculate_epistemic_score(0.30, 3, 0, [0.85, 0.90], 10)
-    print(f"Scenario 2 (Debunked Rumor):           {score2:.3f} -> {scorer.determine_routing(score2)}")
-    
-    # Scenario 3: Novel scientific claim (Tier 1), moderate extraction confidence, highly controversial
-    score3 = scorer.calculate_epistemic_score(0.75, 1, 1, [0.80, 0.82], 2)
-    print(f"Scenario 3 (Controversial Science):    {score3:.3f} -> {scorer.determine_routing(score3)}")
-
-    # Scenario 4: Deepfake Detected (Tier 3), High Corroboration (Bot Swarm)
-    score4 = scorer.calculate_epistemic_score(0.90, 3, 10, [], 1, media_synthetic_prob=0.99)
-    print(f"Scenario 4 (Deepfake Bot Swarm):       {score4:.3f} -> {scorer.determine_routing(score4)}")
-
-    # Scenario 5: Photographic Raw Proof (Tier 3 User filmed an event)
-    score5 = scorer.calculate_epistemic_score(0.85, 3, 0, [], 1, media_synthetic_prob=0.03)
-    print(f"Scenario 5 (Raw Citizen Journalism):   {score5:.3f} -> {scorer.determine_routing(score5)}")
-
+        return "HUMAN_REVIEW"

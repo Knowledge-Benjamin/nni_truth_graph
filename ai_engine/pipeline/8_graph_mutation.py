@@ -8,6 +8,8 @@ Entity names are canonicalised via the EntityDisambiguator before every MERGE.
 import os
 import sys
 import time
+import json
+import math
 import psycopg2  # type: ignore
 from concurrent.futures import ThreadPoolExecutor
 from neo4j import GraphDatabase  # type: ignore
@@ -27,6 +29,7 @@ from ai_engine.core.logger import get_printer  # type: ignore
 from ai_engine.core.groq_pool import groq_pool  # type: ignore
 from ai_engine.core.inference_pool import inference_pool as hf_pool  # type: ignore
 from ai_engine.core.entity_disambiguator import get_disambiguator  # type: ignore
+from ai_engine.core.json_utils import parse_json_object
 print = get_printer(8)  # Yellow
 
 DATABASE_URL   = os.getenv("DATABASE_URL")
@@ -46,9 +49,33 @@ def _coerce_optional_numeric_property(value):
         if not value:
             return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid numeric provenance value: {value!r}") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"Numeric provenance value must be finite: {value!r}")
+    return number
+
+
+def _coerce_unit_score(value, field_name: str, default: float = 0.5) -> float:
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a number from 0 to 1") from exc
+    if not math.isfinite(number) or not 0.0 <= number <= 1.0:
+        raise ValueError(f"{field_name} must be a finite number from 0 to 1")
+    return number
+
+
+def _should_run_red_team(inv_id, quote, ai_data: dict) -> bool:
+    return bool(
+        inv_id
+        and quote
+        and len(quote) > 10
+        and ai_data.get("human_review_approved") is not True
+    )
 
 
 def _normalise_text(value) -> str:
@@ -69,92 +96,6 @@ def _build_claim_key(claim: dict) -> tuple[str, str, str, str, str, str]:
     spatial = _normalise_text(claim.get("spatial_anchor"))
     fingerprint = _normalise_text(claim.get("spo_fingerprint"))
     return (subject, predicate, object_entity, temporal, spatial, fingerprint)
-
-
-def _choose_canonical_claim(candidates: list[dict]) -> dict | None:
-    """Choose the best canonical claim when duplicate claim nodes exist."""
-    if not candidates:
-        return None
-    return sorted(
-        candidates,
-        key=lambda item: (
-            -float(item.get("epistemic_score") or 0.0),
-            int(str(item.get("id") or "0")),
-        ),
-    )[0]
-
-
-def _repair_graph_duplicates(session) -> dict[str, int]:
-    """Consolidate duplicate Claim nodes and return an audit summary."""
-    try:
-        rows = list(session.run("""
-            MATCH (c:Claim)
-            WITH c.subject AS subject, c.predicate AS predicate, c.object AS object,
-                 c.temporal AS temporal, c.spatial AS spatial, c.spo_fingerprint AS fingerprint,
-                 collect(c) AS claims
-            WHERE size(claims) > 1
-            RETURN subject, predicate, object, temporal, spatial, fingerprint, [claim IN claims | {
-                id: claim.id,
-                epistemic_score: claim.epistemic_score,
-                lifecycle: claim.lifecycle,
-                is_current: claim.is_current
-            }] AS claim_data
-        """))
-    except Exception as exc:
-        print(f"      -> [repair] duplicate scan failed: {exc}")
-        return {"duplicates_found": 0, "relationships_rewired": 0, "canonical_claims_preserved": 0}
-
-    duplicates_found = 0
-    relationships_rewired = 0
-    canonical_claims_preserved = 0
-    for record in rows:
-        claim_data = record["claim_data"] or []
-        canonical = _choose_canonical_claim(claim_data)
-        if not canonical:
-            continue
-        canonical_id = str(canonical.get("id"))
-        duplicate_ids = [str(item.get("id")) for item in claim_data if str(item.get("id")) != canonical_id]
-        if not duplicate_ids:
-            continue
-
-        duplicates_found += len(duplicate_ids)
-        canonical_claims_preserved += 1
-
-        for duplicate_id in duplicate_ids:
-            try:
-                session.run("""
-                    MATCH (canonical:Claim {id: $canonical_id})
-                    MATCH (dup:Claim {id: $duplicate_id})
-                    MATCH (source)-[incoming]->(dup)
-                    WHERE canonical <> dup AND source <> canonical
-                    MERGE (source)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(canonical)
-                """, canonical_id=canonical_id, duplicate_id=duplicate_id)
-                session.run("""
-                    MATCH (canonical:Claim {id: $canonical_id})
-                    MATCH (dup:Claim {id: $duplicate_id})
-                    MATCH (dup)-[outgoing]->(target)
-                    WHERE canonical <> dup AND target <> canonical
-                    MERGE (canonical)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(target)
-                """, canonical_id=canonical_id, duplicate_id=duplicate_id)
-                session.run("""
-                    MATCH (canonical:Claim {id: $canonical_id})
-                    MATCH (dup:Claim {id: $duplicate_id})
-                    WHERE canonical <> dup
-                    SET dup.is_current = false,
-                        dup.lifecycle = COALESCE(dup.lifecycle, 'MERGED'),
-                        dup.valid_until = datetime(),
-                        dup.replaced_by = $canonical_id
-                    MERGE (canonical)-[:MERGED_INTO {merged_at: datetime(), duplicate_id: $duplicate_id}]->(dup)
-                """, canonical_id=canonical_id, duplicate_id=duplicate_id)
-                relationships_rewired += 1
-            except Exception as exc:
-                print(f"      -> [repair] failed for {duplicate_id}: {exc}")
-
-    return {
-        "duplicates_found": duplicates_found,
-        "relationships_rewired": relationships_rewired,
-        "canonical_claims_preserved": canonical_claims_preserved,
-    }
 
 
 def _embed_text(text: str) -> list | None:
@@ -183,11 +124,10 @@ def write_claim_to_graph(session, claim: dict):
     """MERGE all nodes and relationships for one atomic claim.
     Entity names are resolved to canonical form before any MERGE.
     """
-    claim_key = _build_claim_key(claim)
-
     # ── Canonicalise entity names before writing ───────────────────────────
     claim["subject"]       = _disambiguator.resolve(claim["subject"])
     claim["object_entity"] = _disambiguator.resolve(claim["object_entity"])
+    claim_key = _build_claim_key(claim)
 
     # 1. Entity nodes
     session.run("""
@@ -212,7 +152,7 @@ def write_claim_to_graph(session, claim: dict):
                           WHEN $trust > src.epistemic_trust THEN $trust
                           ELSE src.epistemic_trust END
     """, source_name=claim["source_name"],
-         trust=float(claim["source_trust"] or 0.4),
+         trust=_coerce_unit_score(claim.get("source_trust"), "source_trust", 0.4),
          tier=claim["source_tier"])
 
     # 3. Article node + link to Source
@@ -236,17 +176,14 @@ def write_claim_to_graph(session, claim: dict):
 
     # 4. Claim node + entity links + direct SPO edge
     session.run("""
-        MERGE (c:Claim {
-            claim_key: $claim_key,
-            subject:   $subject,
-            predicate: $predicate,
-            object:    $object,
-            temporal:  $temporal,
-            spatial:   $spatial
-        })
+        MERGE (c:Claim {id: $claim_id})
           ON CREATE SET
-            c.id                    = $claim_id,
             c.claim_key            = $claim_key,
+            c.subject               = $subject,
+            c.predicate             = $predicate,
+            c.object                = $object,
+            c.temporal              = $temporal,
+            c.spatial               = $spatial,
             c.epistemic_domain      = $epistemic_domain,
             c.epistemic_score       = $score,
             c.extraction_confidence = $conf,
@@ -264,15 +201,19 @@ def write_claim_to_graph(session, claim: dict):
             c.source_name           = $source_name,
             c.publish_date          = $publish_date
           ON MATCH SET
-            c.epistemic_score = CASE
-              WHEN $score > c.epistemic_score THEN $score
-              ELSE c.epistemic_score END
+            c.epistemic_score = $score
         WITH c
         MATCH (s:Entity {name: $subject}), (o:Entity {name: $object})
         MERGE (c)-[:HAS_SUBJECT]->(s)
         MERGE (c)-[:HAS_OBJECT]->(o)
-        MERGE (s)-[r:PREDICATE {type: $predicate, temporal: $temporal, spatial: $spatial, claim_key: $claim_key}]->(o)
+        MERGE (s)-[r:PREDICATE {
+            type: $predicate,
+            temporal: $temporal,
+            spatial: $spatial,
+            claim_id: $claim_id
+        }]->(o)
         SET r.epistemic_score = $score,
+            r.claim_key = $claim_key,
             r.is_current = true,
             r.discovered_by_agent = $agent,
             r.source_sha256 = $sha256,
@@ -290,8 +231,8 @@ def write_claim_to_graph(session, claim: dict):
         object=claim["object_entity"],
         temporal=claim["temporal_anchor"] or "",
         spatial=claim.get("spatial_anchor") or "",
-        score=float(claim["epistemic_score"] or 0.5),
-        conf=float(claim["extraction_confidence"] or 0.5),
+        score=_coerce_unit_score(claim.get("epistemic_score"), "epistemic_score"),
+        conf=_coerce_unit_score(claim.get("extraction_confidence"), "extraction_confidence"),
         verifiable=bool(claim["is_verifiable"]),
         fingerprint=claim.get("spo_fingerprint") or "",
         quote=claim.get("quote_context") or "",
@@ -322,7 +263,9 @@ def write_claim_to_graph(session, claim: dict):
              quote=str(claim.get("quote_context") or "")[:2000],  # type: ignore
              title=claim.get("article_title") or "",
              src_name=claim.get("source_name") or "",
-             conf=float(claim.get("extraction_confidence") or 0.5))
+             conf=_coerce_unit_score(
+                 claim.get("extraction_confidence"), "extraction_confidence"
+             ))
 
     # 6. Timeline node — groups all claims about the same subject+predicate over time
     session.run("""
@@ -338,7 +281,7 @@ def write_claim_to_graph(session, claim: dict):
                                 valid_from: $valid_from}]->(c)
     """, subject=claim["subject"], predicate=claim["predicate"],
          claim_id=str(claim["id"]),
-         score=float(claim["epistemic_score"] or 0.5),
+         score=_coerce_unit_score(claim.get("epistemic_score"), "epistemic_score"),
          valid_from=datetime.now(timezone.utc).isoformat())
 
     # 5. Provenance: FIRST_REPORTED_BY (if discovered internet source differs)
@@ -369,17 +312,14 @@ def write_claim_to_graph(session, claim: dict):
     }
     rel_type = rel_map.get(stance)
     if rel_type and claim.get("neo4j_matched_claim_id"):
-        try:
-            session.run(f"""
-                MATCH (c:Claim {{id: $cid}})
-                MATCH (e:Claim {{id: $eid}})
-                MERGE (c)-[:{rel_type} {{similarity: $sim}}]->(e)
-            """,
-                cid=str(claim["id"]),
-                eid=str(claim["neo4j_matched_claim_id"]),
-                sim=float(claim.get("neo4j_similarity") or 0.0))
-        except Exception:
-            pass
+        session.run(f"""
+            MATCH (c:Claim {{id: $cid}})
+            MATCH (e:Claim {{id: $eid}})
+            MERGE (c)-[:{rel_type} {{similarity: $sim}}]->(e)
+        """,
+            cid=str(claim["id"]),
+            eid=str(claim["neo4j_matched_claim_id"]),
+            sim=float(claim.get("neo4j_similarity") or 0.0))
 
     # 7. Map the Fossil Record (Corroboration Matrix)
     if claim.get("corroborations"):
@@ -400,7 +340,9 @@ def write_claim_to_graph(session, claim: dict):
                 claim_id=str(claim["id"]),
                 src_name=cor["source_name"] or "Unknown",
                 tier=int(cor["source_tier"] or 3),
-                trust=float(cor["source_trust"] or 0.4),
+                trust=_coerce_unit_score(
+                    cor.get("source_trust"), "corroboration source_trust", 0.4
+                ),
                 url=cor["url"],
                 title=cor["title"],
                 date=cor["date"],
@@ -413,6 +355,10 @@ def write_claim_to_graph(session, claim: dict):
         phash = claim["media"].get("phash") or ""
         synthetic_prob = _coerce_optional_numeric_property(claim["media"].get("synthetic_probability"))
         cross_modal_sim = _coerce_optional_numeric_property(claim.get("cross_modal_similarity"))
+        if synthetic_prob is not None and not 0.0 <= synthetic_prob <= 1.0:
+            raise ValueError("synthetic_probability must be from 0 to 1")
+        if cross_modal_sim is not None and not -1.0 <= cross_modal_sim <= 1.0:
+            raise ValueError("cross_modal_similarity must be from -1 to 1")
 
         prop_fragments = []
         params = {
@@ -463,7 +409,10 @@ def mutation_worker(worker_id: int):
             with psycopg2.connect(DATABASE_URL) as _inv_check:
                 with _inv_check.cursor() as _inv_cur:
                     _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    _active_inv = _inv_cur.fetchone()[0]
+                    active_row = _inv_cur.fetchone()
+                    if active_row is None:
+                        raise RuntimeError("Active-investigation query returned no count")
+                    _active_inv = active_row[0]
         except Exception:
             _active_inv = 0
             
@@ -565,10 +514,10 @@ def mutation_worker(worker_id: int):
                     if claim_id is None or subj is None or pred is None or obj is None:
                         break
 
-                    import json
                     try:
-                        ai_data = json.loads(ai_metadata) if ai_metadata else {}
-                    except Exception:
+                        ai_data = parse_json_object(ai_metadata)
+                    except (TypeError, ValueError) as metadata_error:
+                        print(f"      -> [METADATA ERROR] Claim {claim_id}: {metadata_error}")
                         ai_data = {}
                     epistemic_domain = ai_data.get("epistemic_domain", "EMPIRICAL")
 
@@ -595,7 +544,7 @@ def mutation_worker(worker_id: int):
                                     "url": c_row[3] or "",
                                     "source_name": c_row[4] or "",
                                     "source_tier": c_row[5] or 3,
-                                    "source_trust": c_row[6] or 0.40
+                                    "source_trust": c_row[6] if c_row[6] is not None else 0.40
                                 })
 
                             cur.execute("""
@@ -609,7 +558,9 @@ def mutation_worker(worker_id: int):
                                 media_support = {
                                     "url": m_row[0],
                                     "phash": m_row[1],
-                                    "synthetic_probability": float(m_row[2] or 0.0)
+                                    "synthetic_probability": (
+                                        float(m_row[2]) if m_row[2] is not None else None
+                                    )
                                 }
 
                     claim = dict(
@@ -639,7 +590,7 @@ def mutation_worker(worker_id: int):
 
                     print(f"  [W-{worker_id}] Mutating: [{pred}] {subj[:22]} -> {obj[:22]}")
 
-                    if inv_id and quote and len(quote) > 10:
+                    if _should_run_red_team(inv_id, quote, ai_data):
                         try:
                             response = groq_pool.chat_completions_create(
                                 model="TIER_HEAVY",
@@ -678,43 +629,62 @@ def mutation_worker(worker_id: int):
                             print(f"      -> [W-{worker_id}] Red Teamer raw response: {text!r}")
 
                             ans = text.strip().upper()
-                            if "REJECTED" in ans:
-                                if True:
-                                    with pg_conn.cursor() as cur:
+                            if ans not in {"VALID", "REJECTED"}:
+                                raise ValueError(
+                                    f"Red Teamer returned an invalid verdict: {text!r}"
+                                )
+                            if ans == "REJECTED":
+                                with _pg() as review_conn:
+                                    with review_conn.cursor() as cur:
                                         cur.execute("""
                                             UPDATE extracted_claims
                                             SET status = 'RED_TEAM_REJECTED',
                                                 pipeline_stage = 'COMPLETE',
-                                                ai_metadata = ai_metadata || '{"red_team_rejected": true}'::jsonb
+                                                ai_metadata = COALESCE(ai_metadata, '{}'::jsonb)
+                                                    || '{"red_team_rejected": true}'::jsonb
                                             WHERE id = %s
                                         """, (claim_id,))
 
                                         if inv_id:
-                                            try:
-                                                int_inv_id = int(inv_id)
-                                                for requeue_entity in {subj, obj}:
-                                                    if requeue_entity and len(requeue_entity) > 2:
-                                                        cur.execute("""
-                                                            INSERT INTO investigation_leads
-                                                                (investigation_id, entity_name, lead_type, priority, status)
-                                                            VALUES (%s, %s, 'GENERAL', 90, 'PENDING')
-                                                            ON CONFLICT (investigation_id, entity_name)
-                                                            DO UPDATE SET priority = GREATEST(investigation_leads.priority, 90),
-                                                                          status = CASE
-                                                                            WHEN investigation_leads.status = 'EXPLORED'
-                                                                            THEN 'PENDING'
-                                                                            ELSE investigation_leads.status
-                                                                          END
-                                                        """, (int_inv_id, requeue_entity))
-                                                print(f"      -> [W-{worker_id}] Requeued entities for re-investigation.")
-                                            except Exception as rq_e:
-                                                print(f"      -> [W-{worker_id}] Re-queue failed: {rq_e}")
-                                        pg_conn.commit()
+                                            int_inv_id = int(inv_id)
+                                            for requeue_entity in {subj, obj}:
+                                                if requeue_entity and len(requeue_entity) > 2:
+                                                    cur.execute("""
+                                                        INSERT INTO investigation_leads
+                                                            (investigation_id, entity_name, lead_type, priority, status)
+                                                        VALUES (%s, %s, 'GENERAL', 90, 'PENDING')
+                                                        ON CONFLICT (investigation_id, entity_name)
+                                                        DO UPDATE SET priority = GREATEST(investigation_leads.priority, 90),
+                                                                      status = CASE
+                                                                        WHEN investigation_leads.status = 'EXPLORED'
+                                                                        THEN 'PENDING'
+                                                                        ELSE investigation_leads.status
+                                                                      END
+                                                    """, (int_inv_id, requeue_entity))
+                                        review_conn.commit()
                                 print(f"      -> [W-{worker_id}] RED TEAM REJECTED. Sanity check failed.")
                                 items_processed += 1
                                 continue
                         except Exception as e:
-                            print(f"      -> [W-{worker_id}] Red Teamer check failed: {e}. Proceeding.")
+                            with _pg() as review_conn:
+                                with review_conn.cursor() as cur:
+                                    cur.execute("""
+                                        UPDATE extracted_claims
+                                        SET status = 'HUMAN_REVIEW',
+                                            pipeline_stage = 'STAGE_HELD_FOR_REVIEW',
+                                            ai_metadata = COALESCE(ai_metadata, '{}'::jsonb) || %s::jsonb
+                                        WHERE id = %s
+                                    """, (
+                                        json.dumps({"red_team_error": str(e)[:200]}),
+                                        claim_id,
+                                    ))
+                                    review_conn.commit()
+                            print(
+                                f"      -> [W-{worker_id}] Red Teamer validation failed; "
+                                f"claim held for human review: {e}"
+                            )
+                            items_processed += 1
+                            continue
 
                     try:
                         with neo4j_driver.session() as session:
@@ -734,22 +704,21 @@ def mutation_worker(worker_id: int):
                             try:
                                 with neo4j_driver.session() as session:
                                     session.run("""
-                                        MATCH (s:Entity {name: $subject})-[r:PREDICATE]->(o:Entity {name: $object})
-                                        WHERE r.type = $predicate
+                                        MATCH ()-[r:PREDICATE {claim_id: $claim_id}]->()
                                         SET r.verified_by_red_teamer = true,
                                             r.red_team_verdict = 'VALID',
                                             r.red_team_verified_at = datetime()
-                                    """, subject=subj, object=obj, predicate=pred)
+                                    """, claim_id=str(claim_id))
                             except Exception as ve:
                                 print(f"      -> [W-{worker_id}] Red Teamer verdict write failed: {ve}")
 
                         print(f"      -> [W-{worker_id}] Committed. Score={score:.3f}")
 
                     except Exception as ne:
-                        import json as _json
                         try:
-                            _ai = _json.loads(ai_metadata) if ai_metadata else {}
-                        except Exception:
+                            _ai = parse_json_object(ai_metadata)
+                        except (TypeError, ValueError) as metadata_error:
+                            print(f"      -> [METADATA ERROR] Claim {claim_id}: {metadata_error}")
                             _ai = {}
                         retries = _ai.get('mutation_retries', 0) + 1
                         _ai['mutation_retries'] = retries
@@ -764,7 +733,7 @@ def mutation_worker(worker_id: int):
                                             pipeline_stage = 'STAGE_8_MUTATION_QUEUE',
                                             ai_metadata = ai_metadata || %s::jsonb
                                         WHERE id = %s
-                                    """, (_json.dumps({"mutation_retries": retries, "last_mutation_error": str(ne)[:200]}), claim_id))
+                                    """, (json.dumps({"mutation_retries": retries, "last_mutation_error": str(ne)[:200]}), claim_id))
                                     print(f"      -> [W-{worker_id}] DEAD_LETTER after {retries} attempts: {ne}")
                                 else:
                                     cur.execute("""
@@ -773,7 +742,7 @@ def mutation_worker(worker_id: int):
                                             pipeline_stage = 'STAGE_8_MUTATION_QUEUE',
                                             ai_metadata = ai_metadata || %s::jsonb
                                     WHERE id = %s
-                                    """, (_json.dumps({"mutation_retries": retries, "last_mutation_error": str(ne)[:200]}), claim_id))
+                                    """, (json.dumps({"mutation_retries": retries, "last_mutation_error": str(ne)[:200]}), claim_id))
                                     print(f"      -> [W-{worker_id}] FAILED (attempt {retries}/3): {ne}")
                                 pg_conn.commit()
 
@@ -797,6 +766,15 @@ def process_mutation_queue():
         cur = conn.cursor()
         cur.execute("""
             UPDATE extracted_claims
+            SET status = 'PROCESSING',
+                pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
+            WHERE status = 'HUMAN_REVIEW'
+              AND pipeline_stage = 'STAGE_HELD_FOR_REVIEW'
+              AND ai_metadata->>'human_review_approved' = 'true'
+        """)
+        approved_recovered = cur.rowcount
+        cur.execute("""
+            UPDATE extracted_claims
             SET pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
             WHERE pipeline_stage = 'STAGE_8_MUTATION_IN_PROGRESS'
               AND status IN ('AUTO_APPROVE', 'PROCESSING', 'FAILED_MUTATION')
@@ -804,30 +782,25 @@ def process_mutation_queue():
         recovered = cur.rowcount
         cur.close()
         conn.close()
+        if approved_recovered:
+            print(
+                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
+                f"Requeued {approved_recovered} previously approved claim(s) held by Stage 7."
+            )
         if recovered:
             print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Requeued {recovered} interrupted mutation claim(s).")
     except Exception as exc:
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Mutation recovery failed: {exc}")
 
     try:
-        with neo4j_driver.session() as session:
-            repair_stats = _repair_graph_duplicates(session)
-            if repair_stats and any(repair_stats.values()):
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
-                      f"Graph repair audit: duplicates_found={repair_stats['duplicates_found']}, "
-                      f"relationships_rewired={repair_stats['relationships_rewired']}, "
-                      f"canonical_claims_preserved={repair_stats['canonical_claims_preserved']}")
-            elif repair_stats:
-                print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Graph repair audit: no duplicate claims found.")
-    except Exception as exc:
-        print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Graph repair pass failed: {exc}")
-
-    try:
         conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cur = conn.cursor()
         cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv = cur.fetchone()[0]
+        active_row = cur.fetchone()
+        if active_row is None:
+            raise RuntimeError("Active-investigation query returned no count")
+        active_inv = active_row[0]
 
         if active_inv > 0:
             cur.execute("""

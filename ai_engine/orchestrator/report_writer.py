@@ -161,7 +161,7 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
             JOIN sources       s ON ru.source_id = s.id
             LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
             WHERE (ru.metadata->>'investigation_id')::int = %s
-              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE', 'CONTRADICTED', 'PROCESSING')
+              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE', 'CONTRADICTED', 'PROCESSING', 'HUMAN_REVIEW')
             ORDER BY corroboration_count DESC, ec.epistemic_score DESC
             LIMIT 5000
         """, (investigation_id,))
@@ -216,7 +216,7 @@ def _fetch_investigation_evidence_counts(pg_conn, investigation_id: int) -> dict
             JOIN raw_urls ru ON ra.url_id = ru.id
             LEFT JOIN claim_corroborations cc ON cc.claim_id = ec.id
             WHERE (ru.metadata->>'investigation_id')::int = %s
-              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE', 'CONTRADICTED', 'PROCESSING')
+              AND ec.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE', 'CONTRADICTED', 'PROCESSING', 'HUMAN_REVIEW')
         """, (investigation_id,))
         row = cur.fetchone()
         cols = [d[0] for d in cur.description]

@@ -47,10 +47,19 @@ def setup_postgres_schema():
                 status VARCHAR(20) DEFAULT 'PENDING',
                 claimed_at TIMESTAMP WITH TIME ZONE,
                 explored_at TIMESTAMP WITH TIME ZONE,
+                search_attempts INTEGER NOT NULL DEFAULT 0,
+                next_search_at TIMESTAMP WITH TIME ZONE,
+                last_search_error TEXT,
                 sub_leads_generated INTEGER DEFAULT 0,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE (investigation_id, entity_name)
             );
+        """)
+        cursor.execute("""
+            ALTER TABLE investigation_leads
+                ADD COLUMN IF NOT EXISTS search_attempts INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS next_search_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS last_search_error TEXT;
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_inv_leads_lookup
@@ -165,6 +174,8 @@ def setup_postgres_schema():
                 
                 -- Processing state
                 pipeline_stage VARCHAR(50) DEFAULT 'STAGE_4_RESOLUTION', 
+                resolution_started_at TIMESTAMP WITH TIME ZONE,
+                last_revalidated_at TIMESTAMP WITH TIME ZONE,
                 -- e.g., STAGE_4_RESOLUTION, STAGE_5_DEDUP, STAGE_6_CROSS_REF, STAGE_7_SCORING, STAGE_8_REVIEW, STAGE_9_MUTATION
                 
                 status VARCHAR(50) DEFAULT 'PROCESSING',
@@ -175,6 +186,11 @@ def setup_postgres_schema():
                 valid_until TIMESTAMP WITH TIME ZONE,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
+        """)
+        cursor.execute("""
+            ALTER TABLE extracted_claims
+                ADD COLUMN IF NOT EXISTS resolution_started_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS last_revalidated_at TIMESTAMP WITH TIME ZONE;
         """)
         print("- Created extracted_claims table")
         
@@ -211,13 +227,17 @@ def setup_postgres_schema():
                 media_url TEXT NOT NULL,
                 phash VARCHAR(64),
                 clip_embedding VECTOR(768),
-                synthetic_probability FLOAT DEFAULT 0.0,
+                synthetic_probability FLOAT,
                 discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_media_provenance_clip
             ON media_provenance USING hnsw (clip_embedding vector_cosine_ops);
+        """)
+        cursor.execute("""
+            ALTER TABLE media_provenance
+                ALTER COLUMN synthetic_probability DROP DEFAULT;
         """)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS claim_corroborations (
@@ -227,8 +247,20 @@ def setup_postgres_schema():
                 quote_context TEXT,
                 source_tier INTEGER DEFAULT 3,
                 source_trust FLOAT DEFAULT 0.40,
+                source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+                evidence_url TEXT,
+                evidence_source TEXT,
                 discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
+        """)
+        cursor.execute("""
+            ALTER TABLE claim_corroborations
+                ADD COLUMN IF NOT EXISTS source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+                ADD COLUMN IF NOT EXISTS evidence_url TEXT,
+                ADD COLUMN IF NOT EXISTS evidence_source TEXT;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_claim_corroborations_evidence_url
+            ON claim_corroborations (claim_id, evidence_url)
+            WHERE evidence_url IS NOT NULL;
         """)
         cursor.execute("""
             CREATE INDEX IF NOT EXISTS idx_claim_corroborations_claim
@@ -299,7 +331,8 @@ def setup_postgres_schema():
             ALTER TABLE claim_provenance
                 ADD COLUMN IF NOT EXISTS internet_original_date TIMESTAMP WITH TIME ZONE,
                 ADD COLUMN IF NOT EXISTS internet_original_url TEXT,
-                ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN;
+                ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN,
+                ADD COLUMN IF NOT EXISTS evolution_processed_at TIMESTAMP WITH TIME ZONE;
         """)
 
         print("PostgreSQL schema setup complete!")

@@ -542,3 +542,78 @@ def persist_triage(investigation_id: int, triage: "TriageResult", pg_conn) -> No
         f"llm_leads={len(triage.seed_leads)}, graph_leads={len(graph_leads)}, "
         f"total_leads_inserted={inserted_leads}"
     )
+
+
+def ensure_primary_target_lead(
+    investigation_id: int,
+    target: str,
+    target_type: Optional[str],
+    pg_conn,
+) -> str | None:
+    """Create the target lead, or recover its legacy zero-URL first attempt once."""
+    entity_name = (target or "").strip()
+    if not entity_name:
+        return None
+
+    supported_types = {"EMAIL", "IP", "DOMAIN", "WALLET", "PERSON", "ORGANISATION"}
+    lead_type = (target_type or "").strip().upper()
+    if lead_type not in supported_types:
+        lead_type = "GENERAL"
+
+    action = None
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT il.id, il.status, il.search_attempts,
+                   EXISTS (
+                       SELECT 1
+                       FROM raw_urls ru
+                       WHERE ru.metadata ->> 'lead_id' = il.id::text
+                   ) AS has_urls
+            FROM investigation_leads il
+            WHERE il.investigation_id = %s
+              AND LOWER(TRIM(il.entity_name)) = LOWER(TRIM(%s))
+            LIMIT 1
+            FOR UPDATE OF il
+            """,
+            (investigation_id, entity_name),
+        )
+        existing = cur.fetchone()
+        if existing:
+            if (
+                existing[1] == "EXPLORED"
+                and existing[2] == 0
+                and not existing[3]
+            ):
+                cur.execute(
+                    """
+                    UPDATE investigation_leads
+                    SET status = 'PENDING',
+                        search_attempts = 1,
+                        next_search_at = NOW(),
+                        last_search_error = 'Recovered legacy target lead with no attached URLs',
+                        explored_at = NULL
+                    WHERE id = %s
+                    """,
+                    (existing[0],),
+                )
+                action = "requeued"
+        else:
+            cur.execute(
+                """
+                INSERT INTO investigation_leads
+                    (investigation_id, entity_name, lead_type, priority, status, context)
+                SELECT %s, %s, %s, 100, 'PENDING', %s
+                ON CONFLICT (investigation_id, entity_name) DO NOTHING
+                RETURNING id
+                """,
+                (
+                    investigation_id,
+                    entity_name,
+                    lead_type,
+                    "Primary investigation target.",
+                ),
+            )
+            action = "created" if cur.fetchone() is not None else None
+    pg_conn.commit()
+    return action

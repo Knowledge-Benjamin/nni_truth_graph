@@ -2,6 +2,7 @@
 import os
 import re
 import time
+import math
 import psycopg2  # type: ignore
 import json
 from pydantic import BaseModel, Field  # type: ignore
@@ -297,10 +298,16 @@ def verify_cross_modal(claim_text: str, article_id: int, cursor) -> tuple[float 
     try:
         cursor.execute("SELECT clip_embedding, synthetic_probability FROM media_provenance WHERE raw_article_id = %s", (article_id,))
         row = cursor.fetchone()
-        if not row or not row[0]: # Try to fetch pgvector object
+        if not row:
             return None, None
             
         synth_prob = float(row[1]) if row[1] is not None else None
+        if synth_prob is not None and (
+            not math.isfinite(synth_prob) or not 0.0 <= synth_prob <= 1.0
+        ):
+            raise ValueError(f"Invalid synthetic probability for article {article_id}")
+        if not row[0]: # Try to fetch pgvector object
+            return None, synth_prob
             
         import requests
         VISION_URL = os.getenv("VISION_INFERENCE_URL", "http://localhost:7860")
@@ -338,7 +345,10 @@ def extraction_worker(worker_id):
             with psycopg2.connect(DATABASE_URL) as _inv_check:
                 with _inv_check.cursor() as _inv_cur:
                     _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    _active_inv = _inv_cur.fetchone()[0]
+                    active_inv_row = _inv_cur.fetchone()
+                    if active_inv_row is None:
+                        raise RuntimeError("Active-investigation count query returned no row")
+                    _active_inv = active_inv_row[0]
         except Exception:
             _active_inv = 0
 
@@ -351,6 +361,7 @@ def extraction_worker(worker_id):
             items_processed = 0
         
             while items_processed < __limit:
+                article_id = None
                 try:
                     # 1. Fetch Job and Immediately Close Selection Connection
                     selection_conn = psycopg2.connect(DATABASE_URL)
@@ -395,14 +406,8 @@ def extraction_worker(worker_id):
                     # Pass pub_date as the context
                     date_context = str(pub_date) if pub_date else "Unknown"
                 
-                    # Determine source tier based on epistemic_trust_score
-                    source_tier = 3
-                    if trust_score and trust_score >= 0.80:
-                        source_tier = 1
-                    elif trust_score and trust_score >= 0.50:
-                        source_tier = 2
-                    
-                    trust_val = trust_score if trust_score is not None else 0.40
+                    source_tier = scorer.source_tier_for_reliability(trust_score)
+                    trust_val = trust_score
 
                     # Use very small chunks so the model naturally finishes generation quickly, avoiding the 5-min timeout limit.
                     CHUNK_SIZE = 800
@@ -445,9 +450,14 @@ def extraction_worker(worker_id):
                     progress_row = load_article_progress(processing_conn, article_id)
                     start_chunk_idx = get_resume_chunk_index(progress_row)
 
+                    if start_chunk_idx >= len(chunks):
+                        print(f"      -> [RECOVERY] Resetting invalid chunk cursor for article {article_id}.")
+                        start_chunk_idx = 0
+
                     if start_chunk_idx > 0:
                         print(f"      -> Resuming article {article_id} from chunk {start_chunk_idx+1}/{len(chunks)}...")
 
+                    chunk_idx = start_chunk_idx
                     for chunk_idx, chunk_text in enumerate(chunks[start_chunk_idx:], start=start_chunk_idx):
                         if len(chunks) > 1:
                             print(f"      -> Processing chunk {chunk_idx+1}/{len(chunks)}...")
@@ -529,14 +539,10 @@ def extraction_worker(worker_id):
                                     claim_str = f"{clean_subj} {clean_pred} {clean_obj}"
                                     cross_modal_sim, synth_prob = verify_cross_modal(claim_str, article_id, cursor)
 
-                                    adjusted_conf = float(claim.extraction_confidence or 0.5)
-                                    if cross_modal_sim is not None:
-                                        if cross_modal_sim < 0.15:
-                                            adjusted_conf *= 0.4
-                                            print(f"      -> [VISION CONTRADICTION] Cross-Modal Sim: {cross_modal_sim:.3f} | Conf dropped to {adjusted_conf:.2f}")
-                                        elif cross_modal_sim > 0.85:
-                                            adjusted_conf = min(1.0, adjusted_conf * 1.25)
-                                            print(f"      -> [VISION SUPREMACY] True Match Sim: {cross_modal_sim:.3f} | Conf boosted to {adjusted_conf:.2f}")
+                                    adjusted_conf = (
+                                        0.5 if claim.extraction_confidence is None
+                                        else float(claim.extraction_confidence)
+                                    )
 
                                     preliminary_score = scorer.calculate_epistemic_score(
                                         extraction_confidence=adjusted_conf,
@@ -544,13 +550,12 @@ def extraction_worker(worker_id):
                                         support_count=0,
                                         contradiction_weights=[],
                                         days_since_extracted=0,
-                                        historical_source_reliability=trust_val,
-                                        media_synthetic_prob=synth_prob
+                                        historical_source_reliability=trust_val
                                     )
 
                                     ai_metadata = json.dumps({
                                         "extraction_confidence": claim.extraction_confidence,
-                                        "adjusted_visual_confidence": adjusted_conf,
+                                        "evidence_confidence": adjusted_conf,
                                         "cross_modal_similarity": cross_modal_sim,
                                         "synthetic_probability": synth_prob,
                                         "is_verifiable": claim.is_verifiable,
@@ -590,7 +595,7 @@ def extraction_worker(worker_id):
                                                 article_id, clean_subj, claim_statement, clean_pred, clean_obj,
                                             str(claim.temporal_anchor or "")[:255],
                                             str(claim.spatial_anchor or "")[:255], bool(claim.is_verifiable), str(claim.quote_context or ""),
-                                            float(claim.extraction_confidence or 0.5), preliminary_score,
+                                            adjusted_conf, preliminary_score,
                                             'gemma-4-heavy-tier/router', PROMPT_VERSION, ai_metadata,
                                             meta_dict.get("investigation_id")
                                         ))
@@ -760,7 +765,10 @@ def process_extraction_queue():
         cursor = conn.cursor()
         
         cursor.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv = cursor.fetchone()[0]
+        active_inv_row = cursor.fetchone()
+        if active_inv_row is None:
+            raise RuntimeError("Active-investigation count query returned no row")
+        active_inv = active_inv_row[0]
 
         if active_inv > 0:
             cursor.execute("""

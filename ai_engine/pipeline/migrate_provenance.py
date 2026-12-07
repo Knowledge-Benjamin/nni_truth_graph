@@ -23,6 +23,7 @@ def migrate():
                     internet_original_date TIMESTAMPTZ,
                     internet_original_url TEXT,
                     is_our_source_original BOOLEAN,
+                    evolution_processed_at TIMESTAMPTZ,
                     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
                 );
             """)
@@ -34,7 +35,8 @@ def migrate():
                     ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN,
                     ADD COLUMN IF NOT EXISTS neo4j_stance VARCHAR(50),
                     ADD COLUMN IF NOT EXISTS neo4j_matched_claim_id VARCHAR(255),
-                    ADD COLUMN IF NOT EXISTS neo4j_similarity FLOAT;
+                    ADD COLUMN IF NOT EXISTS neo4j_similarity FLOAT,
+                    ADD COLUMN IF NOT EXISTS evolution_processed_at TIMESTAMPTZ;
             """)
             cur.execute("""
                 CREATE UNIQUE INDEX IF NOT EXISTS claim_provenance_claim_id_unique

@@ -46,10 +46,6 @@ def check_termination(investigation_id: int, pg_conn) -> tuple[bool, str]:
 
     findings = inv["findings"] or {}
 
-    # ── Condition 1: Goal Achieved ───────────────────────────────────────────
-    if findings.get("goal_achieved") is True:
-        return True, "GOAL_ACHIEVED"
-
     # ── Condition 2: Exhaustion ──────────────────────────────────────────────
     # Only fire if: 0 pending/claimed leads AND a meaningful number of leads
     # were actually explored AND no pipeline work is still in-flight.
@@ -101,6 +97,16 @@ def check_termination(investigation_id: int, pg_conn) -> tuple[bool, str]:
     in_flight_total = in_flight_urls + in_flight_articles + in_flight_claims
     MIN_LEADS_FOR_EXHAUSTION = 10  # Must explore at least 10 leads before exhaustion can fire
 
+    # A positive harvest assessment must not discard leads or evidence still
+    # moving through the pipeline. The goal can close once that work is drained.
+    if findings.get("goal_achieved") is True:
+        if pending_count == 0 and in_flight_total == 0:
+            return True, "GOAL_ACHIEVED"
+        print(
+            f"[Terminator] #{investigation_id}: goal marked achieved, but "
+            f"{pending_count} leads and {in_flight_total} pipeline items remain — holding."
+        )
+
     if (pending_count == 0
             and inv["leads_explored"] >= MIN_LEADS_FOR_EXHAUSTION
             and in_flight_total == 0):
@@ -117,10 +123,14 @@ def check_termination(investigation_id: int, pg_conn) -> tuple[bool, str]:
     
     if last_novel >= DIMINISHING_THRESHOLD:
         dry_harvests = 0
-    elif in_flight_total == 0:
+    elif pending_count == 0 and in_flight_total == 0:
         dry_harvests += 1
     else:
-        print(f"[Terminator] #{investigation_id}: Pipeline active ({in_flight_total} items). Pausing dry harvest clock.")
+        print(
+            f"[Terminator] #{investigation_id}: "
+            f"{pending_count} pending leads and {in_flight_total} pipeline items; "
+            "pausing dry harvest clock."
+        )
 
     if dry_harvests >= DIMINISHING_WINDOW:
         return True, "DIMINISHING_RETURNS"
@@ -171,13 +181,14 @@ def complete_investigation(investigation_id: int, reason: str, pg_conn, neo4j_dr
                 tgt  = row["tgt"]
                 with neo4j_driver.session() as session:
                     result = session.run(
-                        f"""
-                        MATCH (e:Entity)-[r:{pred}]->(target:Entity)
-                        WHERE toLower(target.name) CONTAINS toLower()
+                        """
+                        MATCH (e:Entity)-[r]->(target:Entity)
+                        WHERE r.type = $pred
+                          AND toLower(target.name) CONTAINS toLower($tgt)
                         RETURN e.name AS entity, type(r) AS relation, target.name AS target_entity
                         LIMIT 500
                         """,
-                        {"tgt": tgt}
+                        {"pred": pred, "tgt": tgt}
                     )
                     records = [{"entity": r["entity"], "relation": r["relation"], "target": r["target_entity"]}
                                for r in result]

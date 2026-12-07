@@ -197,6 +197,7 @@ async function runMigrations() {
                     pipeline_stage VARCHAR(50) DEFAULT 'STAGE_4_RESOLUTION',
                     status VARCHAR(50) DEFAULT 'PROCESSING',
                     lifecycle VARCHAR(50) DEFAULT 'ACTIVE',
+                    resolution_started_at TIMESTAMP WITH TIME ZONE,
                     valid_from TIMESTAMP WITH TIME ZONE,
                     valid_until TIMESTAMP WITH TIME ZONE,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -415,6 +416,9 @@ async function runMigrations() {
                 -- PENDING | CLAIMED | EXPLORED | IRRELEVANT
                 claimed_at TIMESTAMP WITH TIME ZONE,
                 explored_at TIMESTAMP WITH TIME ZONE,
+                search_attempts INTEGER NOT NULL DEFAULT 0,
+                next_search_at TIMESTAMP WITH TIME ZONE,
+                last_search_error TEXT,
                 sub_leads_generated INTEGER DEFAULT 0,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                 UNIQUE (investigation_id, entity_name)
@@ -430,6 +434,13 @@ async function runMigrations() {
         await client.query(`
             ALTER TABLE raw_urls
                 ADD COLUMN IF NOT EXISTS archive_url TEXT;
+            ALTER TABLE extracted_claims
+                ADD COLUMN IF NOT EXISTS resolution_started_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS last_revalidated_at TIMESTAMP WITH TIME ZONE;
+            ALTER TABLE investigation_leads
+                ADD COLUMN IF NOT EXISTS search_attempts INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS next_search_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS last_search_error TEXT;
             ALTER TABLE raw_articles
                 ADD COLUMN IF NOT EXISTS content_sha256 TEXT,
                 ADD COLUMN IF NOT EXISTS snapshot_path TEXT,
@@ -443,7 +454,8 @@ async function runMigrations() {
             ALTER TABLE claim_provenance
                 ADD COLUMN IF NOT EXISTS internet_original_date TIMESTAMP WITH TIME ZONE,
                 ADD COLUMN IF NOT EXISTS internet_original_url TEXT,
-                ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN;
+                ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN,
+                ADD COLUMN IF NOT EXISTS evolution_processed_at TIMESTAMP WITH TIME ZONE;
             CREATE UNIQUE INDEX IF NOT EXISTS claim_provenance_claim_id_unique
                 ON claim_provenance (claim_id);
             CREATE INDEX IF NOT EXISTS idx_raw_articles_sha256
@@ -464,12 +476,14 @@ async function runMigrations() {
                 media_url TEXT NOT NULL,
                 phash VARCHAR(64),
                 clip_embedding VECTOR(768),
-                synthetic_probability FLOAT DEFAULT 0.0,
+                synthetic_probability FLOAT,
                 discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
             ALTER TABLE media_provenance
                 ADD COLUMN IF NOT EXISTS claim_id INTEGER REFERENCES extracted_claims(id) ON DELETE SET NULL,
                 ADD COLUMN IF NOT EXISTS discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+            ALTER TABLE media_provenance
+                ALTER COLUMN synthetic_probability DROP DEFAULT;
             CREATE TABLE IF NOT EXISTS claim_corroborations (
                 id SERIAL PRIMARY KEY,
                 claim_id INTEGER NOT NULL REFERENCES extracted_claims(id) ON DELETE CASCADE,
@@ -477,8 +491,18 @@ async function runMigrations() {
                 quote_context TEXT,
                 source_tier INTEGER DEFAULT 3,
                 source_trust FLOAT DEFAULT 0.40,
+                source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+                evidence_url TEXT,
+                evidence_source TEXT,
                 discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
+            ALTER TABLE claim_corroborations
+                ADD COLUMN IF NOT EXISTS source_id INTEGER REFERENCES sources(id) ON DELETE SET NULL,
+                ADD COLUMN IF NOT EXISTS evidence_url TEXT,
+                ADD COLUMN IF NOT EXISTS evidence_source TEXT;
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_claim_corroborations_evidence_url
+                ON claim_corroborations (claim_id, evidence_url)
+                WHERE evidence_url IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_claim_corroborations_claim
                 ON claim_corroborations (claim_id);
             CREATE INDEX IF NOT EXISTS idx_media_provenance_clip

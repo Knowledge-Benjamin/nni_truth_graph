@@ -1098,9 +1098,7 @@ class MultiProviderRouter:
                             new_iq.append(str(item))
                         normalized_parsed['initial_queries'] = new_iq
 
-                # Ensure required top-level fields exist with safe defaults.
-                # For triage, prefer context-derived, non-UNKNOWN defaults so the
-                # fallback doesn't break intake when the provider returns malformed JSON.
+                # Ensure triage fields have safe defaults when the provider returns malformed JSON.
                 model_name = getattr(response_model, '__name__', '')
                 target_context = self._extract_target_from_context(fallback_kwargs.get('messages', []))
                 if model_name == 'TriageResult':
@@ -1115,15 +1113,6 @@ class MultiProviderRouter:
                             f"Triage fallback derived from the provided investigation target '{target_context}'."
                             if target_context else 'Triage fallback generated from the supplied target context.'
                         )
-                else:
-                    if 'goal_type' not in normalized_parsed or not normalized_parsed.get('goal_type'):
-                        normalized_parsed.setdefault('goal_type', 'UNKNOWN')
-                    if 'target_type' not in normalized_parsed or not normalized_parsed.get('target_type'):
-                        normalized_parsed.setdefault('target_type', 'UNKNOWN')
-                    if 'canonical_target' not in normalized_parsed:
-                        normalized_parsed.setdefault('canonical_target', '')
-                    if 'rationale' not in normalized_parsed:
-                        normalized_parsed.setdefault('rationale', '')
 
                 # Debugging aid: compact print of the normalized parsed JSON
                 try:
@@ -1393,7 +1382,9 @@ class MultiProviderRouter:
                     response = client_wrapper.raw_client.chat.completions.create(**call_kwargs)
 
                 if structured_response:
-                    client_wrapper.successful_requests += 1
+                    client_wrapper.successful_requests = (
+                        getattr(client_wrapper, "successful_requests", 0) + 1
+                    )
                     client_wrapper.runpod_not_found_retry_used = False
                     return response
 
@@ -1418,7 +1409,9 @@ class MultiProviderRouter:
                         )
 
                 # For structured response_model paths, we accept any valid parsed object.
-                client_wrapper.successful_requests += 1
+                client_wrapper.successful_requests = (
+                    getattr(client_wrapper, "successful_requests", 0) + 1
+                )
                 client_wrapper.runpod_not_found_retry_used = False
                 return response
                 
@@ -1428,8 +1421,8 @@ class MultiProviderRouter:
                 if (
                     client_wrapper.provider == "RUNPOD_VLLM"
                     and isinstance(e, NotFoundError)
-                    and client_wrapper.successful_requests > 0
-                    and not client_wrapper.runpod_not_found_retry_used
+                    and getattr(client_wrapper, "successful_requests", 0) > 0
+                    and not getattr(client_wrapper, "runpod_not_found_retry_used", False)
                 ):
                     client_wrapper.runpod_not_found_retry_used = True
                     client_wrapper.cooldown_until = time.time() + 2

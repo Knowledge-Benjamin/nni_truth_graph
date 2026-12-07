@@ -34,9 +34,13 @@ def run_migration():
             media_url TEXT NOT NULL,
             phash VARCHAR(64),
             clip_embedding vector(768),
-            synthetic_probability FLOAT DEFAULT 0.0,
+            synthetic_probability FLOAT,
             discovered_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         );
+        """)
+        cur.execute("""
+        ALTER TABLE media_provenance
+            ALTER COLUMN synthetic_probability DROP DEFAULT;
         """)
         
         # Index for extremely fast Cosine Similarity lookups
