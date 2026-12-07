@@ -8,16 +8,11 @@ conn.autocommit = True
 cur = conn.cursor()
 
 # Add UNIQUE constraint on claim_id so ON CONFLICT works
-try:
-    cur.execute("ALTER TABLE claim_provenance ADD CONSTRAINT claim_provenance_claim_id_unique UNIQUE (claim_id);")
-    print("Added UNIQUE constraint on claim_id.")
-except psycopg2.errors.DuplicateTable:
-    print("Constraint already exists. Skipping.")
-except Exception as e:
-    if 'already exists' in str(e).lower():
-        print("Constraint already exists. Skipping.")
-    else:
-        print(f"Error: {e}")
+cur.execute("""
+    CREATE UNIQUE INDEX IF NOT EXISTS claim_provenance_claim_id_unique
+    ON claim_provenance (claim_id);
+""")
+print("Unique claim provenance index is ready.")
 
 cur.close()
 conn.close()

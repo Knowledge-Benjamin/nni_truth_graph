@@ -1,6 +1,6 @@
 """
 Migration: Add Forensic Auditability Columns
-Run once to add content_sha256, snapshot_path, and archive_url to the schema.
+Run to add forensic and extraction-retry columns to the schema.
 """
 import os
 import sys
@@ -22,7 +22,8 @@ def migrate():
         cur.execute("""
             ALTER TABLE raw_articles
             ADD COLUMN IF NOT EXISTS content_sha256 TEXT,
-            ADD COLUMN IF NOT EXISTS snapshot_path TEXT;
+            ADD COLUMN IF NOT EXISTS snapshot_path TEXT,
+            ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0;
         """)
 
         print("Adding archive_url to raw_urls...")

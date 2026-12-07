@@ -8,12 +8,54 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../ai_engine/.e
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 def setup_postgres_schema():
-    print("Connecting to PostgreSQL to setup staging schemas...")
-    
+    print("Connecting to PostgreSQL to setup pipeline schemas...")
+
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL is not set")
+
+    conn = None
+    cursor = None
     try:
         conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cursor = conn.cursor()
+
+        # Investigations must exist before extracted_claims adds its foreign key.
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS investigations (
+                id SERIAL PRIMARY KEY,
+                target TEXT NOT NULL,
+                goal_type VARCHAR(50) DEFAULT 'PROFILING',
+                status VARCHAR(20) DEFAULT 'ACTIVE',
+                findings JSONB DEFAULT '{}',
+                max_leads INTEGER DEFAULT 500,
+                max_days INTEGER DEFAULT 14,
+                concurrent_agents INTEGER DEFAULT 5,
+                leads_explored INTEGER DEFAULT 0,
+                novel_discoveries INTEGER DEFAULT 0,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                completed_at TIMESTAMP WITH TIME ZONE
+            );
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS investigation_leads (
+                id SERIAL PRIMARY KEY,
+                investigation_id INTEGER NOT NULL REFERENCES investigations(id) ON DELETE CASCADE,
+                entity_name TEXT NOT NULL,
+                lead_type VARCHAR(50) DEFAULT 'GENERAL',
+                priority INTEGER DEFAULT 50,
+                status VARCHAR(20) DEFAULT 'PENDING',
+                claimed_at TIMESTAMP WITH TIME ZONE,
+                explored_at TIMESTAMP WITH TIME ZONE,
+                sub_leads_generated INTEGER DEFAULT 0,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (investigation_id, entity_name)
+            );
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_inv_leads_lookup
+            ON investigation_leads (investigation_id, status, priority DESC);
+        """)
         
         # 1. sources (Dynamic Trust Tracking)
         cursor.execute("""
@@ -41,7 +83,8 @@ def setup_postgres_schema():
                 url TEXT UNIQUE NOT NULL,
                 metadata JSONB,
                 status TEXT DEFAULT 'PENDING_SCRAPE', -- PENDING_SCRAPE, SCRAPED, FAILED
-                ingested_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                ingested_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                archive_url TEXT
             );
         """)
         print("- Created raw_urls table")
@@ -56,7 +99,10 @@ def setup_postgres_schema():
                 publish_date TIMESTAMP WITH TIME ZONE,
                 raw_text TEXT NOT NULL,
                 status TEXT DEFAULT 'PENDING_EXTRACTION', -- PENDING_EXTRACTION, EXTRACTED, FAILED
-                scraped_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                scraped_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                content_sha256 TEXT,
+                snapshot_path TEXT,
+                extraction_attempts INTEGER DEFAULT 0
             );
         """)
         print("- Created raw_articles table")
@@ -110,6 +156,8 @@ def setup_postgres_schema():
                 spatial_anchor VARCHAR(255),
                 spo_fingerprint VARCHAR(255),
                 is_verifiable BOOLEAN,
+                article_incorporated BOOLEAN DEFAULT FALSE,
+                enrichment_target_neo4j_id TEXT,
                 model_version VARCHAR(255),
                 prompt_version VARCHAR(255),
                 ai_metadata JSONB,
@@ -147,10 +195,53 @@ def setup_postgres_schema():
                 neo4j_matched_claim_id VARCHAR(255),
                 neo4j_similarity FLOAT,
                 internet_original_source TEXT,
+                internet_original_date TIMESTAMP WITH TIME ZONE,
+                internet_original_url TEXT,
+                is_our_source_original BOOLEAN,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
         """)
         print("- Created claim_provenance table")
+
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS media_provenance (
+                id SERIAL PRIMARY KEY,
+                raw_article_id INTEGER REFERENCES raw_articles(id) ON DELETE SET NULL,
+                claim_id INTEGER REFERENCES extracted_claims(id) ON DELETE SET NULL,
+                media_url TEXT NOT NULL,
+                phash VARCHAR(64),
+                clip_embedding VECTOR(768),
+                synthetic_probability FLOAT DEFAULT 0.0,
+                discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_media_provenance_clip
+            ON media_provenance USING hnsw (clip_embedding vector_cosine_ops);
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS claim_corroborations (
+                id SERIAL PRIMARY KEY,
+                claim_id INTEGER NOT NULL REFERENCES extracted_claims(id) ON DELETE CASCADE,
+                raw_article_id INTEGER REFERENCES raw_articles(id) ON DELETE SET NULL,
+                quote_context TEXT,
+                source_tier INTEGER DEFAULT 3,
+                source_trust FLOAT DEFAULT 0.40,
+                discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_claim_corroborations_claim
+            ON claim_corroborations (claim_id);
+        """)
+        cursor.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS claim_provenance_claim_id_unique
+            ON claim_provenance (claim_id);
+        """)
+        cursor.execute("""
+            CREATE INDEX IF NOT EXISTS idx_raw_articles_sha256
+            ON raw_articles (content_sha256);
+        """)
 
         # 5. auth_users (User authentication)
         cursor.execute("""
@@ -190,14 +281,38 @@ def setup_postgres_schema():
         """)
         print("- Created graph_outbox table")
 
+        # CREATE TABLE IF NOT EXISTS does not repair tables already created by older
+        # bootstraps, so keep these additive migrations in the shared setup path.
+        cursor.execute("""
+            ALTER TABLE raw_urls
+                ADD COLUMN IF NOT EXISTS archive_url TEXT;
+            ALTER TABLE raw_articles
+                ADD COLUMN IF NOT EXISTS content_sha256 TEXT,
+                ADD COLUMN IF NOT EXISTS snapshot_path TEXT,
+                ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0;
+            ALTER TABLE extracted_claims
+                ADD COLUMN IF NOT EXISTS claim_statement TEXT,
+                ADD COLUMN IF NOT EXISTS is_verifiable BOOLEAN,
+                ADD COLUMN IF NOT EXISTS article_incorporated BOOLEAN DEFAULT FALSE,
+                ADD COLUMN IF NOT EXISTS enrichment_target_neo4j_id TEXT,
+                ADD COLUMN IF NOT EXISTS investigation_id INTEGER REFERENCES investigations(id) ON DELETE CASCADE;
+            ALTER TABLE claim_provenance
+                ADD COLUMN IF NOT EXISTS internet_original_date TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS internet_original_url TEXT,
+                ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN;
+        """)
+
         print("PostgreSQL schema setup complete!")
-        
     except psycopg2.Error as e:
-        print(f"PostgreSQL connection error: {e}")
+        print(f"PostgreSQL schema setup failed: {e}")
+        raise
     finally:
-        if 'conn' in locals() and conn:
-            cursor.close()
-            conn.close()
+        try:
+            if cursor is not None:
+                cursor.close()
+        finally:
+            if conn is not None:
+                conn.close()
 
 if __name__ == "__main__":
     setup_postgres_schema()

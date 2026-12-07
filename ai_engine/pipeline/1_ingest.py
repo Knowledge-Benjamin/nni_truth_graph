@@ -157,7 +157,6 @@ def process_rss_source(source_tuple):
     import psycopg2
     import feedparser
     from psycopg2.extras import Json
-    from ai_engine.core.config import DATABASE_URL
     
     # We can rely on is_rss_candidate_source which is already in scope
     source_id, name, url, domain, trust_score, etag, modified = source_tuple
@@ -367,7 +366,7 @@ def ingest_urls():
         
         print(f"Loaded {len(active_sources)} evolving sources for RSS ingestion.")
 
-        with ThreadPoolExecutor(max_workers=6) as executor:
+        with ThreadPoolExecutor(max_workers=10) as executor:
             results = list(executor.map(process_rss_source, active_sources))
         new_urls_count += sum(results)
         

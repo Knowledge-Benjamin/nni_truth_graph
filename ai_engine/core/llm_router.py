@@ -12,6 +12,7 @@ import time
 import random
 import threading
 from typing import Any
+from urllib.parse import urlsplit
 import requests
 import instructor
 from dotenv import load_dotenv
@@ -139,6 +140,19 @@ def _load_all_keys_for_provider(env_key_list: list[str]) -> list[str]:
     return results
 
 
+def _normalize_runpod_base_url(base_url: str) -> str:
+    """Ensure the RunPod OpenAI-compatible API base includes its /v1 prefix."""
+    normalized = base_url.rstrip("/")
+    hostname = (urlsplit(normalized).hostname or "").lower()
+    if hostname.endswith("-7860.proxy.runpod.net"):
+        raise ValueError(
+            "RUNPOD_LLM_URL points to RunPod's vision port 7860; use the vLLM port 8000."
+        )
+    if normalized.endswith("/v1"):
+        return normalized
+    return f"{normalized}/v1"
+
+
 def _is_placeholder_vertex_key(value: str | None) -> bool:
     """Return True when the Vertex API key is still a placeholder value."""
     if value is None:
@@ -191,6 +205,15 @@ def _is_transient_local_network_error(error: Exception) -> bool:
         "could not connect",
         "connection aborted",
     ])
+
+
+def _provider_error_detail(error: Exception) -> str:
+    """Include a bounded response body when an HTTP provider error has one."""
+    detail = str(error)
+    response_text = getattr(getattr(error, "response", None), "text", "")
+    if response_text and response_text not in detail:
+        detail = f"{detail}; response_body={response_text[:300]}"
+    return detail[:500]
 
 
 def discover_vertex_model_names() -> list[str]:
@@ -389,6 +412,8 @@ class RoutedClient:
         self.api_key_exact = api_key
         self.cooldown_until = 0.0
         self.disabled = False
+        self.successful_requests = 0
+        self.runpod_not_found_retry_used = False
 
         if provider_name == "SELF_HOSTED_OLLAMA":
             # Keep the self-hosted path on the same OpenAI-compatible
@@ -1204,7 +1229,7 @@ class MultiProviderRouter:
             if not RUNPOD_MODEL_NAME:
                 raise RuntimeError("[LLM Router] RUNPOD_MODEL_NAME must not be empty.")
             p_config = {
-                "base_url": RUNPOD_LLM_URL,
+                "base_url": _normalize_runpod_base_url(RUNPOD_LLM_URL),
                 "weight": 100,
                 "model_light": RUNPOD_MODEL_NAME,
                 "model_heavy": RUNPOD_MODEL_NAME,
@@ -1368,6 +1393,8 @@ class MultiProviderRouter:
                     response = client_wrapper.raw_client.chat.completions.create(**call_kwargs)
 
                 if structured_response:
+                    client_wrapper.successful_requests += 1
+                    client_wrapper.runpod_not_found_retry_used = False
                     return response
 
                 # Debugging: inspect provider response structure
@@ -1391,11 +1418,26 @@ class MultiProviderRouter:
                         )
 
                 # For structured response_model paths, we accept any valid parsed object.
+                client_wrapper.successful_requests += 1
+                client_wrapper.runpod_not_found_retry_used = False
                 return response
                 
             except (GroqRateLimitError, OpenAIRateLimitError, NotFoundError, InternalServerError) as e:
-                reason = f"provider failure: {type(e).__name__} {str(e)[:200]}"
-                if client_wrapper.provider in {"SELF_HOSTED_OLLAMA", "RUNPOD_VLLM"} and _is_transient_local_network_error(e):
+                detail = _provider_error_detail(e)
+                reason = f"provider failure: {type(e).__name__} {detail}"
+                if (
+                    client_wrapper.provider == "RUNPOD_VLLM"
+                    and isinstance(e, NotFoundError)
+                    and client_wrapper.successful_requests > 0
+                    and not client_wrapper.runpod_not_found_retry_used
+                ):
+                    client_wrapper.runpod_not_found_retry_used = True
+                    client_wrapper.cooldown_until = time.time() + 2
+                    print(
+                        "[LLM Router] RunPod returned HTTP 404 after prior successful "
+                        f"requests; retrying once without disabling it: {detail}"
+                    )
+                elif client_wrapper.provider in {"SELF_HOSTED_OLLAMA", "RUNPOD_VLLM"} and _is_transient_local_network_error(e):
                     print(f"[LLM Router] Transient inference provider issue from {client_wrapper.provider}; retrying without disabling provider: {e}")
                     client_wrapper.cooldown_until = time.time() + 5
                 else:

@@ -27,7 +27,7 @@ def embed_text(text):
         print(f"      [HF INFERENCE API ERROR] Embedding failed: {e}")
         return None
 
-MAX_WORKERS = 6  # Concurrency limit for Classification to respect HuggingFace API rate limits
+MAX_WORKERS = 10  # Embedding-heavy classification; external API throttling may occur
 
 def classification_worker(worker_id):
     """
@@ -42,13 +42,13 @@ def classification_worker(worker_id):
         phases = [
             (100, "AND ru.metadata->>'investigation_id' IS NOT NULL"),
         ]
-        try:
-            with psycopg2.connect(DATABASE_URL) as _inv_check:
-                with _inv_check.cursor() as _inv_cur:
-                    _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    _active_inv = _inv_cur.fetchone()[0]
-        except Exception:
-            _active_inv = 0
+        with psycopg2.connect(DATABASE_URL) as _inv_check:
+            with _inv_check.cursor() as _inv_cur:
+                _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
+                active_inv_row = _inv_cur.fetchone()
+        if active_inv_row is None:
+            raise RuntimeError("Active investigation count query returned no row")
+        _active_inv = active_inv_row[0]
             
         if _active_inv == 0:
             phases.append((50, "AND ru.metadata->>'investigation_id' IS NULL"))
@@ -57,11 +57,10 @@ def classification_worker(worker_id):
             items_processed = 0
 
             while items_processed < __limit:
+                article_id = None
+                title = None
+                raw_text = None
                 try:
-                    article_id = None
-                    title = None
-                    raw_text = None
-
                     with psycopg2.connect(DATABASE_URL) as claim_conn:
                         with claim_conn.cursor() as cursor:
                             cursor.execute(f"""
@@ -137,7 +136,7 @@ def classification_worker(worker_id):
                     try:
                         with psycopg2.connect(DATABASE_URL) as rollback_conn:
                             with rollback_conn.cursor() as cursor:
-                                if 'article_id' in locals() and article_id is not None:
+                                if article_id is not None:
                                     cursor.execute("UPDATE raw_articles SET status = 'PENDING_CLASSIFICATION' WHERE id = %s", (article_id,))
                             rollback_conn.commit()
                     except Exception:
@@ -164,7 +163,10 @@ def process_classification_queue():
         """)
         
         cursor.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv = cursor.fetchone()[0]
+        active_inv_row = cursor.fetchone()
+        if active_inv_row is None:
+            raise RuntimeError("Active investigation count query returned no row")
+        active_inv = active_inv_row[0]
 
         if active_inv > 0:
             cursor.execute("""

@@ -168,13 +168,6 @@ def recover_stale_article_states(conn):
                 extraction_attempts = COALESCE(extraction_attempts, 0) + 1
             WHERE status IN ('PROCESSING_EXTRACTION', 'PROCESSING_CLASSIFICATION')
         """)
-        cursor.execute("""
-            DELETE FROM article_extraction_progress
-            WHERE article_id IN (
-                SELECT id FROM raw_articles
-                WHERE status IN ('PENDING_EXTRACTION', 'PENDING_CLASSIFICATION')
-            )
-        """)
         recovered = cursor.rowcount
     conn.commit()
     return recovered
@@ -589,7 +582,7 @@ def extraction_worker(worker_id):
                                                 temporal_anchor, spatial_anchor, is_verifiable, quote_context,
                                                 extraction_confidence, epistemic_score, status, pipeline_stage,
                                                 model_version, prompt_version, ai_metadata, investigation_id
-                                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PROCESSING',
+                                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'PROCESSING',
                                                       'STAGE_4_RESOLUTION', %s, %s, %s, %s)
                                             ON CONFLICT (article_id, subject, predicate, object_entity) DO NOTHING
                                             RETURNING id
@@ -676,7 +669,21 @@ def extraction_worker(worker_id):
                     except Exception as e:
                         print(f"      [DB ERROR] Could not update article status: {e}")
 
-                    print(f"      -> [SUCCESS W-{worker_id}] Inserted {inserted_count} atomic claims for article {article_id}.")
+                    if retryable_failure:
+                        print(
+                            f"      -> [RETRYABLE W-{worker_id}] Article {article_id} "
+                            f"was incomplete; inserted {inserted_count} claims before retry."
+                        )
+                    elif extraction_failed_permanently:
+                        print(
+                            f"      -> [FAILED W-{worker_id}] Article {article_id} "
+                            f"was incomplete; inserted {inserted_count} claims before failure."
+                        )
+                    else:
+                        print(
+                            f"      -> [SUCCESS W-{worker_id}] Inserted {inserted_count} "
+                            f"atomic claims for article {article_id}."
+                        )
                     processing_conn.close()
 
                     items_processed = items_processed + 1  # type: ignore

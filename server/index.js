@@ -167,10 +167,10 @@ async function runMigrations() {
             await client.query(`
                 CREATE TABLE IF NOT EXISTS media_provenance (
                     id SERIAL PRIMARY KEY,
-                    raw_article_id INTEGER REFERENCES raw_articles(id) ON DELETE CASCADE,
+                    raw_article_id INTEGER REFERENCES raw_articles(id) ON DELETE SET NULL,
                     media_url TEXT NOT NULL,
                     phash TEXT,
-                    clip_embedding VECTOR(512),
+                    clip_embedding VECTOR(768),
                     synthetic_probability FLOAT
                 );
             `);
@@ -251,6 +251,74 @@ async function runMigrations() {
         } else {
             console.log('[Migrations] ✓ Schema exists, skipping full setup');
         }
+
+        // Repair partial/legacy schemas even when extracted_claims already exists.
+        await client.query('CREATE EXTENSION IF NOT EXISTS vector;');
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS sources (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT UNIQUE NOT NULL,
+                domain TEXT NOT NULL,
+                category TEXT,
+                tier VARCHAR(50) DEFAULT 'tier3',
+                epistemic_trust_score FLOAT DEFAULT 0.40,
+                last_ingested_at TIMESTAMP WITH TIME ZONE,
+                feed_etag TEXT,
+                feed_modified TEXT,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS raw_urls (
+                id SERIAL PRIMARY KEY,
+                source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE,
+                url TEXT UNIQUE NOT NULL,
+                metadata JSONB,
+                status TEXT DEFAULT 'PENDING_SCRAPE',
+                ingested_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS raw_articles (
+                id SERIAL PRIMARY KEY,
+                url_id INTEGER REFERENCES raw_urls(id) ON DELETE CASCADE,
+                title TEXT,
+                author TEXT,
+                publish_date TIMESTAMP WITH TIME ZONE,
+                raw_text TEXT NOT NULL,
+                status TEXT DEFAULT 'PENDING_EXTRACTION',
+                scraped_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS article_categories (
+                id SERIAL PRIMARY KEY,
+                article_id INTEGER REFERENCES raw_articles(id) ON DELETE CASCADE,
+                embedding VECTOR(768),
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS article_categories_embedding_idx
+                ON article_categories USING hnsw (embedding vector_cosine_ops);
+            CREATE TABLE IF NOT EXISTS auth_users (
+                id SERIAL PRIMARY KEY,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role VARCHAR(50) DEFAULT 'reviewer',
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS auth_invites (
+                id SERIAL PRIMARY KEY,
+                token TEXT UNIQUE NOT NULL,
+                expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+                created_by_user_id INTEGER REFERENCES auth_users(id),
+                used BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS claim_provenance (
+                id SERIAL PRIMARY KEY,
+                claim_id INTEGER,
+                neo4j_stance VARCHAR(50),
+                neo4j_matched_claim_id VARCHAR(255),
+                neo4j_similarity FLOAT,
+                internet_original_source TEXT,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
 
         await client.query(`
             CREATE TABLE IF NOT EXISTS api_keys (
@@ -356,6 +424,65 @@ async function runMigrations() {
         await client.query(`
             CREATE INDEX IF NOT EXISTS idx_inv_leads_lookup
             ON investigation_leads (investigation_id, status, priority DESC);
+        `);
+
+        // Additive pipeline migrations shared with the Python stage bootstraps.
+        await client.query(`
+            ALTER TABLE raw_urls
+                ADD COLUMN IF NOT EXISTS archive_url TEXT;
+            ALTER TABLE raw_articles
+                ADD COLUMN IF NOT EXISTS content_sha256 TEXT,
+                ADD COLUMN IF NOT EXISTS snapshot_path TEXT,
+                ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0;
+            ALTER TABLE extracted_claims
+                ADD COLUMN IF NOT EXISTS claim_statement TEXT,
+                ADD COLUMN IF NOT EXISTS is_verifiable BOOLEAN,
+                ADD COLUMN IF NOT EXISTS article_incorporated BOOLEAN DEFAULT FALSE,
+                ADD COLUMN IF NOT EXISTS enrichment_target_neo4j_id TEXT,
+                ADD COLUMN IF NOT EXISTS investigation_id INTEGER REFERENCES investigations(id) ON DELETE CASCADE;
+            ALTER TABLE claim_provenance
+                ADD COLUMN IF NOT EXISTS internet_original_date TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS internet_original_url TEXT,
+                ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN;
+            CREATE UNIQUE INDEX IF NOT EXISTS claim_provenance_claim_id_unique
+                ON claim_provenance (claim_id);
+            CREATE INDEX IF NOT EXISTS idx_raw_articles_sha256
+                ON raw_articles (content_sha256);
+        `);
+
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS article_extraction_progress (
+                article_id INTEGER PRIMARY KEY REFERENCES raw_articles(id) ON DELETE CASCADE,
+                total_chunks INTEGER DEFAULT 0,
+                last_completed_chunk INTEGER DEFAULT -1,
+                last_error TEXT,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS media_provenance (
+                id SERIAL PRIMARY KEY,
+                raw_article_id INTEGER REFERENCES raw_articles(id) ON DELETE SET NULL,
+                media_url TEXT NOT NULL,
+                phash VARCHAR(64),
+                clip_embedding VECTOR(768),
+                synthetic_probability FLOAT DEFAULT 0.0,
+                discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            ALTER TABLE media_provenance
+                ADD COLUMN IF NOT EXISTS claim_id INTEGER REFERENCES extracted_claims(id) ON DELETE SET NULL,
+                ADD COLUMN IF NOT EXISTS discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP;
+            CREATE TABLE IF NOT EXISTS claim_corroborations (
+                id SERIAL PRIMARY KEY,
+                claim_id INTEGER NOT NULL REFERENCES extracted_claims(id) ON DELETE CASCADE,
+                raw_article_id INTEGER REFERENCES raw_articles(id) ON DELETE SET NULL,
+                quote_context TEXT,
+                source_tier INTEGER DEFAULT 3,
+                source_trust FLOAT DEFAULT 0.40,
+                discovered_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_claim_corroborations_claim
+                ON claim_corroborations (claim_id);
+            CREATE INDEX IF NOT EXISTS idx_media_provenance_clip
+                ON media_provenance USING hnsw (clip_embedding vector_cosine_ops);
         `);
 
         console.log('[Migrations] ✓ OSINT investigation tables ready');

@@ -64,7 +64,12 @@ def _add_corroboration(cur, canonical_id: int, duplicate_id: int):
     if not row: return
     
     quote, ex_conf, pub_date, trust, raw_art_id, src_tier = row
-    tier = src_tier if src_tier else (1 if (trust or 0)>=0.80 else (2 if (trust or 0)>=0.50 else 3))
+    try:
+        tier = int(str(src_tier).strip().lower().replace("tier", "", 1))
+    except (TypeError, ValueError):
+        tier = 0
+    if tier not in (1, 2, 3):
+        tier = 1 if (trust or 0) >= 0.80 else (2 if (trust or 0) >= 0.50 else 3)
     
     # Ensure no duplicates in the corroboration array
     cur.execute("SELECT 1 FROM claim_corroborations WHERE claim_id=%s AND raw_article_id=%s", (canonical_id, raw_art_id))

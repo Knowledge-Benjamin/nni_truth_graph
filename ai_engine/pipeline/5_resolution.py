@@ -106,9 +106,8 @@ def _close_neo4j_driver() -> None:
         driver.close()
 
 llm_client   = groq_pool
-# Keep resolution concurrency low on HF Spaces to reduce Serper/HF load.
-# Increased from 2 to 10 per request.
-MAX_WORKERS = 2
+# Embedding-heavy provenance checks; external APIs may throttle at this concurrency.
+MAX_WORKERS = 10
 
 WAYBACK_CDX = os.getenv(
     "WAYBACK_CDX_URL",
