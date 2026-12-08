@@ -13,11 +13,9 @@ For claims reaching STAGE_7_CROSS_REF, this engine:
 import os
 import sys
 import time
-import math
 import json
 from datetime import datetime, timezone
 import psycopg2  # type: ignore
-import math
 from concurrent.futures import ThreadPoolExecutor
 from neo4j import GraphDatabase  # type: ignore
 from dotenv import load_dotenv  # type: ignore
@@ -118,26 +116,10 @@ def _route_claim(
     final_stance: str,
     routing: str,
     ai_data: dict,
-    media_synthetic_prob: float | None = None,
 ) -> tuple[str, str]:
     if ai_data.get("human_review_approved") is True:
         return "PROCESSING", "STAGE_8_MUTATION_QUEUE"
-    if final_stance == "CONTRADICTS":
-        return "PROCESSING", "STAGE_8_MUTATION_QUEUE"
-    if media_synthetic_prob is not None:
-        try:
-            synthetic_probability = float(media_synthetic_prob)
-        except (TypeError, ValueError):
-            return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
-        if (
-            not math.isfinite(synthetic_probability)
-            or not 0.0 <= synthetic_probability <= 1.0
-            or synthetic_probability > 0.85
-        ):
-            return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
-    if routing != "AUTO_APPROVE":
-        return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
-    return "AUTO_APPROVE", "STAGE_8_MUTATION_QUEUE"
+    return "HUMAN_REVIEW", "STAGE_HELD_FOR_REVIEW"
 
 
 def _requires_sensitive_entity_review(ai_data: dict, investigation_id) -> bool:
@@ -385,7 +367,7 @@ def cross_ref_worker(worker_id: int):
                         stance_evidence, source_by_claim_id
                     )
 
-                    new_score = _scorer.calculate_epistemic_score(
+                    new_score = _scorer.calculate_evidence_routing_score(
                         extraction_confidence=conf,
                         source_tier=src_tier,
                         support_count=support_count,
@@ -397,9 +379,8 @@ def cross_ref_worker(worker_id: int):
 
                     routing = _scorer.determine_routing(new_score)
 
-                    media_synthetic_prob = ai_data.get("synthetic_probability")
                     new_status, out_stage = _route_claim(
-                        final_stance, routing, ai_data, media_synthetic_prob
+                        final_stance, routing, ai_data
                     )
                     sensitive_entity_review = _requires_sensitive_entity_review(
                         ai_data, investigation_id
@@ -466,8 +447,7 @@ def cross_ref_worker(worker_id: int):
                         f"      -> [W-{worker_id}] {final_stance} | Score: {new_score:.3f} "
                         f"| Score route: {routing} | Pipeline: {new_status} -> {out_stage} "
                         f"| Inputs: extraction_confidence={conf!r}, source_trust={src_trust!r}, "
-                        f"cross_modal_similarity={ai_data.get('cross_modal_similarity')!r}, "
-                        f"synthetic_probability={media_synthetic_prob!r}"
+                        f"cross_modal_similarity={ai_data.get('cross_modal_similarity')!r}"
                     )
                     items_processed += 1
                     time.sleep(0.2)

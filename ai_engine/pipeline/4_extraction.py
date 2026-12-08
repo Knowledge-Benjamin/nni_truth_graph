@@ -369,7 +369,7 @@ def verify_cross_modal(claim_text: str, article_id: int, cursor) -> tuple[float 
             return None, synth_prob
             
         import requests
-        VISION_URL = os.getenv("VISION_INFERENCE_URL", "http://localhost:7860")
+        VISION_URL = os.getenv("ALL_INFERENCE_VISION_URL", "http://localhost:7860")
         resp = requests.post(
             f"{VISION_URL}/embed_text",
             json={"texts": [claim_text]},
@@ -623,7 +623,7 @@ def extraction_worker(worker_id):
                                         is_translated_transcript=bool(meta_dict.get("translation_text")),
                                     )
 
-                                    preliminary_score = scorer.calculate_epistemic_score(
+                                    preliminary_score = scorer.calculate_evidence_routing_score(
                                         extraction_confidence=adjusted_conf,
                                         source_tier=source_tier,
                                         support_count=0,

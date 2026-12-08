@@ -30,7 +30,7 @@ export const CY_STYLE = [
     { selector: 'node:selected', style: { 'border-width': 4, 'border-color': '#ffffff' } }
 ];
 
-function Investigations() {
+function Investigations({ canWrite = false }) {
     const [investigations, setInvestigations] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -547,12 +547,12 @@ function Investigations() {
                     <h2 style={{ fontSize: '24px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <FolderSearch size={24} color="#3b82f6" /> OSINT Investigations
                     </h2>
-                    <button 
+                    {canWrite && <button 
                         onClick={() => setShowNewModal(true)}
                         style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', background: 'var(--color-blue)', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: '600' }}
                     >
                         <Plus size={16} /> New Investigation
-                    </button>
+                    </button>}
                 </div>
 
                 {error && <div style={{ padding: '12px', background: 'var(--color-red-alpha)', color: 'var(--color-red-light)', borderRadius: '8px' }}>{error}</div>}
@@ -607,7 +607,7 @@ function Investigations() {
                             </div>
 
                             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px', borderTop: '1px solid #1e293b', paddingTop: '12px' }}>
-                                {(inv.status === 'ACTIVE' || inv.status === 'PAUSED') && (
+                                {canWrite && (inv.status === 'ACTIVE' || inv.status === 'PAUSED') && (
                                     <button 
                                         onClick={(e) => { e.stopPropagation(); handlePauseResume(inv); }}
                                         style={{ background: 'transparent', border: '1px solid #334155', color: '#cbd5e1', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}
@@ -615,12 +615,12 @@ function Investigations() {
                                         {inv.status === 'ACTIVE' ? <><Pause size={14} /> Pause</> : <><Play size={14} /> Resume</>}
                                     </button>
                                 )}
-                                <button 
+                                {canWrite && <button 
                                     onClick={(e) => { e.stopPropagation(); handleDelete(inv.id); }}
                                     style={{ background: 'transparent', border: '1px solid #334155', color: '#ef4444', padding: '6px 12px', borderRadius: '6px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px' }}
                                 >
                                     <Trash2 size={14} /> Delete
-                                </button>
+                                </button>}
                             </div>
                         </div>
                     ))}
@@ -994,7 +994,7 @@ function Investigations() {
                 </div>
             )}
 
-            {showNewModal && (
+            {canWrite && showNewModal && (
                 <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
                     <div style={{ background: '#0f172a', padding: '24px', borderRadius: '12px', width: '400px', border: '1px solid #1e293b' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>

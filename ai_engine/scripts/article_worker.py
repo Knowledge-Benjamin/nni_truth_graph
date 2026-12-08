@@ -16,7 +16,6 @@ import os
 import sys
 import time
 import json
-import math
 import hashlib
 import logging
 import psycopg2  # type: ignore
@@ -37,7 +36,6 @@ if hasattr(sys.stdout, 'reconfigure'):
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../.env'))
 
 from ai_engine.core.groq_pool import groq_pool  # type: ignore
-from ai_engine.core.json_utils import parse_json_object
 
 logging.basicConfig(level=logging.INFO, format='[ArticleWorker] %(message)s')
 log = logging.getLogger(__name__)
@@ -162,12 +160,6 @@ def fetch_entity_claims(entity_name: str) -> list[dict]:
                     c["corroboration_timeline"] = tl
                     c["corroboration_count"] = max(c.get("corroboration_count", 1), len(tl))
                 
-                # Parse visual AI metadata
-                try:
-                    c['synthetic_prob'] = parse_json_object(c.get('ai_metadata')).get('synthetic_probability')
-                except (TypeError, ValueError):
-                    c['synthetic_prob'] = None
-                    
         pg_conn.close()
         return claims
 
@@ -274,12 +266,6 @@ def generate_section(entity_name: str, section_name: str, claims: list[dict], ex
         if c.get('temporal_anchor'): stmt += f" (when: {c['temporal_anchor']})"
         if c.get('spatial_anchor'):  stmt += f" (where: {c['spatial_anchor']})"
         
-        # --- NEW: EVOLUTION TIMELINE INJECTION (Historiography Engine) ---
-        if c.get('synthetic_prob') is not None and c.get('synthetic_prob') > 0.85:
-            stmt += f"\n   *Visual Evidence Warning:* 🚨 Detected as likely AI-Generated / Deepfake ({round(c['synthetic_prob']*100)}% synthetic certainty)"
-        elif c.get('synthetic_prob') is not None and c.get('synthetic_prob') < 0.15:
-            stmt += f"\n   *Visual Evidence:* ✅ Authentic visual media verified"
-            
         if c.get('corroboration_timeline'):
             stmt += "\n   *Information Evolution Timeline:*"
             for idx, corr in enumerate(c['corroboration_timeline'][:5]): # Cap at 5 to maintain context window length

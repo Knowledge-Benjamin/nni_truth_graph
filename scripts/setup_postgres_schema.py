@@ -137,7 +137,7 @@ def setup_postgres_schema():
             CREATE TABLE IF NOT EXISTS raw_urls (
                 id SERIAL PRIMARY KEY,
                 source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE,
-                url TEXT UNIQUE NOT NULL,
+                url TEXT NOT NULL,
                 metadata JSONB,
                 status TEXT DEFAULT 'PENDING_SCRAPE', -- PENDING_SCRAPE, SCRAPED, FAILED
                 ingested_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
@@ -336,6 +336,7 @@ def setup_postgres_schema():
                 email TEXT UNIQUE NOT NULL,
                 password_hash TEXT NOT NULL,
                 role VARCHAR(50) DEFAULT 'reviewer',
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
         """)
@@ -353,6 +354,188 @@ def setup_postgres_schema():
             );
         """)
         print("- Created auth_invites table")
+        cursor.execute("""
+            ALTER TABLE auth_users
+                ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
+            CREATE TABLE IF NOT EXISTS api_keys (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER REFERENCES auth_users(id) ON DELETE CASCADE,
+                api_key_hash TEXT NOT NULL,
+                prefix VARCHAR(10) NOT NULL,
+                tier VARCHAR(50) DEFAULT 'basic',
+                active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS organizations (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_by_user_id INTEGER REFERENCES auth_users(id),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS projects (
+                id SERIAL PRIMARY KEY,
+                organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                created_by_user_id INTEGER REFERENCES auth_users(id),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (id, organization_id),
+                UNIQUE (organization_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS organization_memberships (
+                organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+                role VARCHAR(16) NOT NULL CHECK (role IN ('owner', 'admin')),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (organization_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS project_memberships (
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+                role VARCHAR(16) NOT NULL CHECK (role IN ('analyst', 'viewer')),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (project_id, user_id)
+            );
+            ALTER TABLE auth_invites
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER,
+                ADD COLUMN IF NOT EXISTS project_role VARCHAR(16) NOT NULL DEFAULT 'analyst'
+                    CHECK (project_role IN ('analyst', 'viewer'));
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'auth_invites_scope_pair_check'
+                      AND conrelid = 'auth_invites'::regclass
+                ) THEN
+                    ALTER TABLE auth_invites
+                        ADD CONSTRAINT auth_invites_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'auth_invites_project_scope_fk'
+                      AND conrelid = 'auth_invites'::regclass
+                ) THEN
+                    ALTER TABLE auth_invites
+                        ADD CONSTRAINT auth_invites_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            ALTER TABLE investigations
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER,
+                ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER REFERENCES auth_users(id);
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'investigations_project_scope_fk'
+                      AND conrelid = 'investigations'::regclass
+                ) THEN
+                    ALTER TABLE investigations
+                        ADD CONSTRAINT investigations_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'investigations_scope_pair_check'
+                      AND conrelid = 'investigations'::regclass
+                ) THEN
+                    ALTER TABLE investigations
+                        ADD CONSTRAINT investigations_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            UPDATE investigations
+            SET status = 'QUARANTINED'
+            WHERE project_id IS NULL AND status <> 'QUARANTINED';
+            ALTER TABLE raw_urls
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER;
+            ALTER TABLE raw_urls DROP CONSTRAINT IF EXISTS raw_urls_url_key;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'raw_urls_scope_pair_check'
+                      AND conrelid = 'raw_urls'::regclass
+                ) THEN
+                    ALTER TABLE raw_urls
+                        ADD CONSTRAINT raw_urls_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            UPDATE raw_urls
+            SET status = 'QUARANTINED'
+            WHERE project_id IS NULL
+              AND (
+                  url LIKE 'internal://%'
+                  OR metadata->>'source' = 'internal_url_submission'
+                  OR metadata->>'origin' = 'internal_url_submission'
+                  OR source_id IN (SELECT id FROM sources WHERE category = 'Internal')
+              );
+            UPDATE raw_articles ra
+            SET status = 'QUARANTINED'
+            FROM raw_urls ru
+            WHERE ra.url_id = ru.id AND ru.status = 'QUARANTINED';
+            UPDATE extracted_claims ec
+            SET status = 'QUARANTINED'
+            FROM raw_articles ra
+            WHERE ec.article_id = ra.id AND ra.status = 'QUARANTINED';
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'raw_urls_project_scope_fk'
+                      AND conrelid = 'raw_urls'::regclass
+                ) THEN
+                    ALTER TABLE raw_urls
+                        ADD CONSTRAINT raw_urls_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            ALTER TABLE api_keys
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'api_keys_scope_pair_check'
+                      AND conrelid = 'api_keys'::regclass
+                ) THEN
+                    ALTER TABLE api_keys
+                        ADD CONSTRAINT api_keys_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'api_keys_project_scope_fk'
+                      AND conrelid = 'api_keys'::regclass
+                ) THEN
+                    ALTER TABLE api_keys
+                        ADD CONSTRAINT api_keys_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            CREATE INDEX IF NOT EXISTS idx_raw_urls_project_scope
+                ON raw_urls (organization_id, project_id, status);
+            CREATE UNIQUE INDEX IF NOT EXISTS raw_urls_public_url_unique
+                ON raw_urls (url) WHERE project_id IS NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS raw_urls_project_url_unique
+                ON raw_urls (url, project_id) WHERE project_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_investigations_project_scope
+                ON investigations (organization_id, project_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_project_memberships_user
+                ON project_memberships (user_id, project_id);
+            CREATE INDEX IF NOT EXISTS idx_auth_invites_project
+                ON auth_invites (project_id, expires_at) WHERE used = FALSE;
+        """)
 
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS claim_review_events (

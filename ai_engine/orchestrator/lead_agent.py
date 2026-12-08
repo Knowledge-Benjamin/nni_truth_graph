@@ -242,12 +242,17 @@ def run_lead_agent(
         # This is the same pattern used by existing worker.py and outbox_worker.js
         cur.execute(
             """
-            SELECT id, entity_name, lead_type, priority, context, search_attempts
-            FROM investigation_leads
-            WHERE investigation_id = %s
-              AND status = 'PENDING'
-              AND (next_search_at IS NULL OR next_search_at <= NOW())
-            ORDER BY priority DESC, created_at ASC
+            SELECT l.id, l.entity_name, l.lead_type, l.priority, l.context, l.search_attempts,
+                   i.organization_id, i.project_id
+            FROM investigation_leads l
+            JOIN investigations i ON i.id = l.investigation_id
+            WHERE l.investigation_id = %s
+              AND i.status = 'ACTIVE'
+              AND i.organization_id IS NOT NULL
+              AND i.project_id IS NOT NULL
+              AND l.status = 'PENDING'
+              AND (l.next_search_at IS NULL OR l.next_search_at <= NOW())
+            ORDER BY l.priority DESC, l.created_at ASC
             LIMIT 1
             FOR UPDATE SKIP LOCKED
             """,
@@ -284,12 +289,16 @@ def run_lead_agent(
             "lead_type": lead_type,
             "context": lead_context,
             "attempt_number": attempt_number,
+            "organization_id": row["organization_id"],
+            "project_id": row["project_id"],
         }
 
     if not claimed_lead:
         return False
 
     entity    = claimed_lead["entity"]
+    organization_id = claimed_lead["organization_id"]
+    project_id = claimed_lead["project_id"]
     lead_id   = claimed_lead["id"]
     lead_type = claimed_lead["lead_type"]
     lead_context = claimed_lead.get("context") or ""
@@ -343,8 +352,9 @@ def run_lead_agent(
             synthetic_url = f"api://osint/lead/{lead_id}/{time.time()}"
             cur.execute(
                 """
-                INSERT INTO raw_urls (source_id, url, metadata, status)
-                VALUES (%s, %s, %s, 'SCRAPED')
+                INSERT INTO raw_urls
+                    (source_id, url, metadata, status, organization_id, project_id)
+                VALUES (%s, %s, %s, 'SCRAPED', %s, %s)
                 RETURNING id
                 """,
                 (
@@ -355,7 +365,9 @@ def run_lead_agent(
                         "lead_id": lead_id,
                         "lead_entity": entity,
                         "synthetic_osint": True
-                    })
+                    }),
+                    organization_id,
+                    project_id,
                 )
             )
             syn_url_id = cur.fetchone()[0]
@@ -502,9 +514,9 @@ def run_lead_agent(
                     cur.execute(
                         """
                         INSERT INTO raw_urls
-                            (source_id, url, metadata, status)
-                        VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-                        ON CONFLICT (url) DO NOTHING
+                            (source_id, url, metadata, status, organization_id, project_id)
+                        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                        ON CONFLICT DO NOTHING
                         RETURNING id
                         """,
                         (
@@ -519,6 +531,8 @@ def run_lead_agent(
                                 "gateway_url":      active_searxng_url,
                                 "gateway_source_id": searxng_source_id,
                             }),
+                            organization_id,
+                            project_id,
                         )
                     )
                     if cur.fetchone() is not None:
@@ -526,8 +540,12 @@ def run_lead_agent(
                         query_inserted += 1
                     else:
                         cur.execute(
-                            "SELECT metadata ->> 'investigation_id' FROM raw_urls WHERE url = %s",
-                            (url,),
+                            """
+                            SELECT metadata ->> 'investigation_id'
+                            FROM raw_urls
+                            WHERE url = %s AND project_id = %s
+                            """,
+                            (url, project_id),
                         )
                         existing = cur.fetchone()
                         if existing and existing[0] == str(investigation_id):

@@ -3,21 +3,24 @@ import { ShieldCheck, ShieldClose, ShieldAlert, AlertTriangle, RefreshCcw, Exter
 import { api } from '../api';
 import { formatDistanceToNow } from 'date-fns';
 
-export default function HumanReviewQueue() {
+export default function HumanReviewQueue({ canResolve = false }) {
     const [items, setItems] = useState([]);
     const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
     const [page, setPage] = useState(1);
     const limit = 10;
 
     const loadData = async () => {
         setLoading(true);
+        setError('');
         try {
             const res = await api.getHumanReview(page, limit);
             setItems(res.items);
             setTotal(res.total);
         } catch (e) {
             console.error(e);
+            setError(e.message || 'Unable to load the review queue.');
         } finally {
             setLoading(false);
         }
@@ -43,12 +46,23 @@ export default function HumanReviewQueue() {
         );
     }
 
+    if (error && items.length === 0) {
+        return (
+            <div className="state-container">
+                <ShieldAlert size={48} style={{ color: 'var(--color-danger)', marginBottom: 8 }} />
+                <h2 className="app-title" style={{ color: 'var(--text-primary)', marginBottom: 8 }}>Review queue unavailable</h2>
+                <p role="alert">{error}</p>
+                <button onClick={loadData} type="button" style={{ marginTop: 16 }}>Retry</button>
+            </div>
+        );
+    }
+
     if (items.length === 0) {
         return (
             <div className="state-container">
                 <ShieldCheck size={64} style={{color: 'var(--color-success)', opacity: 0.5, marginBottom: '8px'}} />
                 <h2 className="app-title" style={{color: 'var(--text-primary)', marginBottom: '8px'}}>Queue is Empty</h2>
-                <p>All extracted claims have been algorithmically resolved.</p>
+                <p>No claims are currently waiting for review in the selected workspace.</p>
             </div>
         );
     }
@@ -72,9 +86,14 @@ export default function HumanReviewQueue() {
                     </div>
                 </div>
 
+                {error && <div role="alert" style={{ marginBottom: 16, color: 'var(--color-danger)' }}>
+                    The queue could not be refreshed: {error}
+                    <button onClick={loadData} type="button" style={{ marginLeft: 12 }}>Retry</button>
+                </div>}
+
                 <div className="card-list">
                     {items.map(item => (
-                        <ReviewCard key={item.id} item={item} onResolve={handleResolve} />
+                        <ReviewCard key={item.id} item={item} onResolve={handleResolve} canResolve={canResolve} />
                     ))}
                 </div>
 
@@ -88,7 +107,7 @@ export default function HumanReviewQueue() {
     );
 }
 
-function ReviewCard({ item, onResolve }) {
+function ReviewCard({ item, onResolve, canResolve }) {
     const isContradiction = item.neo4j_stance === 'CONTRADICTS' || item.lifecycle === 'DISPUTED';
     const cardType = isContradiction ? 'contradiction' : 'low-signal';
 
@@ -164,7 +183,7 @@ function ReviewCard({ item, onResolve }) {
                 </div>
             )}
 
-            <div className="review-actions">
+            {canResolve && <div className="review-actions">
                 <button onClick={() => onResolve(item.id, 'REJECT')} className="action-btn discard">
                     <ShieldClose size={16} /> Discard
                 </button>
@@ -174,7 +193,7 @@ function ReviewCard({ item, onResolve }) {
                 <button onClick={() => onResolve(item.id, 'APPROVE')} className="action-btn approve">
                     <ShieldCheck size={16} /> Approve to Graph
                 </button>
-            </div>
+            </div>}
 
         </div>
     );

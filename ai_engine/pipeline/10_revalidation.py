@@ -1,15 +1,11 @@
 """
 Stage 10: Claim Revalidation Daemon
 
-Runs on a 24-hour schedule. For every ACTIVE claim older than REVALIDATION_THRESHOLD_DAYS:
-  1. Generates a fresh Serper search for the claim's SPO fingerprint.
-  2. Parses results for date signals.
-  3. If a contradicting or superseding article is found:
-     → Fires it into the Stage 1 ingestion queue (raw_urls).
-     → The new article will flow through all pipeline stages and Stage 9
-       will handle the EVOLVES/CONTRADICTS resolution.
-  4. If corroborating articles are found, records them as independent evidence
-     and recomputes the score from the complete evidence set.
+Runs on a 24-hour schedule. Search hits are discovery candidates only:
+  1. Search for sources related to each due claim.
+  2. Store snippets as explicitly unverified search assertions.
+  3. Queue candidate URLs for normal capture, extraction, and review.
+  4. Recompute the evidence/routing score only from captured, linked evidence.
   5. If no recent corroboration is found after 90 days, marks the claim STALE;
      lifecycle is not used as a score adjustment.
 """
@@ -21,6 +17,7 @@ import json
 import requests
 import psycopg2
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 from urllib.parse import urlsplit
 from neo4j import GraphDatabase
 from dotenv import load_dotenv
@@ -44,7 +41,6 @@ NEO4J_USER     = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 
-from ai_engine.core.groq_pool import groq_pool
 neo4j_driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
 _scorer = EpistemicTrustScorer()
 
@@ -67,44 +63,18 @@ def serper_search(query: str) -> list[dict]:
     return results
 
 
-def llm_assess_revalidation(claim_spo: str, search_snippet: str) -> str:
-    """
-    Returns: CORROBORATES | SUPERSEDES | CONTRADICTS | UNRELATED
-    """
-    prompt = f"""You are a fact-checking engine for a Living Truth Knowledge Graph.
-
-Original claim: "{claim_spo}"
-Newly found web snippet: "{search_snippet[:500]}"
-
-Does the snippet:
-- CORROBORATES: confirm the claim is still true
-- SUPERSEDES: describe an updated state that replaces the claim
-- CONTRADICTS: directly oppose the claim's truth
-- UNRELATED: not meaningfully related
-
-Reply with exactly one word."""
-    try:
-        resp = groq_pool.chat_completions_create(
-            model='TIER_LIGHT',
-            messages=[
-                {"role": "system", "content": "You are a fact-checking engine. Reply with exactly one word: CORROBORATES, SUPERSEDES, CONTRADICTS, or UNRELATED."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.0
-        )
-        word = resp.choices[0].message.content.strip().upper().split()[0]
-        return word if word in ("CORROBORATES", "SUPERSEDES",
-                                "CONTRADICTS", "UNRELATED") else "UNRELATED"
-    except Exception as exc:
-        raise RuntimeError("LLM revalidation assessment failed") from exc
-
-
 def fire_new_ingestion(pg_cur, url: str, source_name: str,
-                       revalidation_of_claim_id: int) -> bool:
-    """Queue a newly discovered URL for full pipeline processing."""
-    domain = urlsplit(url).hostname
-    if not domain:
+                       revalidation_of_claim_id: int,
+                       search_snippet: Optional[str] = None,
+                       search_title: Optional[str] = None,
+                       search_source: Optional[str] = None,
+                       search_query: Optional[str] = None) -> bool:
+    """Queue a search candidate; its snippet is retained as unverified metadata."""
+    parsed_url = urlsplit(url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname or parsed_url.username:
         raise ValueError(f"Invalid revalidation evidence URL: {url!r}")
+    domain = parsed_url.hostname
+    source_name = source_name.strip() if isinstance(source_name, str) and source_name.strip() else "Unknown"
 
     pg_cur.execute("""
         INSERT INTO sources (name, url, domain, category, epistemic_trust_score)
@@ -120,14 +90,54 @@ def fire_new_ingestion(pg_cur, url: str, source_name: str,
     source_id = row[0]
 
     pg_cur.execute("""
-        INSERT INTO raw_urls (source_id, url, metadata, status)
-        VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-        ON CONFLICT (url) DO NOTHING;
+        SELECT ru.organization_id, ru.project_id
+        FROM extracted_claims ec
+        JOIN raw_articles ra ON ra.id = ec.article_id
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        WHERE ec.id = %s
+    """, (revalidation_of_claim_id,))
+    scope = pg_cur.fetchone()
+    if not scope:
+        raise RuntimeError(f"Unable to resolve project scope for claim {revalidation_of_claim_id}")
+    organization_id, project_id = scope
+
+    discovery = {
+        "type": "UNVERIFIED_SEARCH_ASSERTION",
+        "provider": "serper",
+        "title": search_title,
+        "source": search_source,
+        "url": url,
+        "query": search_query,
+        "snippet": search_snippet,
+        "discovered_at": datetime.now(timezone.utc).isoformat(),
+    }
+    pg_cur.execute("""
+        INSERT INTO raw_urls
+            (source_id, url, metadata, status, organization_id, project_id)
+        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+        ON CONFLICT DO NOTHING;
     """, (source_id, url, json.dumps({
         "origin": "revalidation",
-        "revalidating_claim_id": revalidation_of_claim_id
-    })))
+        "revalidating_claim_id": revalidation_of_claim_id,
+        "discovery": discovery,
+    }), organization_id, project_id))
     queued = pg_cur.rowcount == 1
+    if not queued:
+        pg_cur.execute("""
+            UPDATE raw_urls
+            SET metadata = jsonb_set(
+                COALESCE(metadata, '{}'::jsonb),
+                '{revalidation_discoveries}',
+                COALESCE(metadata->'revalidation_discoveries', '[]'::jsonb)
+                    || jsonb_build_array(%s::jsonb),
+                true
+            )
+            WHERE url = %s
+              AND organization_id IS NOT DISTINCT FROM %s
+              AND project_id IS NOT DISTINCT FROM %s
+        """, (json.dumps(discovery), url, organization_id, project_id))
+        if pg_cur.rowcount != 1:
+            raise RuntimeError(f"Unable to preserve revalidation discovery for URL {url!r}")
     if queued:
         print(f"      [INGESTION FIRED] {url[:60]}")
     return queued
@@ -147,63 +157,25 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
           f"{subject[:20]} -> {obj[:20]}")
 
     results = serper_search(spo_text)
-    corroborating_evidence = []
-    fired_new = False
-
-    for r in results[:5]:
-        snippet  = r.get("snippet", "")
-        link     = r.get("link", "")
-        verdict  = llm_assess_revalidation(spo_text, snippet)
-
-        if verdict == "CORROBORATES" and link:
-            try:
-                domain = (urlsplit(link).hostname or "").lower().removeprefix("www.")
-            except ValueError:
-                domain = ""
-            if domain:
-                corroborating_evidence.append((link, domain, snippet))
-        elif verdict in ("SUPERSEDES", "CONTRADICTS") and link:
-            fired_new = fire_new_ingestion(
-                pg_cur,
-                link,
-                r.get("source", "Unknown"),
-                claim_id,
-            ) or fired_new
-
-    for evidence_url, evidence_source, snippet in corroborating_evidence:
-        pg_cur.execute("""
-            SELECT id, epistemic_trust_score, tier
-            FROM sources
-            WHERE lower(domain) = %s OR url = %s
-            ORDER BY CASE WHEN lower(domain) = %s THEN 0 ELSE 1 END
-            LIMIT 1
-        """, (evidence_source, evidence_url, evidence_source))
-        source_row = pg_cur.fetchone()
-        evidence_source_id = source_row[0] if source_row else None
-        evidence_trust = (
-            source_row[1] if source_row and source_row[1] is not None else 0.40
+    candidate_count = 0
+    for result in results[:5]:
+        if not isinstance(result, dict):
+            continue
+        link = result.get("link")
+        if not isinstance(link, str) or not link.strip():
+            continue
+        snippet = result.get("snippet")
+        candidate_count += 1
+        fire_new_ingestion(
+            pg_cur,
+            link,
+            result.get("source", "Unknown"),
+            claim_id,
+            snippet if isinstance(snippet, str) else None,
+            result.get("title") if isinstance(result.get("title"), str) else None,
+            result.get("source") if isinstance(result.get("source"), str) else None,
+            spo_text,
         )
-        try:
-            evidence_tier = (
-                int(str(source_row[2]).lower().replace("tier", ""))
-                if source_row else 3
-            )
-        except (TypeError, ValueError):
-            evidence_tier = _scorer.source_tier_for_reliability(evidence_trust)
-        if evidence_tier not in (1, 2, 3):
-            evidence_tier = _scorer.source_tier_for_reliability(evidence_trust)
-
-        pg_cur.execute("""
-            INSERT INTO claim_corroborations
-                (claim_id, evidence_url, evidence_source, source_id, quote_context,
-                 source_tier, source_trust, discovered_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
-            ON CONFLICT (claim_id, evidence_url)
-                WHERE evidence_url IS NOT NULL DO NOTHING
-        """, (
-            claim_id, evidence_url, evidence_source, evidence_source_id,
-            snippet[:1000], evidence_tier, evidence_trust,
-        ))
 
     pg_cur.execute("""
         SELECT ec.extraction_confidence, s.epistemic_trust_score, ec.created_at
@@ -250,7 +222,7 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
             if claim_created_at.tzinfo is None else claim_created_at
         )).days,
     )
-    new_score = _scorer.calculate_epistemic_score(
+    new_score = _scorer.calculate_evidence_routing_score(
         extraction_confidence=extraction_confidence,
         source_tier=_scorer.source_tier_for_reliability(source_trust),
         historical_source_reliability=source_trust,
@@ -270,10 +242,10 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
             SET c.epistemic_score = $score
         """, claim_id=str(claim_id), score=new_score)
 
-    if corroborating_evidence:
+    if candidate_count:
         print(
-            f"      -> CORROBORATED ({len(corroborating_evidence)} result(s)); "
-            f"evidence score recomputed: {new_score:.3f}."
+            f"      -> {candidate_count} search candidate(s) discovered; snippets remain unverified. "
+            f"Evidence/routing score recomputed from captured evidence only: {new_score:.3f}."
         )
 
     else:
@@ -284,7 +256,7 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
               AND discovered_at >= CURRENT_TIMESTAMP - (%s * INTERVAL '1 day')
         """, (claim_id,))
         recent_evidence_count = pg_cur.fetchone()[0]
-        if days_old > STALE_THRESHOLD_DAYS and not recent_evidence_count and not fired_new:
+        if days_old > STALE_THRESHOLD_DAYS and not recent_evidence_count:
             pg_cur.execute("""
                 UPDATE extracted_claims
                 SET lifecycle = 'STALE'
@@ -297,7 +269,7 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
                 """, cid=str(claim_id))
             print(f"      -> STALE after {days_old} days with no recent corroboration.")
         else:
-            print(f"      -> No new corroboration. Evidence score: {new_score:.3f}.")
+            print(f"      -> No search candidates. Evidence/routing score: {new_score:.3f}.")
 
     time.sleep(1.5)  # Serper rate limit
 
@@ -315,9 +287,12 @@ def revalidation_sweep():
                     SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
                            ec.created_at
                     FROM extracted_claims ec
+                    JOIN raw_articles ra ON ra.id = ec.article_id
+                    JOIN raw_urls ru ON ru.id = ra.url_id
                     WHERE ec.lifecycle IN ('ACTIVE', 'EVOLUTION_PROCESSED')
                       AND ec.pipeline_stage = 'COMPLETE'
                       AND ec.status = 'GRAPH_COMMITTED'
+                      AND ru.project_id IS NULL
                       AND COALESCE(ec.last_revalidated_at, ec.created_at) < %s
                     ORDER BY COALESCE(ec.last_revalidated_at, ec.created_at) ASC
                     LIMIT 100;

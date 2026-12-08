@@ -3,7 +3,6 @@ import time
 import gzip
 import hashlib
 import json
-import math
 import threading
 import psycopg2
 from psycopg2.extras import Json
@@ -245,13 +244,16 @@ def scraper_worker(worker_id):
             # Phase 2 (background URLs) is skipped when an investigation is active
             # so downstream investigation content is not starved by background work.
             phases = [
-                (100, "AND metadata->>'investigation_id' IS NOT NULL"),
+                (100, "AND (metadata->>'investigation_id' IS NOT NULL OR project_id IS NOT NULL)"),
             ]
             _active_inv: int | None = None
             try:
                 with psycopg2.connect(DATABASE_URL) as _inv_check:
                     with _inv_check.cursor() as _inv_cur:
-                        _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
+                        _inv_cur.execute(
+                            "SELECT COUNT(*) FROM investigations "
+                            "WHERE status = 'ACTIVE' AND project_id IS NOT NULL"
+                        )
                         active_inv_row = _inv_cur.fetchone()
                         if active_inv_row is None:
                             raise RuntimeError("Active investigation count query returned no row.")
@@ -259,7 +261,7 @@ def scraper_worker(worker_id):
             except Exception as e:
                 print(f"  [W-{worker_id} WARNING] Could not determine active investigations; skipping background URLs: {e}")
             if _active_inv == 0:
-                phases.append((50, "AND metadata->>'investigation_id' IS NULL"))
+                phases.append((50, "AND metadata->>'investigation_id' IS NULL AND project_id IS NULL"))
             else:
                 print(f"  [W-{worker_id}] Active or unknown investigation state — skipping background URL phase.")
 
@@ -271,7 +273,8 @@ def scraper_worker(worker_id):
                         with conn.cursor() as cursor:
                             # Fetch exactly 1 URL, locking it — includes retryable FAILEDs
                             cursor.execute(f"""
-                                SELECT id, url, metadata, COALESCE((metadata->>'retry_count')::int, 0)
+                                SELECT id, url, metadata, COALESCE((metadata->>'retry_count')::int, 0),
+                                       organization_id, project_id
                                 FROM raw_urls
                                 WHERE status IN ('PENDING_SCRAPE')
                                 {__filter_clause}
@@ -285,7 +288,7 @@ def scraper_worker(worker_id):
                                 conn.rollback()
                                 break # Queue is empty, exit thread naturally
                             
-                            url_id, url, initial_metadata, retry_count = row
+                            url_id, url, initial_metadata, retry_count, organization_id, project_id = row
 
                             # Skip video-platform URLs — Stage 2A handles these via yt-dlp
                             url_domain = urlparse(url).netloc.lstrip("www.")
@@ -338,20 +341,21 @@ def scraper_worker(worker_id):
                                     continue
 
                                 # Asynchronously ping archive.org — never blocks the scraper
-                                t = threading.Thread(
-                                    target=_ping_archive_org,
-                                    args=(url, url_id, DATABASE_URL),
-                                    daemon=True
-                                )
-                                t.start()
+                                if project_id is None:
+                                    t = threading.Thread(
+                                        target=_ping_archive_org,
+                                        args=(url, url_id, DATABASE_URL),
+                                        daemon=True
+                                    )
+                                    t.start()
                                 print(f"      -> [FORENSIC] SHA-256: {sha256[:16]}... | Snapshot: {snapshot_path or 'skipped'}")
                             
                                 image_url = s_meta.get('image')
                                 if image_url:
                                     try:
                                         import requests
-                                        # Forward to Vision Server for SigLIP embedding, pHash, and Deepfake score
-                                        VISION_URL = os.getenv("VISION_INFERENCE_URL", "http://localhost:7860")
+                                        # Use the media API bundled with the combined inference deployment.
+                                        VISION_URL = os.getenv("ALL_INFERENCE_VISION_URL", "http://localhost:7860")
                                         resp = requests.post(
                                             f"{VISION_URL}/embed_media",
                                             json={"image_urls": [image_url]},
@@ -362,26 +366,13 @@ def scraper_worker(worker_id):
                                             data = resp.json()
                                             embed = data["embeddings"][0]
                                             phash = data.get("phashes", [None])[0]
-                                            raw_synthetic_probs = data.get("synthetic_prob")
-                                            synth_prob = (
-                                                raw_synthetic_probs[0]
-                                                if isinstance(raw_synthetic_probs, list) and raw_synthetic_probs
-                                                else None
-                                            )
-                                            if synth_prob is not None:
-                                                synth_prob = float(synth_prob)
-                                                if not math.isfinite(synth_prob) or not 0.0 <= synth_prob <= 1.0:
-                                                    print("      -> [VISION WARNING] Invalid synthetic probability; retaining unknown.")
-                                                    synth_prob = None
                                             cursor.execute(f"""
                                                 INSERT INTO media_provenance (raw_article_id, media_url, phash, clip_embedding, synthetic_probability)
                                                 VALUES (%s, %s, %s, %s::vector, %s)
                                             """, (
-                                                article_id, image_url, phash, embed,
-                                                float(synth_prob) if synth_prob is not None else None,
+                                                article_id, image_url, phash, embed, None,
                                             ))
-                                            synth_label = f"{synth_prob:.2f}" if synth_prob is not None else "unknown"
-                                            print(f"      -> [VISION W-{worker_id}] Linked Hero Image via SigLIP Vector (Deepfake Prob: {synth_label}).")
+                                            print(f"      -> [VISION W-{worker_id}] Linked hero image via SigLIP vector; classifier output is not treated as verified evidence.")
                                         else:
                                             # Store url silently if server offline
                                             cursor.execute("INSERT INTO media_provenance (raw_article_id, media_url) VALUES (%s, %s)", (article_id, image_url))
@@ -410,13 +401,19 @@ def scraper_worker(worker_id):
                                     
                                     if target_source_id is not None:
                                         try:
-                                            cursor.execute(f"""
-                                                INSERT INTO raw_urls (source_id, url, metadata, status)
-                                                VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-                                                ON CONFLICT (url) DO NOTHING
-                                            """, (target_source_id, d_url, Json({"origin": "recursive_crawler", "source_article": url})))
+                                            cursor.execute("""
+                                                INSERT INTO raw_urls
+                                                    (source_id, url, metadata, status, organization_id, project_id)
+                                                VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                                                ON CONFLICT DO NOTHING
+                                            """, (
+                                                target_source_id, d_url,
+                                                Json({"origin": "recursive_crawler", "source_article": url}),
+                                                organization_id, project_id,
+                                            ))
                                             queued_links += cursor.rowcount
-                                        except Exception: pass
+                                        except Exception as e:
+                                            print(f"      [CRAWLER QUEUE ERROR] {d_url}: {e}")
 
                                 cursor.execute("UPDATE raw_urls SET status = 'SCRAPED' WHERE id = %s", (url_id,))
                                 print(f"      -> [SUCCESS W-{worker_id}] Extracted {len(raw_text)} chars. Crawled {queued_links} authoritative links.")
@@ -473,7 +470,10 @@ def process_scraping_queue():
         conn.autocommit = True
         cursor = conn.cursor()
         # Check if we have an active investigation lock
-        cursor.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
+        cursor.execute(
+            "SELECT COUNT(*) FROM investigations "
+            "WHERE status = 'ACTIVE' AND project_id IS NOT NULL"
+        )
         active_inv_row = cursor.fetchone()
         if active_inv_row is None:
             raise RuntimeError("Active investigation count query returned no row.")

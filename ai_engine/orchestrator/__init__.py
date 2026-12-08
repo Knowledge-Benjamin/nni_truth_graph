@@ -127,6 +127,16 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
             urls = re.findall(r'href=["\'](https?://[^"\']+)["\']', html_text, re.I)
         return urls
 
+    with pg_conn.cursor() as cur:
+        cur.execute(
+            "SELECT organization_id, project_id FROM investigations WHERE id = %s",
+            (investigation_id,),
+        )
+        scope = cur.fetchone()
+    if not scope or scope[0] is None or scope[1] is None:
+        raise RuntimeError(f"Investigation {investigation_id} has no assigned project")
+    organization_id, project_id = scope
+
     print(f"[Orchestrator] Triage initial queries for investigation #{investigation_id}: {queries}")
 
     for q in queries:
@@ -193,9 +203,10 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                         source_id = searxng_source_id
                     cur.execute(
                         """
-                        INSERT INTO raw_urls (source_id, url, metadata, status)
-                        VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-                        ON CONFLICT (url) DO NOTHING
+                        INSERT INTO raw_urls
+                            (source_id, url, metadata, status, organization_id, project_id)
+                        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                        ON CONFLICT DO NOTHING
                         RETURNING id
                         """,
                         (
@@ -207,14 +218,20 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                                 "gateway_url": active_searxng_url,
                                 "gateway_source_id": searxng_source_id,
                             }),
+                            organization_id,
+                            project_id,
                         )
                     )
                     if cur.fetchone() is not None:
                         attached_url_count += 1
                     else:
                         cur.execute(
-                            "SELECT metadata ->> 'investigation_id' FROM raw_urls WHERE url = %s",
-                            (url,),
+                            """
+                            SELECT metadata ->> 'investigation_id'
+                            FROM raw_urls
+                            WHERE url = %s AND project_id = %s
+                            """,
+                            (url, project_id),
                         )
                         existing = cur.fetchone()
                         if existing and existing[0] == str(investigation_id):
@@ -283,6 +300,8 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                 SELECT id, target, goal_type, findings, concurrent_agents
                 FROM investigations
                 WHERE status = 'ACTIVE'
+                  AND organization_id IS NOT NULL
+                  AND project_id IS NOT NULL
                 ORDER BY created_at ASC
                 """
             )

@@ -7,12 +7,35 @@ const router = express.Router();
 // Enforce valid API key and dynamic rate limiting for all routes below
 router.use(b2bAuth);
 
+function paginationValue(value, fallback, maximum) {
+    if (value === undefined) return fallback;
+    if (!/^(0|[1-9]\d*)$/.test(String(value))) return null;
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed <= maximum ? parsed : null;
+}
+
 router.get('/claims', async (req, res) => {
     const { subject, min_score, limit = 100, offset = 0 } = req.query;
-    
-    let query = 'SELECT * FROM extracted_claims WHERE status = $1';
-    let params = ['GRAPH_COMMITTED'];
-    let paramCount = 1;
+    const parsedLimit = paginationValue(limit, 100, 1000);
+    const parsedOffset = paginationValue(offset, 0, Number.MAX_SAFE_INTEGER);
+    const minimumScore = min_score === undefined ? null : Number(min_score);
+    if (parsedLimit === null || parsedOffset === null ||
+        (minimumScore !== null && (!Number.isFinite(minimumScore) || minimumScore < 0 || minimumScore > 1)) ||
+        (subject !== undefined && (typeof subject !== 'string' || subject.length > 200))) {
+        return res.status(400).json({ error: 'Invalid claims filters or pagination' });
+    }
+
+    let query = `SELECT ec.*
+                 FROM extracted_claims ec
+                 JOIN raw_articles ra ON ra.id = ec.article_id
+                 JOIN raw_urls ru ON ru.id = ra.url_id
+                 WHERE ec.status = $1
+                   AND (
+                       (ru.organization_id = $2 AND ru.project_id = $3)
+                       OR (ru.organization_id IS NULL AND ru.url NOT LIKE 'internal://%')
+                   )`;
+    const params = ['GRAPH_COMMITTED', req.b2bUser.organizationId, req.b2bUser.projectId];
+    let paramCount = params.length;
 
     // Optional Substring Filter
     if (subject) {
@@ -22,23 +45,23 @@ router.get('/claims', async (req, res) => {
     }
     
     // Optional Epistemic Trust Threshold Filter
-    if (min_score) {
+    if (minimumScore !== null) {
         paramCount++;
         query += ` AND epistemic_score >= $${paramCount}`;
-        params.push(parseFloat(min_score));
+        params.push(minimumScore);
     }
 
     paramCount++;
     // Hardcap limit to 1000 to prevent crashing the database
     query += ` ORDER BY created_at DESC LIMIT $${paramCount} OFFSET $${paramCount+1}`;
-    params.push(Math.min(parseInt(limit), 1000));
-    params.push(parseInt(offset));
+    params.push(parsedLimit);
+    params.push(parsedOffset);
 
     try {
         const result = await req.app.locals.pgPool.query(query, params);
         res.json({ 
             data: result.rows, 
-            meta: { returned: result.rows.length, limit: parseInt(limit), offset: parseInt(offset) }
+            meta: { returned: result.rows.length, limit: parsedLimit, offset: parsedOffset }
         });
     } catch (e) {
         console.error(e);
@@ -48,11 +71,20 @@ router.get('/claims', async (req, res) => {
 
 router.get('/sources', async (req, res) => {
     try {
-        const { limit = 100, offset = 0 } = req.query;
-        // Returns the globally trusted sources leaderboard
+        const limit = paginationValue(req.query.limit, 100, 1000);
+        const offset = paginationValue(req.query.offset, 0, Number.MAX_SAFE_INTEGER);
+        if (limit === null || offset === null) {
+            return res.status(400).json({ error: 'Invalid pagination' });
+        }
         const result = await req.app.locals.pgPool.query(
-            'SELECT name, domain, category, epistemic_trust_score FROM sources ORDER BY epistemic_trust_score DESC NULLS LAST LIMIT $1 OFFSET $2',
-            [Math.min(parseInt(limit), 1000), parseInt(offset)]
+            `SELECT DISTINCT s.name, s.domain, s.category, s.epistemic_trust_score
+             FROM sources s
+             JOIN raw_urls ru ON ru.source_id = s.id
+             WHERE (ru.organization_id = $1 AND ru.project_id = $2)
+                OR (ru.organization_id IS NULL AND ru.url NOT LIKE 'internal://%')
+             ORDER BY s.epistemic_trust_score DESC NULLS LAST
+             LIMIT $3 OFFSET $4`,
+            [req.b2bUser.organizationId, req.b2bUser.projectId, limit, offset]
         );
         res.json({ data: result.rows });
     } catch (e) {
@@ -61,6 +93,9 @@ router.get('/sources', async (req, res) => {
 });
 
 router.get('/datasets/daily-snapshot', (req, res) => {
+    if (!req.b2bUser.isSystemAdmin) {
+        return res.status(403).json({ error: 'Snapshot export is restricted to platform administrators' });
+    }
     // Zero-cost Pragmatic Enterprise implementation: Serve local CSV snapshot
     const filePath = path.join(__dirname, '../../../data/truth_graph_snapshot.csv');
     if (!fs.existsSync(filePath)) {

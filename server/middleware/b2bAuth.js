@@ -23,11 +23,12 @@ const rateLimiters = {
 // Middleware to authenticate B2B API Keys
 const b2bAuth = async (req, res, next) => {
     const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const match = typeof authHeader === 'string' ? /^Bearer ([^\s]+)$/i.exec(authHeader) : null;
+    if (!match) {
         return res.status(401).json({ error: 'Missing or malformed Authorization header' });
     }
 
-    const token = authHeader.split(' ')[1];
+    const token = match[1];
     if (token.length < 32) {
         return res.status(401).json({ error: 'Invalid token format' });
     }
@@ -41,17 +42,35 @@ const b2bAuth = async (req, res, next) => {
         const client = await req.app.locals.pgPool.connect();
         try {
             const { rows } = await client.query(
-                'SELECT user_id, tier, active FROM api_keys WHERE prefix = $1 AND api_key_hash = $2',
+                `SELECT k.user_id, k.tier, k.active, k.organization_id, k.project_id,
+                        u.role
+                 FROM api_keys k
+                 JOIN auth_users u ON u.id = k.user_id
+                 LEFT JOIN organization_memberships om
+                   ON om.organization_id = k.organization_id AND om.user_id = k.user_id
+                 LEFT JOIN project_memberships pm
+                   ON pm.project_id = k.project_id AND pm.user_id = k.user_id
+                 WHERE k.prefix = $1 AND k.api_key_hash = $2 AND k.active = TRUE
+                   AND u.is_active = TRUE
+                   AND k.organization_id IS NOT NULL AND k.project_id IS NOT NULL
+                   AND (
+                       u.role = 'admin'
+                       OR om.role IN ('owner', 'admin')
+                       OR pm.user_id IS NOT NULL
+                   )`,
                 [prefix, keyHash]
             );
 
-            if (rows.length === 0 || !rows[0].active) {
-                return res.status(401).json({ error: 'Invalid or revoked API key' });
+            if (rows.length === 0) {
+                return res.status(401).json({ error: 'Invalid, revoked, or unauthorized API key' });
             }
 
             req.b2bUser = {
                 userId: rows[0].user_id,
-                tier: rows[0].tier
+                tier: rows[0].tier,
+                organizationId: rows[0].organization_id,
+                projectId: rows[0].project_id,
+                isSystemAdmin: rows[0].role === 'admin',
             };
             
             // Apply dynamic rate limiting based on tier

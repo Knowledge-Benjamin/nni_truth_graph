@@ -22,10 +22,23 @@ const path = require('path');
 const fs = require('fs');
 const { createHash } = require('crypto');
 const router  = express.Router();
-const { authenticateAdmin } = require('./auth');
+const { authenticateAdmin, requireAdmin } = require('./auth');
+const { requireProjectAccess } = require('../middleware/projectAccess');
 
 const REPORT_OUTPUT_DIR = path.resolve(process.cwd(), process.env.REPORT_OUTPUT_DIR || './investigation_reports');
 const SOURCE_ANCHOR_TYPES = new Set(['NONE', 'SOFT', 'REGULATOR', 'COURT', 'REGISTRY']);
+router.use(
+    authenticateAdmin,
+    (req, res, next) => requireProjectAccess({
+        write: !['GET', 'HEAD', 'OPTIONS'].includes(req.method),
+    })(req, res, next)
+);
+
+function requireSelectedProject(req, res) {
+    if (req.projectContext?.projectId) return true;
+    res.status(400).json({ error: 'Select a project using X-Project-Id before creating project data' });
+    return false;
+}
 
 function parsePositiveId(value) {
     const id = Number(value);
@@ -38,7 +51,7 @@ function predictionFingerprint(prediction) {
 }
 
 // ─── GET /api/investigations/sources?investigation_id=... ───────────────────
-router.get('/sources', authenticateAdmin, async (req, res) => {
+router.get('/sources', async (req, res) => {
     const investigationId = parsePositiveId(req.query.investigation_id);
     if (!investigationId) {
         return res.status(400).json({ error: 'investigation_id must be a positive integer' });
@@ -50,10 +63,12 @@ router.get('/sources', authenticateAdmin, async (req, res) => {
                     s.anchor_type, s.source_origin_key, s.classification_reviewed
              FROM sources s
              JOIN raw_urls ru ON ru.source_id = s.id
-             WHERE ru.metadata->>'investigation_id' = $1
+             JOIN investigations i ON i.id::text = ru.metadata->>'investigation_id'
+             WHERE i.id = $1
+               AND ($2::integer IS NULL OR i.project_id = $2)
              ORDER BY s.domain, s.id
              LIMIT 500`,
-            [String(investigationId)]
+            [investigationId, req.projectContext?.projectId ?? null]
         );
         res.json(result.rows);
     } catch (err) {
@@ -63,7 +78,7 @@ router.get('/sources', authenticateAdmin, async (req, res) => {
 });
 
 // ─── PATCH /api/investigations/sources/:sourceId/classification ─────────────
-router.patch('/sources/:sourceId/classification', authenticateAdmin, async (req, res) => {
+router.patch('/sources/:sourceId/classification', requireAdmin, async (req, res) => {
     const sourceId = parsePositiveId(req.params.sourceId);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const { source_type, anchor_type, source_origin_key } = body;
@@ -87,6 +102,11 @@ router.patch('/sources/:sourceId/classification', authenticateAdmin, async (req,
                  source_origin_key = $3,
                  classification_reviewed = TRUE
              WHERE id = $4
+               AND ($5::integer IS NULL OR EXISTS (
+                   SELECT 1 FROM raw_urls ru
+                   WHERE ru.source_id = sources.id
+                     AND ru.project_id = $5
+               ))
              RETURNING id, name, url, domain, source_type, anchor_type,
                        source_origin_key, classification_reviewed`,
             [
@@ -96,6 +116,7 @@ router.patch('/sources/:sourceId/classification', authenticateAdmin, async (req,
                     ? source_origin_key.trim()
                     : null,
                 sourceId,
+                req.projectContext?.projectId ?? null,
             ]
         );
         if (!result.rows.length) return res.status(404).json({ error: 'Source not found' });
@@ -107,7 +128,7 @@ router.patch('/sources/:sourceId/classification', authenticateAdmin, async (req,
 });
 
 // ─── GET /api/investigations/:id/evidence-ledger ────────────────────────────
-router.get('/:id/evidence-ledger', authenticateAdmin, async (req, res) => {
+router.get('/:id/evidence-ledger', async (req, res) => {
     const id = parsePositiveId(req.params.id);
     if (!id) return res.status(400).json({ error: 'Invalid id' });
 
@@ -115,22 +136,26 @@ router.get('/:id/evidence-ledger', authenticateAdmin, async (req, res) => {
         const pool = req.app.locals.pgPool;
         const [searches, predictions] = await Promise.all([
             pool.query(
-                `SELECT id, lead_id, query, provider, status, started_at, completed_at,
+                `SELECT s.id, s.lead_id, s.query, s.provider, s.status, s.started_at, s.completed_at,
                         result_count, url_count, attached_url_count, error
-                 FROM investigation_searches
-                 WHERE investigation_id = $1
-                 ORDER BY started_at DESC, id DESC
+                 FROM investigation_searches s
+                 JOIN investigations i ON i.id = s.investigation_id
+                 WHERE i.id = $1
+                   AND ($2::integer IS NULL OR i.project_id = $2)
+                 ORDER BY s.started_at DESC, s.id DESC
                  LIMIT 500`,
-                [id]
+                [id, req.projectContext?.projectId ?? null]
             ),
             pool.query(
-                `SELECT id, prediction, verification_plan, status, registered_at,
+                `SELECT p.id, p.prediction, p.verification_plan, p.status, p.registered_at,
                         checked_at, outcome_notes, verification_search_id
-                 FROM investigation_predictions
-                 WHERE investigation_id = $1
-                 ORDER BY registered_at DESC, id DESC
+                 FROM investigation_predictions p
+                 JOIN investigations i ON i.id = p.investigation_id
+                 WHERE i.id = $1
+                   AND ($2::integer IS NULL OR i.project_id = $2)
+                 ORDER BY p.registered_at DESC, p.id DESC
                  LIMIT 200`,
-                [id]
+                [id, req.projectContext?.projectId ?? null]
             ),
         ]);
         res.json({ searches: searches.rows, predictions: predictions.rows });
@@ -141,7 +166,7 @@ router.get('/:id/evidence-ledger', authenticateAdmin, async (req, res) => {
 });
 
 // ─── POST /api/investigations/:id/predictions ───────────────────────────────
-router.post('/:id/predictions', authenticateAdmin, async (req, res) => {
+router.post('/:id/predictions', async (req, res) => {
     const id = parsePositiveId(req.params.id);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const { prediction, verification_plan } = body;
@@ -155,10 +180,19 @@ router.post('/:id/predictions', authenticateAdmin, async (req, res) => {
         const result = await req.app.locals.pgPool.query(
             `INSERT INTO investigation_predictions
                  (investigation_id, prediction, verification_plan, fingerprint)
-             VALUES ($1, $2, $3, $4)
+             SELECT i.id, $2, $3, $4
+             FROM investigations i
+             WHERE i.id = $1
+               AND ($5::integer IS NULL OR i.project_id = $5)
              ON CONFLICT (investigation_id, fingerprint) DO NOTHING
              RETURNING id, prediction, verification_plan, status, registered_at`,
-            [id, prediction.trim(), verification_plan.trim(), predictionFingerprint(prediction)]
+            [
+                id,
+                prediction.trim(),
+                verification_plan.trim(),
+                predictionFingerprint(prediction),
+                req.projectContext?.projectId ?? null,
+            ]
         );
         if (!result.rows.length) {
             return res.status(409).json({ error: 'This prediction is already registered for the investigation' });
@@ -171,7 +205,7 @@ router.post('/:id/predictions', authenticateAdmin, async (req, res) => {
 });
 
 // ─── POST /api/investigations/:id/predictions/:predictionId/verify ──────────
-router.post('/:id/predictions/:predictionId/verify', authenticateAdmin, async (req, res) => {
+router.post('/:id/predictions/:predictionId/verify', async (req, res) => {
     const id = parsePositiveId(req.params.id);
     const predictionId = parsePositiveId(req.params.predictionId);
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -202,9 +236,13 @@ router.post('/:id/predictions/:predictionId/verify', authenticateAdmin, async (r
                AND s.investigation_id = p.investigation_id
                AND s.status = 'COMPLETED'
                AND s.started_at > p.registered_at
+               AND ($6::integer IS NULL OR EXISTS (
+                   SELECT 1 FROM investigations i
+                   WHERE i.id = p.investigation_id AND i.project_id = $6
+               ))
              RETURNING p.id, p.status, p.registered_at, p.checked_at,
                        p.outcome_notes, p.verification_search_id`,
-            [status, outcome_notes.trim(), predictionId, id, searchId]
+            [status, outcome_notes.trim(), predictionId, id, searchId, req.projectContext?.projectId ?? null]
         );
         if (!result.rows.length) {
             return res.status(409).json({
@@ -220,18 +258,20 @@ router.post('/:id/predictions/:predictionId/verify', authenticateAdmin, async (r
 
 // ─── POST /api/investigations ─────────────────────────────────────────────────
 // Body: { target, goal_type?, max_leads?, max_days?, concurrent_agents? }
-router.post('/', authenticateAdmin, async (req, res) => {
+router.post('/', async (req, res) => {
     const { target, goal_type, max_leads, max_days, concurrent_agents } = req.body;
     if (!target || typeof target !== 'string' || !target.trim()) {
         return res.status(400).json({ error: 'target is required' });
     }
+    if (!requireSelectedProject(req, res)) return;
 
     const pgPool = req.app.locals.pgPool;
     try {
         const result = await pgPool.query(
             `INSERT INTO investigations
-                 (target, goal_type, max_leads, max_days, concurrent_agents, status)
-             VALUES ($1, $2, $3, $4, $5, 'ACTIVE')
+                 (target, goal_type, max_leads, max_days, concurrent_agents, status,
+                  organization_id, project_id, created_by_user_id)
+             VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8)
              RETURNING id, target, goal_type, status, created_at`,
             [
                 target.trim(),
@@ -239,6 +279,9 @@ router.post('/', authenticateAdmin, async (req, res) => {
                 max_leads             || 500,
                 max_days              || 14,
                 concurrent_agents     || 5,
+                req.projectContext.organizationId,
+                req.projectContext.projectId,
+                req.user.id,
             ]
         );
         res.status(201).json(result.rows[0]);
@@ -249,8 +292,10 @@ router.post('/', authenticateAdmin, async (req, res) => {
 });
 
 // ─── GET /api/investigations ──────────────────────────────────────────────────
-router.get('/', authenticateAdmin, async (req, res) => {
+router.get('/', async (req, res) => {
     const pgPool = req.app.locals.pgPool;
+    const projectId = req.projectContext.projectId;
+    const scope = projectId === null ? '' : 'WHERE i.project_id = $1';
     try {
         const result = await pgPool.query(
             `SELECT i.id, i.target, i.goal_type, i.status,
@@ -262,9 +307,11 @@ router.get('/', authenticateAdmin, async (req, res) => {
                     i.findings->>'last_harvest_summary' AS last_summary
              FROM investigations i
              LEFT JOIN investigation_leads il ON il.investigation_id = i.id
+             ${scope}
              GROUP BY i.id
              ORDER BY i.created_at DESC
-             LIMIT 100`
+             LIMIT 100`,
+            projectId === null ? [] : [projectId]
         );
         res.json(result.rows);
     } catch (err) {
@@ -274,10 +321,13 @@ router.get('/', authenticateAdmin, async (req, res) => {
 });
 
 // ─── GET /api/investigations/:id ─────────────────────────────────────────────
-router.get('/:id', authenticateAdmin, async (req, res) => {
+router.get('/:id', async (req, res) => {
     const pgPool = req.app.locals.pgPool;
-    const id = parseInt(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
+    const projectId = req.projectContext.projectId;
+    const projectFilterSql = projectId === null ? '' : 'AND i.project_id = $2';
+    const params = projectId === null ? [id] : [id, projectId];
 
     try {
         const result = await pgPool.query(
@@ -290,8 +340,9 @@ router.get('/:id', authenticateAdmin, async (req, res) => {
              FROM investigations i
              LEFT JOIN investigation_leads il ON il.investigation_id = i.id
              WHERE i.id = $1
+               ${projectFilterSql}
              GROUP BY i.id`,
-            [id]
+            params
         );
         if (!result.rows.length) return res.status(404).json({ error: 'Investigation not found' });
         res.json(result.rows[0]);
@@ -301,15 +352,19 @@ router.get('/:id', authenticateAdmin, async (req, res) => {
     }
 });
 
-router.get('/:id/report/file', authenticateAdmin, async (req, res) => {
+router.get('/:id/report/file', async (req, res) => {
     const pgPool = req.app.locals.pgPool;
-    const id = parseInt(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
+    const projectId = req.projectContext.projectId;
+    const projectFilterSql = projectId === null ? '' : 'AND project_id = $2';
+    const params = projectId === null ? [id] : [id, projectId];
 
     try {
         const result = await pgPool.query(
-            `SELECT findings->>'report_file' AS report_file FROM investigations WHERE id = $1`,
-            [id]
+            `SELECT findings->>'report_file' AS report_file FROM investigations
+             WHERE id = $1 ${projectFilterSql}`,
+            params
         );
         if (!result.rows.length) return res.status(404).json({ error: 'Investigation not found' });
 
@@ -320,7 +375,8 @@ router.get('/:id/report/file', authenticateAdmin, async (req, res) => {
             ? reportFile
             : path.resolve(process.cwd(), reportFile);
 
-        if (!resolvedPath.startsWith(REPORT_OUTPUT_DIR)) {
+        const relativePath = path.relative(REPORT_OUTPUT_DIR, resolvedPath);
+        if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
             return res.status(403).json({ error: 'Report download forbidden' });
         }
 
@@ -336,26 +392,35 @@ router.get('/:id/report/file', authenticateAdmin, async (req, res) => {
 });
 
 // ─── GET /api/investigations/:id/leads ───────────────────────────────────────
-router.get('/:id/leads', authenticateAdmin, async (req, res) => {
+router.get('/:id/leads', async (req, res) => {
     const pgPool  = req.app.locals.pgPool;
-    const id      = parseInt(req.params.id);
+    const id      = parsePositiveId(req.params.id);
     const page    = parseInt(req.query.page  || '1');
     const limit   = Math.min(parseInt(req.query.limit || '50'), 200);
     const status  = req.query.status || null;
-    if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
 
     try {
-        const params  = [id, limit, (page - 1) * limit];
-        const filter  = status ? `AND status = $4` : '';
+        const projectId = req.projectContext.projectId;
+        const params = [id];
+        const scope = projectId === null ? '' : `AND EXISTS (
+            SELECT 1 FROM investigations i
+            WHERE i.id = investigation_leads.investigation_id AND i.project_id = $${params.length + 1}
+        )`;
+        if (projectId !== null) params.push(projectId);
+        params.push(limit, (page - 1) * limit);
+        const limitParam = params.length - 1;
+        const offsetParam = params.length;
+        const filter = status ? `AND status = $${params.length + 1}` : '';
         if (status) params.push(status);
 
         const result = await pgPool.query(
             `SELECT id, entity_name, lead_type, priority, status,
                     claimed_at, explored_at, sub_leads_generated, created_at
              FROM investigation_leads
-             WHERE investigation_id = $1 ${filter}
+             WHERE investigation_id = $1 ${scope} ${filter}
              ORDER BY priority DESC, created_at ASC
-             LIMIT $2 OFFSET $3`,
+             LIMIT $${limitParam} OFFSET $${offsetParam}`,
             params
         );
         res.json(result.rows);
@@ -366,15 +431,19 @@ router.get('/:id/leads', authenticateAdmin, async (req, res) => {
 });
 
 // ─── POST /api/investigations/:id/pause ──────────────────────────────────────
-router.post('/:id/pause', authenticateAdmin, async (req, res) => {
+router.post('/:id/pause', async (req, res) => {
     const pgPool = req.app.locals.pgPool;
-    const id = parseInt(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
     try {
-        await pgPool.query(
-            `UPDATE investigations SET status = 'PAUSED' WHERE id = $1 AND status = 'ACTIVE'`,
-            [id]
+        const projectId = req.projectContext.projectId;
+        const result = await pgPool.query(
+            `UPDATE investigations SET status = 'PAUSED'
+             WHERE id = $1 AND status = 'ACTIVE'
+               AND ($2::integer IS NULL OR project_id = $2)`,
+            [id, projectId]
         );
+        if (!result.rowCount) return res.status(404).json({ error: 'Active investigation not found' });
         res.json({ success: true, status: 'PAUSED' });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -382,15 +451,19 @@ router.post('/:id/pause', authenticateAdmin, async (req, res) => {
 });
 
 // ─── POST /api/investigations/:id/resume ─────────────────────────────────────
-router.post('/:id/resume', authenticateAdmin, async (req, res) => {
+router.post('/:id/resume', async (req, res) => {
     const pgPool = req.app.locals.pgPool;
-    const id = parseInt(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
     try {
-        await pgPool.query(
-            `UPDATE investigations SET status = 'ACTIVE' WHERE id = $1 AND status = 'PAUSED'`,
-            [id]
+        const projectId = req.projectContext.projectId;
+        const result = await pgPool.query(
+            `UPDATE investigations SET status = 'ACTIVE'
+             WHERE id = $1 AND status = 'PAUSED'
+               AND ($2::integer IS NULL OR project_id = $2)`,
+            [id, projectId]
         );
+        if (!result.rowCount) return res.status(404).json({ error: 'Paused investigation not found' });
         res.json({ success: true, status: 'ACTIVE' });
     } catch (err) {
         res.status(500).json({ error: err.message });
@@ -398,12 +471,17 @@ router.post('/:id/resume', authenticateAdmin, async (req, res) => {
 });
 
 // ─── DELETE /api/investigations/:id ──────────────────────────────────────────
-router.delete('/:id', authenticateAdmin, async (req, res) => {
+router.delete('/:id', async (req, res) => {
     const pgPool = req.app.locals.pgPool;
-    const id = parseInt(req.params.id);
-    if (isNaN(id)) return res.status(400).json({ error: 'Invalid id' });
+    const id = parsePositiveId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid id' });
     try {
-        await pgPool.query(`DELETE FROM investigations WHERE id = $1`, [id]);
+        const result = await pgPool.query(
+            `DELETE FROM investigations
+             WHERE id = $1 AND ($2::integer IS NULL OR project_id = $2)`,
+            [id, req.projectContext.projectId]
+        );
+        if (!result.rowCount) return res.status(404).json({ error: 'Investigation not found' });
         res.json({ success: true });
     } catch (err) {
         res.status(500).json({ error: err.message });

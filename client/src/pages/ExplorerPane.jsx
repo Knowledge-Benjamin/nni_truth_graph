@@ -6,6 +6,7 @@ import fcose from 'cytoscape-fcose';
 import { Search, Loader2, Eye, EyeOff, Sparkles, Link as LinkIcon, BookOpen, FileText, Clock, Bot, Zap, Globe, ChevronDown, ChevronLeft, ExternalLink, ArrowRight } from 'lucide-react';
 import DOMPurify from 'dompurify';
 import { api, apiBase } from '../api';
+import { authApi } from '../api/auth';
 import ArticleRenderer from '../components/ArticleRenderer';
 
 cytoscape.use(fcose);
@@ -418,10 +419,21 @@ export default function ExplorerPane() {
     const [agentMode, setAgentMode] = useState(() => {
         try { return localStorage.getItem('tg_agent_mode') || 'search'; } catch { return 'search'; }
     });
+    const [isSystemAdmin, setIsSystemAdmin] = useState(false);
     const setAndPersistMode = (mode) => {
         setAgentMode(mode);
         try { localStorage.setItem('tg_agent_mode', mode); } catch { /* ignore */ }
     };
+
+    React.useEffect(() => {
+        authApi.getMe()
+            .then(user => setIsSystemAdmin(user.role === 'admin'))
+            .catch(error => console.error('Failed to load graph permissions:', error));
+    }, []);
+
+    React.useEffect(() => {
+        if (!isSystemAdmin && agentMode !== 'search') setAndPersistMode('search');
+    }, [isSystemAdmin, agentMode]);
 
     // Mobile
     const isMobile = useIsMobile();
@@ -522,7 +534,7 @@ export default function ExplorerPane() {
             setEntityArticle(null);
             setEntityFacts(null);
         }
-    }, [selectedNode?.label, selectedNode?.type]);
+    }, [selectedNode?.label, selectedNode?.type, isSystemAdmin]);
 
     // Fetch raw facts when user switches to facts or timeline tab
     React.useEffect(() => {
@@ -537,6 +549,11 @@ export default function ExplorerPane() {
     }, [inspectorTab, selectedNode?.label]);
 
     const fetchEntityArticle = async (entityName) => {
+        if (!isSystemAdmin) {
+            setEntityArticle(null);
+            setInspectorTab('facts');
+            return;
+        }
         try {
             setEntityArticle({ status: 'generating' }); // Show loading skeleton
             const response = await fetch(`${apiBase}/entity/${encodeURIComponent(entityName)}/article`);
@@ -564,6 +581,18 @@ export default function ExplorerPane() {
         loadNeighborhood(text);
 
         try {
+            if (!isSystemAdmin) {
+                const searchRes = await api.search(text, 'entity');
+                const entityName = searchRes.entities?.[0]?.name;
+                if (!entityName) {
+                    setMobileResult({ type: 'empty', data: { query: text } });
+                    return;
+                }
+                const entity = await api.getEntity(entityName);
+                setMobileResult({ type: 'snippets', data: { entityName, claims: entity.claims || [] } });
+                return;
+            }
+
             // 1. Try article fast-path (no LLM needed)
             const artRes = await fetch(`${apiBase}/entity/${encodeURIComponent(text)}/article`, {
                 headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` }
@@ -1156,7 +1185,7 @@ export default function ExplorerPane() {
                                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
                                         {mobileResult.data.claims.slice(0, 5).map((claim, i) => (
                                             <div key={i} style={{ padding: 12, background: 'rgba(0,0,0,0.2)', borderRadius: 8, border: '1px solid rgba(255,255,255,0.04)' }}>
-                                                <div style={{ fontSize: 13, color: '#e2e8f0' }}>👉 {mobileResult.data.entityName} <strong style={{ color: '#94a3b8' }}>{claim.predicate}</strong> {claim.target_entity}</div>
+                                                <div style={{ fontSize: 13, color: '#e2e8f0' }}>👉 {mobileResult.data.entityName} <strong style={{ color: '#94a3b8' }}>{claim.predicate}</strong> {claim.object || claim.target_entity}</div>
                                             </div>
                                         ))}
                                     </div>
@@ -1231,16 +1260,18 @@ export default function ExplorerPane() {
                             }}>
                             <Search size={11} /> Search
                         </button>
-                        <button
-                            onClick={() => setAndPersistMode('agent')}
-                            style={{
-                                padding: '4px 12px', borderRadius: 16, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
-                                background: agentMode === 'agent' ? '#8b5cf6' : 'transparent',
-                                color: agentMode === 'agent' ? 'white' : '#64748b',
-                                transition: 'all 0.2s', display: 'flex', alignItems: 'center', gap: 4
-                            }}>
-                            <Bot size={11} /> AI Agent
-                        </button>
+                        {isSystemAdmin && (
+                            <button
+                                onClick={() => setAndPersistMode('agent')}
+                                style={{
+                                    padding: '4px 12px', borderRadius: 16, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
+                                    background: agentMode === 'agent' ? '#8b5cf6' : 'transparent',
+                                    color: agentMode === 'agent' ? 'white' : '#64748b',
+                                    transition: 'all 0.2s', display: 'flex', alignItems: 'center', gap: 4
+                                }}>
+                                <Bot size={11} /> AI Agent
+                            </button>
+                        )}
                     </div>
                 </div>
 
@@ -1374,7 +1405,7 @@ export default function ExplorerPane() {
 
                 {/* Controls (Top Right of graph) */}
                 <div style={{ position: 'absolute', top: 20, right: 20, zIndex: 10, display: 'flex', gap: 10 }}>
-                    <button onClick={handleCycleScope} className="glass-panel" style={{
+                    {isSystemAdmin && <button onClick={handleCycleScope} className="glass-panel" style={{
                         display: 'flex', alignItems: 'center', gap: 8, padding: '8px 16px',
                         borderRadius: 20, border: 'none', cursor: 'pointer', color: '#fff',
                         background: scope === 'both' ? '#0f766e' : scope === 'external' ? '#0369a1' : 'rgba(255,255,255,0.1)'
@@ -1383,7 +1414,7 @@ export default function ExplorerPane() {
                         <span style={{ fontSize: 13, fontWeight: 500 }}>
                             Scope: {scope === 'internal' ? 'Internal VPC' : scope === 'external' ? 'External Master' : 'Hybrid (Both)'}
                         </span>
-                    </button>
+                    </button>}
 
                     <button onClick={handleToggleShowAll} className="glass-panel" style={{
                         display: 'flex', alignItems: 'center', gap: 8, padding: '8px 16px',
@@ -1592,7 +1623,7 @@ export default function ExplorerPane() {
 
                                 {/* Tab Navigation */}
                                 <div style={{ display: 'flex', gap: 4, marginBottom: 20, borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: 8 }}>
-                                    <button
+                                    {isSystemAdmin && <button
                                         onClick={() => setInspectorTab('article')}
                                         style={{
                                             background: inspectorTab === 'article' ? 'rgba(59, 130, 246, 0.1)' : 'transparent',
@@ -1602,7 +1633,7 @@ export default function ExplorerPane() {
                                             transition: 'all 0.2s'
                                         }}>
                                         <BookOpen size={14} /> Article
-                                    </button>
+                                    </button>}
                                     <button
                                         onClick={() => setInspectorTab('facts')}
                                         style={{
@@ -1628,7 +1659,7 @@ export default function ExplorerPane() {
                                 </div>
 
                                 {/* Tab Content */}
-                                {inspectorTab === 'article' && (
+                                {isSystemAdmin && inspectorTab === 'article' && (
                                     <ArticleRenderer 
                                         articleObj={entityArticle} 
                                         onEntityClick={async (entityName) => {
@@ -1813,31 +1844,25 @@ export default function ExplorerPane() {
                                         {selectedNode.media_items.map((m, i) => (
                                             <div key={i} style={{ 
                                                 marginBottom: 12, background: 'rgba(0,0,0,0.4)', borderRadius: 12, 
-                                                overflow: 'hidden', border: `1px solid ${m.synthetic_probability > 0.85 ? 'rgba(239, 68, 68, 0.5)' : 'rgba(16, 185, 129, 0.5)'}` 
+                                                overflow: 'hidden', border: '1px solid rgba(148, 163, 184, 0.25)'
                                             }}>
                                                 {m.url && (
                                                     <div style={{ position: 'relative' }}>
                                                         <img src={m.url} alt="Evidence" style={{ 
                                                             width: '100%', maxHeight: 200, objectFit: 'cover', 
-                                                            filter: m.synthetic_probability > 0.85 ? 'grayscale(80%) sepia(20%) hue-rotate(300deg)' : 'none' 
+                                                            filter: 'none'
                                                         }} />
-                                                        {m.synthetic_probability > 0.85 && (
-                                                            <div style={{
-                                                                position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                                                background: 'rgba(239, 68, 68, 0.2)', backdropFilter: 'blur(1px)'
-                                                            }}>
-                                                                <span style={{ background: '#ef4444', color: 'white', padding: '4px 12px', borderRadius: 4, fontWeight: 700, fontSize: 13, textTransform: 'uppercase', letterSpacing: 1 }}>Deepfake Rejected</span>
-                                                            </div>
-                                                        )}
                                                     </div>
                                                 )}
                                                 <div style={{ padding: 12 }}>
                                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                                        <span style={{ fontSize: 12, fontWeight: 600, color: m.synthetic_probability > 0.85 ? '#fca5a5' : '#6ee7b7' }}>
-                                                            {m.synthetic_probability > 0.85 ? 'Detected: AI Synthetic Media' : 'Authentic Media Verified'}
+                                                        <span style={{ fontSize: 12, fontWeight: 600, color: '#cbd5e1' }}>
+                                                            Uncalibrated legacy model score
                                                         </span>
                                                         <span style={{ fontSize: 11, color: '#94a3b8' }}>
-                                                            {Math.round(m.synthetic_probability * 100)}% Synthetic
+                                                            {m.synthetic_probability === null || m.synthetic_probability === undefined
+                                                                ? 'No score recorded'
+                                                                : Number(m.synthetic_probability).toFixed(3)}
                                                         </span>
                                                     </div>
                                                     {m.cross_modal_similarity > 0 && (

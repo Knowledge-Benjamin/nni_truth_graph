@@ -91,9 +91,12 @@ export default function ApiDocs() {
                             <p style={styles.p}>Retrieve paginated canonical facts currently anchored to the Truth Graph.</p>
                             <div style={styles.codeBlock}>
 <pre style={{ margin: 0, color: '#fcd34d' }}>curl -X GET \</pre>
-<pre style={{ margin: 0 }}>  "https://truth-graph-server.onrender.com/api/v1/b2b/claims?subject=Tesla&min_score=0.85&limit=100"</pre>
+<pre style={{ margin: 0 }}>  "https://truth-graph-server.onrender.com/api/v1/b2b/claims?subject=Tesla&min_score=0.5&limit=100"</pre>
 <pre style={{ margin: 0, color: '#fcd34d' }}>  -H 'Authorization: Bearer sk_live_...'</pre>
                             </div>
+                            <p style={styles.p}>
+                                <code>epistemic_score</code> is a backward-compatible field name for an uncalibrated evidence/routing heuristic, not a probability or truth verdict. <code>min_score</code> only filters returned records; automatic claim routing is disabled pending independent held-out evaluation.
+                            </p>
 
                             <p style={styles.p}><strong>Returns:</strong></p>
                             <div style={styles.codeBlock}>

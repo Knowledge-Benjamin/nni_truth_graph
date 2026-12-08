@@ -128,7 +128,7 @@ def _add_corroboration(cur, canonical_id: int, duplicate_id: int):
         if claim_created_at else 0
     )
     
-    new_score = _scorer.calculate_epistemic_score(
+    new_score = _scorer.calculate_evidence_routing_score(
         extraction_confidence=c_conf, 
         source_tier=_scorer.source_tier_for_reliability(canonical_trust),
         corroboration_records=records,

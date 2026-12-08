@@ -20,16 +20,21 @@ const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const { authenticateAdmin } = require('./auth');
+const { requireProjectAccess } = require('../middleware/projectAccess');
 
 const router = express.Router();
 
 // ── Guard: all ingestion routes require a logged-in user ─────────────────────
-router.use(authenticateAdmin);
+router.use(
+    authenticateAdmin,
+    (req, res, next) => requireProjectAccess({
+        requireProject: true,
+        write: !['GET', 'HEAD', 'OPTIONS'].includes(req.method),
+    })(req, res, next)
+);
 
 // ── Constants ─────────────────────────────────────────────────────────────────
-const INTERNAL_SOURCE_URL = 'internal://enterprise-data';
 const INTERNAL_SOURCE_NAME = 'Internal Enterprise Data';
-const INTERNAL_SOURCE_DOMAIN = 'enterprise.internal';
 const INTERNAL_TRUST_SCORE = 0.9; // High trust — operator-curated data
 
 // ── File Upload Configuration (multer) ────────────────────────────────────────
@@ -78,13 +83,15 @@ const upload = multer({
  * Ensures the internal enterprise source record exists in the `sources` table.
  * Returns the source ID. Idempotent — safe to call on every request.
  */
-async function ensureInternalSource(pgClient) {
+async function ensureInternalSource(pgClient, organizationId, projectId) {
+    const sourceUrl = `internal://enterprise-data/org/${organizationId}/project/${projectId}`;
+    const sourceDomain = `enterprise-${organizationId}-${projectId}.internal`;
     const result = await pgClient.query(
         `INSERT INTO sources (name, url, domain, category, tier, epistemic_trust_score)
          VALUES ($1, $2, $3, $4, $5, $6)
          ON CONFLICT (url) DO UPDATE SET epistemic_trust_score = EXCLUDED.epistemic_trust_score
          RETURNING id`,
-        [INTERNAL_SOURCE_NAME, INTERNAL_SOURCE_URL, INTERNAL_SOURCE_DOMAIN, 'Internal', 'enterprise', INTERNAL_TRUST_SCORE]
+        [INTERNAL_SOURCE_NAME, sourceUrl, sourceDomain, 'Internal', 'enterprise', INTERNAL_TRUST_SCORE]
     );
     return result.rows[0].id;
 }
@@ -94,15 +101,37 @@ async function ensureInternalSource(pgClient) {
  * inserts the parsed text into raw_articles, bypassing the scraper stage.
  * Returns the created article ID.
  */
-async function injectArticle(pgClient, { sourceId, pseudoUrl, title, rawText, metadata = {} }) {
+async function injectArticle(pgClient, {
+    sourceId,
+    pseudoUrl,
+    title,
+    rawText,
+    organizationId,
+    projectId,
+    metadata = {},
+}) {
     // 1. Insert into raw_urls (or get existing)
     const urlResult = await pgClient.query(
-        `INSERT INTO raw_urls (source_id, url, metadata, status)
-         VALUES ($1, $2, $3, 'INTERNAL_INJECTED')
-         ON CONFLICT (url) DO UPDATE SET metadata = EXCLUDED.metadata
+        `INSERT INTO raw_urls (source_id, url, metadata, status, organization_id, project_id)
+         VALUES ($1, $2, $3, 'INTERNAL_INJECTED', $4, $5)
+         ON CONFLICT (url, project_id) WHERE project_id IS NOT NULL
+         DO UPDATE SET metadata = EXCLUDED.metadata
+         WHERE raw_urls.organization_id = EXCLUDED.organization_id
+           AND raw_urls.project_id = EXCLUDED.project_id
          RETURNING id`,
-        [sourceId, pseudoUrl, JSON.stringify({ ...metadata, injected_at: new Date().toISOString() })]
+        [
+            sourceId,
+            pseudoUrl,
+            JSON.stringify({ ...metadata, organization_id: organizationId, project_id: projectId, injected_at: new Date().toISOString() }),
+            organizationId,
+            projectId,
+        ]
     );
+    if (!urlResult.rows.length) {
+        const error = new Error('The internal URL is already owned by another project');
+        error.code = 'PROJECT_URL_CONFLICT';
+        throw error;
+    }
     const urlId = urlResult.rows[0].id;
 
     // 2. Insert into raw_articles — status PENDING_EXTRACTION so the AI pipeline picks it up
@@ -157,32 +186,45 @@ router.post('/url', async (req, res) => {
     }
 
     // Basic URL validation
+    let parsedUrl;
     try {
-        new URL(url);
+        parsedUrl = new URL(url);
     } catch {
         return res.status(400).json({ error: 'Invalid URL format.' });
+    }
+    if (!['http:', 'https:'].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password) {
+        return res.status(400).json({ error: 'Only credential-free HTTP and HTTPS URLs are accepted.' });
     }
 
     const pgClient = await req.app.locals.pgPool.connect();
     try {
-        const sourceId = await ensureInternalSource(pgClient);
+        const { organizationId, projectId } = req.projectContext;
+        const sourceId = await ensureInternalSource(pgClient, organizationId, projectId);
 
         const metadata = {
             injected_by: req.user.email,
+            organization_id: organizationId,
+            project_id: projectId,
             label: label || url,
             priority,
             source: 'internal_url_submission',
         };
 
         const result = await pgClient.query(
-            `INSERT INTO raw_urls (source_id, url, metadata, status)
-             VALUES ($1, $2, $3, 'PENDING_SCRAPE')
-             ON CONFLICT (url) DO UPDATE
+            `INSERT INTO raw_urls (source_id, url, metadata, status, organization_id, project_id)
+             VALUES ($1, $2, $3, 'PENDING_SCRAPE', $4, $5)
+             ON CONFLICT (url, project_id) WHERE project_id IS NOT NULL
+             DO UPDATE
                SET status = CASE WHEN raw_urls.status = 'SCRAPED' THEN 'PENDING_SCRAPE' ELSE raw_urls.status END,
                    metadata = EXCLUDED.metadata
+             WHERE raw_urls.organization_id = EXCLUDED.organization_id
+               AND raw_urls.project_id = EXCLUDED.project_id
              RETURNING id, status`,
-            [sourceId, url, JSON.stringify(metadata)]
+            [sourceId, url, JSON.stringify(metadata), organizationId, projectId]
         );
+        if (!result.rows.length) {
+            return res.status(409).json({ error: 'This URL is already queued in another project' });
+        }
 
         const { id, status } = result.rows[0];
         const wasQueued = status === 'PENDING_SCRAPE';
@@ -221,14 +263,17 @@ router.post('/text', async (req, res) => {
 
     const pgClient = await req.app.locals.pgPool.connect();
     try {
-        const sourceId = await ensureInternalSource(pgClient);
+        const { organizationId, projectId } = req.projectContext;
+        const sourceId = await ensureInternalSource(pgClient, organizationId, projectId);
 
         // Generate a stable pseudo-URL from the title + content hash
         const contentHash = crypto.createHash('sha256').update(text).digest('hex').substring(0, 12);
-        const pseudoUrl = `internal://memo/${contentHash}`;
+        const pseudoUrl = `internal://memo/org/${organizationId}/project/${projectId}/${contentHash}`;
 
         const metadata = {
             injected_by: req.user.email,
+            organization_id: organizationId,
+            project_id: projectId,
             classification,
             source_label: source_label || 'Internal Memo',
             type: 'text_injection',
@@ -239,6 +284,8 @@ router.post('/text', async (req, res) => {
             pseudoUrl,
             title: title.trim(),
             rawText: text.trim(),
+            organizationId,
+            projectId,
             metadata,
         });
 
@@ -249,6 +296,9 @@ router.post('/text', async (req, res) => {
             pseudo_url: pseudoUrl,
         });
     } catch (err) {
+        if (err.code === 'PROJECT_URL_CONFLICT') {
+            return res.status(409).json({ error: 'This memo is already owned by another project' });
+        }
         if (err.code === '23505') {
             return res.status(409).json({ error: 'This exact memo has already been ingested (duplicate content detected).' });
         }
@@ -274,7 +324,8 @@ router.post('/document', upload.array('files', 10), async (req, res) => {
     const results = [];
 
     try {
-        const sourceId = await ensureInternalSource(pgClient);
+        const { organizationId, projectId } = req.projectContext;
+        const sourceId = await ensureInternalSource(pgClient, organizationId, projectId);
 
         for (const file of req.files) {
             let rawText = '';
@@ -289,11 +340,13 @@ router.post('/document', upload.array('files', 10), async (req, res) => {
                 }
 
                 const contentHash = crypto.createHash('sha256').update(rawText).digest('hex').substring(0, 12);
-                const pseudoUrl = `internal://document/${contentHash}`;
+                const pseudoUrl = `internal://document/org/${organizationId}/project/${projectId}/${contentHash}`;
                 const title = req.body[`title_${file.originalname}`] || file.originalname.replace(/\.[^/.]+$/, '');
 
                 const metadata = {
                     injected_by: req.user.email,
+                    organization_id: organizationId,
+                    project_id: projectId,
                     original_filename: file.originalname,
                     mime_type: file.mimetype,
                     file_size_bytes: file.size,
@@ -306,6 +359,8 @@ router.post('/document', upload.array('files', 10), async (req, res) => {
                     pseudoUrl,
                     title,
                     rawText: rawText.trim(),
+                    organizationId,
+                    projectId,
                     metadata,
                 });
 
@@ -361,8 +416,8 @@ router.get('/queue', async (req, res) => {
     const pgClient = await req.app.locals.pgPool.connect();
     try {
         // Base query — only show items from the internal source
-        let whereClause = `WHERE s.url = $1`;
-        const params = [INTERNAL_SOURCE_URL];
+        let whereClause = `WHERE u.organization_id = $1 AND u.project_id = $2`;
+        const params = [req.projectContext.organizationId, req.projectContext.projectId];
 
         if (status) {
             params.push(status);
@@ -395,9 +450,9 @@ router.get('/queue', async (req, res) => {
             `SELECT u.id, u.url, u.status, u.ingested_at, u.metadata
              FROM raw_urls u
              JOIN sources s ON u.source_id = s.id
-             WHERE s.url = $1 AND u.status = 'PENDING_SCRAPE'
+             WHERE u.organization_id = $1 AND u.project_id = $2 AND u.status = 'PENDING_SCRAPE'
              ORDER BY u.ingested_at DESC`,
-            [INTERNAL_SOURCE_URL]
+            [req.projectContext.organizationId, req.projectContext.projectId]
         );
 
         res.json({
@@ -434,10 +489,13 @@ router.delete('/:type/:id', async (req, res) => {
         if (type === 'article') {
             // Only allow deletion if still pending (don't disrupt processed items)
             const result = await pgClient.query(
-                `DELETE FROM raw_articles
-                 WHERE id = $1 AND status IN ('PENDING_EXTRACTION', 'PENDING_CLASSIFICATION')
+                `DELETE FROM raw_articles a
+                 USING raw_urls u
+                 WHERE a.id = $1 AND a.url_id = u.id
+                   AND a.status IN ('PENDING_EXTRACTION', 'PENDING_CLASSIFICATION')
+                   AND u.organization_id = $2 AND u.project_id = $3
                  RETURNING id`,
-                [id]
+                [id, req.projectContext.organizationId, req.projectContext.projectId]
             );
             if (result.rowCount === 0) {
                 return res.status(404).json({ error: 'Article not found or already processing. Cannot delete.' });
@@ -446,8 +504,9 @@ router.delete('/:type/:id', async (req, res) => {
             const result = await pgClient.query(
                 `DELETE FROM raw_urls
                  WHERE id = $1 AND status = 'PENDING_SCRAPE'
+                   AND organization_id = $2 AND project_id = $3
                  RETURNING id, url`,
-                [id]
+                [id, req.projectContext.organizationId, req.projectContext.projectId]
             );
             if (result.rowCount === 0) {
                 return res.status(404).json({ error: 'URL not found or already scraped. Cannot delete.' });

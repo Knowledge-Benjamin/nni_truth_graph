@@ -1,10 +1,16 @@
 export const apiBase = `${import.meta.env.VITE_API_URL ?? ''}/api`;
 
+const getProjectHeaders = () => {
+    const projectId = window.localStorage.getItem('selectedProjectId');
+    return projectId ? { 'X-Project-Id': projectId } : {};
+};
+
 export const getFetchOptions = (extraHeaders = {}) => {
     return {
         credentials: 'include',
         headers: {
             'Content-Type': 'application/json',
+            ...getProjectHeaders(),
             ...extraHeaders
         }
     };
@@ -224,6 +230,7 @@ export const api = {
         }
         const r = await fetch(`${apiBase}/ingest/document`, {
             credentials: 'include', // No Content-Type header — let browser set multipart boundary
+            headers: getProjectHeaders(),
             method: 'POST',
             body: formData,
         });

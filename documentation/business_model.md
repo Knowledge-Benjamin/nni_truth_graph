@@ -10,7 +10,7 @@
 
 **NNI Truth Graph** is an autonomous, multi-agent epistemic knowledge graph system engineered to eliminate information entropy, detect deepfakes, and automate deep-dive Open Source Intelligence (OSINT) investigations. 
 
-Unlike legacy manual OSINT tools or expensive monolithic platforms, NNI Truth Graph runs an adaptive 10-stage pipeline orchestrator powered by a self-hosted Gemma 2/4 LLM inference engine, Sunbird AI African language translation/STT, a dedicated multimodal VisionInferenceServer, privacy-centric SearXNG search nodes, and 4-signal entity disambiguation. Claims are cryptographically verified via SHA-256 content hashing at scrape time and stored in Neo4j and PostgreSQL alongside real-time epistemic trust scores ($ES_{\text{final}}$).
+Unlike legacy manual OSINT tools or expensive monolithic platforms, NNI Truth Graph runs an adaptive 10-stage pipeline orchestrator powered by a combined self-hosted inference deployment, Sunbird AI African language translation/STT, privacy-centric SearXNG search nodes, and entity disambiguation. Captured source materials and claim provenance are stored alongside the graph; model outputs are triage signals, not source verification.
 
 This Business Model Canvas (BMC) reflects the **exact codebase implementation** (`ai_engine`, `license_manager.py`, `llm_router.py`, `epistemic_trust.py`, `build_appliance.py`, and multi-server microservices), defining the commercialization strategy, daily operations, **detailed revenue streams & financial projections**, and cost structures.
 
@@ -20,9 +20,9 @@ This Business Model Canvas (BMC) reflects the **exact codebase implementation** 
 
 | 8. Key Partnerships | 7. Key Daily Activities | 1. Value Propositions | 4. Customer Relationships | 2. Customer Segments |
 | :--- | :--- | :--- | :--- | :--- |
-| • Hugging Face Spaces & Self-Hosted Ollama Infrastructure<br>• Sunbird AI (African Language Translation & STT)<br>• SearXNG Open Search Network<br>• Open Corporates & Wayback Machine CDX<br>• Regional Defense & Government IT Integrators | • Scraper & Video Pipeline Maintenance (`2_scrape`, `2a_video_scrape`)<br>• Adaptive Celery Dispatcher & Back-Pressure Tuning (`worker.py`)<br>• 10,000-Entry Entity Cache Pre-Warming (`entity_disambiguator.py`)<br>• Cryptographic Telemetry & License Auditing (`license_manager.py`)<br>• Nuitka Appliance Compilation & Distribution (`build_appliance.py`) | • 10x Faster OSINT (Hours vs Weeks)<br>• Deepfake Detection & Synthetic Media Penalty ($ES = 0.0$ if $>0.85$)<br>• Sunbird AI Multilingual Support (Luganda, Swahili, Acholi, Ateso)<br>• Court-Ready SHA-256 Cryptographic Proof<br>• 75-90% Cost Reduction vs Manual OSINT | • White-Glove OVM & Docker Deployment<br>• 24/7 SLA & Adaptive Pipeline Monitoring<br>• Continuous Schema & Red-Teaming Prompt Updates<br>• Cryptographic Forensic Audit Support | • Corporate Intelligence & Fraud Agencies<br>• Top Law Firms & Commercial Litigators<br>• Defense, Military (UPDF, KDF) & FIUs<br>• Hedge Funds & Venture Capital Due Diligence<br>• Regional Investigative Journalists & NGOs |
+| • Hugging Face Spaces & Self-Hosted Ollama Infrastructure<br>• Sunbird AI (African Language Translation & STT)<br>• SearXNG Open Search Network<br>• Open Corporates & Wayback Machine CDX | • Newsroom claim monitoring and repeat-claim tracking<br>• Human review and source-provenance maintenance<br>• Correction and audit history | • Repeat-claim monitoring for newsroom investigations<br>• Separate, uncalibrated media-model triage signals; human review required<br>• Source capture and provenance | • Newsroom onboarding and review workflows<br>• Human corrections and source transparency | • Investigative newsrooms |
 | **6. Key Resources** | | | **3. Distribution Channels** | |
-| • Adaptive 10-Stage Pipeline Orchestrator<br>• Compiled Nuitka Native Executables (`build_appliance.py`)<br>• Self-Hosted Gemma 2/4 Inference Engine<br>• Multimodal VisionInferenceServer & Deepfake Classifier<br>• Sunbird AI Multilingual Translation Layer | | | • Consultative Enterprise Sales ("Request Demo")<br>• Compiled Nuitka OVM & Private Docker Bundles<br>• Offline Signed JWT License Key Management (`license_manager.py`)<br>• Defense Procurement & Regional Channel Partners | |
+| • Adaptive investigation pipeline<br>• Combined self-hosted LLM and media inference deployment (`all-inference/`)<br>• Sunbird AI multilingual processing<br>• Source capture and provenance | | | • Focused newsroom/investigator onboarding<br>• Hosted or private deployments, subject to validation | |
 | **9. Cost Structure** | | | **5. Revenue Streams** | |
 | • Serverless/Self-Hosted LLM Tokens (~$0.10/investigation)<br>• Cloud Routing & Logging Gateway ($50/mo)<br>• Sunbird AI & Search API Access ($150/mo or BYOK)<br>• CI/CD & Private Container Registries ($150/mo)<br>• Local DevOps & Support Engineering ($1,500/mo)<br>**Total OpEx:** **$22,920 / year** | | | • Base Platform Annual Licenses ($7,500 – $60,000/yr)<br>• Metered Investigation Compute Credits ($50 – $500/investigation)<br>• Air-Gapped BYOG Enterprise Licenses ($65,000 – $500,000/yr)<br>• Professional Services & Custom Graph Schemas<br>**Year 1 Gross Revenue:** **$422,500 USD** |
 
@@ -33,9 +33,7 @@ This Business Model Canvas (BMC) reflects the **exact codebase implementation** 
 NNI Truth Graph provides capabilities built directly into the codebase:
 
 *   **Adaptive 10-Stage Pipeline:** Automatically processes unstructured web text, news, RSS feeds, and video metadata across 10 discrete stages (`1_ingest` through `10_revalidation`), eliminating manual analyst work.
-*   **Deepfake & Synthetic Media Protection:** Integrated `VisionInferenceServer` computes `media_synthetic_prob`. Under `epistemic_trust.py`:
-    *   If `media_synthetic_prob > 0.85`, a **Nuclear Epsilon Strike** sets $ES = 0.0$ (complete claim rejection).
-    *   If `media_synthetic_prob < 0.10`, the claim receives a **Photographic Proof Bonus** ($+0.25$).
+*   **Media model triage:** The combined `all-inference/` deployment returns separate, uncalibrated image-generation and face-manipulation model scores. They are not probabilities, authenticity findings, or claim-routing evidence; failures are reported as unavailable and consequential judgments require human review.
 *   **African Dialect & Multilingual Processing:** Integrated `SunbirdClient` (`sunbird_api.py`) automatically translates local African languages (Luganda, Runyankole, Acholi, Ateso, Swahili) into English and performs Speech-to-Text (STT) on audio/video content ingested by `2a_video_scrape.py`.
 *   **4-Signal Entity Resolution:** Eliminates duplicate graph nodes via `entity_disambiguator.py`:
     1.  10,000-entry pre-warmed LRU cache.
@@ -241,9 +239,9 @@ To protect high-margin Western enterprise sales while maintaining accessible Afr
 │    ├── `3_classification.py`  └── `8_graph_mutation.py`                                   │
 │    └── `4_extraction.py`                                                                    │
 ├─────────────────────────────────────────────────────────────────────────────────────────────┤
-│ 3. Specialized Auxiliary Microservices                                                      │
-│    ├── `InferenceServer/`: Self-hosted FastAPI / vLLM LLM serving engine                    │
-│    ├── `VisionInferenceServer/`: Deepfake classification & multimodal visual OCR            │
+│ 3. Inference and supporting services                                                       │
+│    ├── `all-inference/`: Combined LLM, SigLIP, and media-classifier deployment              │
+│    ├── `InferenceServer/`: Legacy text-embedding service                                    │
 │    ├── `SearchServer/`: Self-hosted privacy-focused SearXNG instance                        │
 │    ├── `cc_proxy/`: Common Crawl CDX index historical retrieval proxy                       │
 │    ├── `server/`: Node.js Express backend & transactional outbox worker                     │
@@ -336,8 +334,8 @@ Because LLM inference runs on self-hosted Ollama/vLLM instances or pay-per-token
 [ Web & Video Data Sources ] ──► [ Sunbird AI Translation ] ──► [ Playwright & yt-dlp Scrapers ]
                                                                              │
                                                                              ▼
-[ VisionInferenceServer ] ──────► [ Epistemic Trust Scorer ] ◄─── [ Self-Hosted Gemma 2/4 LLM ]
- (Deepfake Penalty: ES=0.0)      (Alpha, Beta, Gamma, Decay)    (Ollama / HF Spaces Engine)
+[ Combined Media API ] ─────────► [ Human Review / Case Context ] ◄── [ Self-Hosted Gemma 2/4 LLM ]
+ (Uncalibrated model signals)    (Not source verification)          (Ollama / HF Spaces Engine)
                                               │
                                               ▼
                                  [ 4-Signal Entity Resolver ]

@@ -19,7 +19,7 @@ class FakeCursor:
         self.connection.executed.append((query, params))
 
     def fetchone(self):
-        if "SELECT id, entity_name, lead_type" in self.query:
+        if "SELECT l.id, l.entity_name, l.lead_type" in self.query:
             return {
                 "id": 563,
                 "entity_name": "Jose Chameleone",
@@ -27,6 +27,8 @@ class FakeCursor:
                 "priority": 100,
                 "context": "",
                 "search_attempts": self.connection.attempt_number - 1,
+                "organization_id": 4,
+                "project_id": 9,
             }
         if "INSERT INTO investigation_searches" in self.query:
             return (701,)

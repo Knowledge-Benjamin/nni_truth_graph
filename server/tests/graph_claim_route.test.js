@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-only-jwt-secret-not-for-production-123456';
 const graphRouter = require('../routes/graph');
 
 test('claim detail has one rich handler with the legacy entity and evidence fields', async () => {
@@ -98,6 +99,7 @@ test('claim detail has one rich handler with the legacy entity and evidence fiel
   };
   const req = {
     params: { id: 'claim-1' },
+    user: { role: 'admin' },
     app: {
       locals: {
         neo4j: { session: () => session },
@@ -151,6 +153,7 @@ test('captured source endpoint returns the stored text with its version metadata
   const queryCalls = [];
   const req = {
     params: { id: '17' },
+    user: { role: 'admin' },
     app: {
       locals: {
         pgPool: {
@@ -193,7 +196,7 @@ test('captured source endpoint returns the stored text with its version metadata
       return this;
     },
   };
-  const handler = route.route.stack.find(layer => layer.method === 'get').handle;
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
 
   await handler(req, res);
 
@@ -209,6 +212,7 @@ test('captured source endpoint can return the original transcript separately fro
   const req = {
     params: { id: '17' },
     query: { transcript: 'source' },
+    user: { role: 'admin' },
     app: {
       locals: {
         pgPool: {
@@ -250,12 +254,242 @@ test('captured source endpoint can return the original transcript separately fro
       return this;
     },
   };
-  const handler = route.route.stack.find(layer => layer.method === 'get').handle;
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
 
   await handler(req, res);
 
   assert.equal(res.body, 'They asked me to pay the fee in Luganda.');
   assert.equal(res.headers['X-Document-Text-Origin'], 'SPEECH_TO_TEXT');
+});
+
+test('project graph search reads only committed project and public source rows', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/search' && layer.route.methods.get
+  );
+  const calls = [];
+  const req = {
+    query: { q: 'Horizon', type: 'claim' },
+    user: { role: 'user' },
+    projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    app: {
+      locals: {
+        pgPool: {
+          async query(query, params) {
+            calls.push({ query, params });
+            return { rows: [{
+              id: 91,
+              subject: 'Horizon Grant',
+              predicate: 'CHARGES',
+              object_entity: 'Processing Fee',
+              epistemic_score: 0.41,
+              lifecycle: 'ACTIVE',
+            }] };
+          },
+        },
+      },
+    },
+  };
+  const res = {
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+  await handler(req, res);
+
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].query, /ru\.project_id = \$1/);
+  assert.match(calls[0].query, /ru\.url NOT LIKE 'internal:\/\/%'/);
+  assert.match(calls[0].query, /ec\.status = 'GRAPH_COMMITTED'/);
+  assert.deepEqual(calls[0].params, [23, 4, '%Horizon%', 20]);
+  assert.equal(res.body.claims[0].id, '91');
+});
+
+test('project entity details scope claim rows and return the full visible mention count', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/entity/:name' && layer.route.methods.get
+  );
+  const calls = [];
+  const req = {
+    params: { name: 'Horizon Grant' },
+    user: { role: 'user' },
+    projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    app: {
+      locals: {
+        pgPool: {
+          async query(query, params) {
+            calls.push({ query, params });
+            if (calls.length === 1) {
+              return { rows: [{
+                id: 91,
+                subject: 'Horizon Grant',
+                predicate: 'CHARGES',
+                object_entity: 'Processing Fee',
+                lifecycle: 'ACTIVE',
+                epistemic_score: 0.41,
+              }] };
+            }
+            return { rows: [{ mentions: '8' }] };
+          },
+        },
+      },
+    },
+  };
+  const res = {
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+  await handler(req, res);
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].params, [23, 4, 'Horizon Grant', 200]);
+  assert.deepEqual(calls[1].params, [23, 4, 'Horizon Grant']);
+  assert.equal(res.body.mentions, 8);
+});
+
+test('project neighborhood builds claim and evidence nodes without querying the global graph', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/graph/neighborhood/:name' && layer.route.methods.get
+  );
+  const req = {
+    params: { name: 'Horizon Grant' },
+    query: { show_all: 'true', limit: '60', scope: 'internal' },
+    user: { role: 'user' },
+    projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    app: {
+      locals: {
+        pgPool: {
+          async query(query, params) {
+            if (params.length === 5) {
+              assert.match(query, /ru\.project_id = \$1/);
+              assert.match(query, /ec\.status = 'GRAPH_COMMITTED'/);
+              assert.deepEqual(params, [23, 4, 'Horizon Grant', true, 60]);
+              return { rows: [{
+                id: 91,
+                subject: 'Horizon Grant',
+                predicate: 'CHARGES',
+                object_entity: 'Processing Fee',
+                lifecycle: 'ACTIVE',
+                epistemic_score: 0.41,
+                extraction_confidence: 0.8,
+                quote_context: 'The application asks for a processing fee.',
+                article_title: 'Application details',
+                source_url: 'https://example.test/grant',
+                source_name: 'Example',
+              }] };
+            }
+            assert.deepEqual(params, [23, 4, ['Horizon Grant', 'Processing Fee']]);
+            return { rows: [{ name: 'Horizon Grant', mentions: '4' }, { name: 'Processing Fee', mentions: '2' }] };
+          },
+        },
+      },
+    },
+  };
+  const res = {
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+  await handler(req, res);
+
+  assert.equal(res.body.focal, 'Horizon Grant');
+  assert.ok(res.body.nodes.some(node => node.id === 'c:91'));
+  assert.ok(res.body.nodes.some(node => node.id === 'ev:91'));
+  assert.ok(res.body.edges.some(edge => edge.type === 'SUPPORTED_BY'));
+});
+
+test('project claim detail returns source provenance without opening a global Neo4j session', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/claim/:id' && layer.route.methods.get
+  );
+  const calls = [];
+  const req = {
+    params: { id: '91' },
+    user: { role: 'user' },
+    projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    app: {
+      locals: {
+        pgPool: {
+          async query(query, params) {
+            calls.push({ query, params });
+            if (calls.length === 1) {
+              return { rows: [{
+                id: 91,
+                subject: 'Horizon Grant',
+                predicate: 'CHARGES',
+                object_entity: 'Processing Fee',
+                lifecycle: 'ACTIVE',
+                status: 'GRAPH_COMMITTED',
+                quote_context: 'The application asks for a processing fee.',
+                ai_metadata: { source_passage_origin: 'SOURCE_DOCUMENT' },
+                extraction_confidence: 0.8,
+                article_title: 'Application details',
+                source_url: 'https://example.test/grant',
+                source_name: 'Example',
+                author: 'A. Writer',
+                publish_date: '2025-12-01',
+                captured_at: '2025-12-02',
+                ingested_at: '2025-12-02',
+                content_sha256: 'digest',
+                archive_url: 'https://archive.test/grant',
+              }] };
+            }
+            return { rows: [{
+              passage_is_exact: true,
+              passage_start: 18,
+              related_passages: [{ passage: 'A corroborating passage.' }],
+              assessment_history: [],
+              human_reviews: [{ decision: 'APPROVE' }],
+            }] };
+          },
+        },
+      },
+    },
+  };
+  const res = {
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+  await handler(req, res);
+
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].query, /ru\.project_id = \$1/);
+  assert.match(calls[1].query, /matchedClaimId/);
+  assert.deepEqual(calls[0].params, [23, 4, '91']);
+  assert.equal(res.body.audit.sourceDocument.author, 'A. Writer');
+  assert.equal(res.body.audit.sourcePassage.exactMatch, true);
+  assert.equal(res.body.audit.sourcePassage.start, 18);
+  assert.equal(res.body.audit.relatedPassages.length, 1);
+  assert.equal(res.body.audit.humanReview.events[0].decision, 'APPROVE');
 });
 
 test('captured source-file endpoint rejects a snapshot path outside its filename contract', async () => {
@@ -265,6 +499,7 @@ test('captured source-file endpoint rejects a snapshot path outside its filename
   assert.ok(route);
   const req = {
     params: { id: '17' },
+    user: { role: 'admin' },
     app: {
       locals: {
         pgPool: {

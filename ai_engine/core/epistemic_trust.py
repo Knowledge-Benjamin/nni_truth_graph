@@ -37,11 +37,9 @@ class EpistemicTrustScorer:
 
     @staticmethod
     def _tier(value: Any) -> int:
-        try:
-            tier = int(value)
-        except (TypeError, ValueError):
-            return 3
-        return tier if tier in (1, 2, 3) else 3
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (1, 2, 3):
+            raise ValueError("source_tier must be 1, 2, or 3")
+        return value
 
     def source_tier_for_reliability(self, reliability: Optional[float]) -> int:
         if reliability is None:
@@ -53,7 +51,7 @@ class EpistemicTrustScorer:
             return 2
         return 3
 
-    def calculate_epistemic_score(
+    def calculate_evidence_routing_score(
         self,
         extraction_confidence: Optional[float],
         source_tier: int,
@@ -62,15 +60,8 @@ class EpistemicTrustScorer:
         days_since_extracted: int = 0,
         historical_source_reliability: Optional[float] = None,
         corroboration_records: Optional[list[dict]] = None,
-        media_synthetic_prob: Optional[float] = None,
     ) -> float:
-        """Return evidence confidence in [0, 1]; absent confidence is neutral (0.5).
-
-        ``media_synthetic_prob`` is retained for existing callers but deliberately
-        excluded: media authenticity is a separate provenance signal, not a score
-        for factual claims in an article.
-        """
-        del media_synthetic_prob
+        """Return an uncalibrated evidence/routing heuristic in [0, 1]."""
 
         alpha_ext = 0.5 if extraction_confidence is None else self._unit_interval(
             extraction_confidence, "extraction_confidence"
@@ -177,9 +168,30 @@ class EpistemicTrustScorer:
             min(1.0, base_score + corroboration_bonus - contradiction_penalty - decay),
         )
 
+    def calculate_epistemic_score(
+        self,
+        extraction_confidence: Optional[float],
+        source_tier: int,
+        support_count: int = 0,
+        contradiction_weights: Optional[list[float]] = None,
+        days_since_extracted: int = 0,
+        historical_source_reliability: Optional[float] = None,
+        corroboration_records: Optional[list[dict]] = None,
+        media_synthetic_prob: Optional[float] = None,
+    ) -> float:
+        """Compatibility alias for the uncalibrated evidence/routing heuristic."""
+        del media_synthetic_prob
+        return self.calculate_evidence_routing_score(
+            extraction_confidence=extraction_confidence,
+            source_tier=source_tier,
+            support_count=support_count,
+            contradiction_weights=contradiction_weights,
+            days_since_extracted=days_since_extracted,
+            historical_source_reliability=historical_source_reliability,
+            corroboration_records=corroboration_records,
+        )
+
     def determine_routing(self, epistemic_score: float) -> str:
-        """Only strong evidence is auto-approved; weak evidence remains uncertain."""
-        score = self._unit_interval(epistemic_score, "epistemic_score")
-        if score >= 0.85:
-            return "AUTO_APPROVE"
+        """Keep routing human-reviewed until held-out evaluation gates are met."""
+        self._unit_interval(epistemic_score, "evidence_routing_score")
         return "HUMAN_REVIEW"

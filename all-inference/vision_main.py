@@ -38,14 +38,18 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, Field
 from transformers import AutoProcessor, AutoModel, AutoImageProcessor, AutoModelForImageClassification
 
+from classifier_results import find_class_index, status_for_scores
+
 # Model configuration
 SIGLIP_MODEL = "google/siglip-base-patch16-224"
 SYNTH_MODEL = "umm-maybe/AI-image-detector"
 DF_MODEL = "dima806/deepfake_vs_real_image_detection"
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-API_KEY = os.getenv("VISION_API_KEY", "default-key-change-in-production")
-VERSION = "2.0.0-ENTERPRISE"
+API_KEY = os.getenv("VISION_API_KEY", "").strip()
+if not API_KEY:
+    raise RuntimeError("VISION_API_KEY must be configured before starting the media inference API.")
+VERSION = "3.0.0"
 
 # Global model instances
 models = {}
@@ -58,7 +62,18 @@ class VisionEmbedRequest(BaseModel):
 class VisionEmbedResponse(BaseModel):
     embeddings: List[List[float]] = Field(..., description="768-dimensional sequence mapped vectors.")
     phashes: Optional[List[str]] = Field(default=None, description="Perceptual hashes corresponding to the target media.")
-    synthetic_prob: Optional[List[float]] = Field(default=None, description="The unified Deepfake/AI-generator confidence float [0.0 - 1.0].")
+    synthetic_prob: Optional[List[Optional[float]]] = Field(
+        default=None,
+        description="Deprecated compatibility field. Uncalibrated classifier outputs are never combined into a probability.",
+    )
+    classifier_scores: Optional[List[Optional[dict]]] = Field(
+        default=None,
+        description="Separate uncalibrated model scores and model identifiers for each media item.",
+    )
+    classifier_status: Optional[List[str]] = Field(
+        default=None,
+        description="Per-item classifier status: available, partial, or unavailable.",
+    )
     debug: Optional[str] = Field(default=None, description="Exception bridge.")
 
 def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)):
@@ -242,96 +257,72 @@ def _process_media_payloads(urls: List[str], b64s: List[str]) -> List[List[Image
 
     return media_arrays
 
-def _calculate_synthetic_probability(images: List[Image.Image]) -> tuple[float, Optional[str]]:
-    """
-    Executes the Dual-ViT model array across a temporal sequence of frames.
-    Averages probabilities per-frame to normalize motion blur noise, then aggregates the
-    maximum synthetic hit.
-    """
+def _find_class_index(id2label, candidates: tuple[str, ...]) -> Optional[int]:
+    return find_class_index(id2label, candidates)
+
+
+def _score_classifier(images, model_key, processor_key, model_name, label_candidates):
+    classifier = models[model_key]
+    processor = models[processor_key]
+    id2label = classifier.config.id2label
+    class_index = _find_class_index(id2label, label_candidates)
+    if class_index is None:
+        raise ValueError(f"No supported target class found in labels for {model_name}")
+
+    scores = []
+    with torch.no_grad():
+        for image in images:
+            inputs = processor(images=image, return_tensors="pt")
+            inputs = {key: value.to(DEVICE) for key, value in inputs.items()}
+            logits = classifier(**inputs).logits
+            scores.append(torch.nn.functional.softmax(logits, dim=-1)[0][class_index].item())
+
+    if not scores:
+        raise ValueError(f"No frames available for {model_name}")
+    return {
+        "model": model_name,
+        "classLabel": str(id2label[str(class_index)] if str(class_index) in id2label else id2label[class_index]),
+        "score": round(sum(scores) / len(scores), 4),
+    }
+
+
+def _calculate_classifier_scores(images):
     if not images:
-        logger.warning("_calculate_synthetic_probability called with empty images list.")
-        return 0.0, "Empty images array"
+        return None, "unavailable", "No media frames available for classifier inference"
 
-    try:
-        synth_outputs = []
-        df_outputs = []
+    results = {}
+    errors = []
+    classifiers = (
+        ("imageGeneration", "synth", "synth_proc", SYNTH_MODEL, ("artificial", "synthetic", "ai-generated", "ai generated", "fake")),
+        ("faceManipulation", "df", "df_proc", DF_MODEL, ("fake", "forgery", "manipulated", "deepfake")),
+    )
+    for name, model_key, processor_key, model_name, label_candidates in classifiers:
+        try:
+            results[name] = _score_classifier(
+                images, model_key, processor_key, model_name, label_candidates
+            )
+        except Exception as error:
+            logger.exception("Classifier %s failed", model_name)
+            results[name] = {
+                "model": model_name,
+                "classLabel": None,
+                "score": None,
+            }
+            errors.append(f"{model_name}: {error}")
 
-        # Log the actual label maps so Cloud Run logs expose any label-key mismatches
-        synth_id2label = models['synth'].config.id2label
-        df_id2label = models['df'].config.id2label
-        logger.info(f"[DIAG] synth id2label: {synth_id2label}")
-        logger.info(f"[DIAG] df   id2label: {df_id2label}")
-
-        # Find the index corresponding to the AI/synthetic class
-        artificial_idx = None
-        for k, v in synth_id2label.items():
-            if 'artificial' in str(v).lower() or 'fake' in str(v).lower() or 'ai' in str(v).lower():
-                artificial_idx = int(k)
-                break
-        if artificial_idx is None:
-            # Fallback: pick whichever single label is NOT 'real' or 'human'
-            for k, v in synth_id2label.items():
-                if 'real' not in str(v).lower() and 'human' not in str(v).lower():
-                    artificial_idx = int(k)
-                    break
-        if artificial_idx is None:
-            artificial_idx = 1  # last-resort index
-        logger.info(f"[DIAG] artificial_idx resolved to {artificial_idx} = {synth_id2label.get(artificial_idx)}")
-
-        # Find the index corresponding to the Fake class
-        fake_idx = None
-        for k, v in df_id2label.items():
-            if 'fake' in str(v).lower() or 'forgery' in str(v).lower() or 'artificial' in str(v).lower():
-                fake_idx = int(k)
-                break
-        if fake_idx is None:
-            for k, v in df_id2label.items():
-                if 'real' not in str(v).lower() and 'human' not in str(v).lower():
-                    fake_idx = int(k)
-                    break
-        if fake_idx is None:
-            fake_idx = 1
-        logger.info(f"[DIAG] fake_idx resolved to {fake_idx} = {df_id2label.get(fake_idx)}")
-
-        with torch.no_grad():
-            for img in images:
-                # 1. Evaluate Synthetic Origins
-                raw_synth_inputs = models['synth_proc'](images=img, return_tensors="pt")
-                synth_inputs = {k: v.to(DEVICE) for k, v in raw_synth_inputs.items()}
-                s_logits = models['synth'](**synth_inputs).logits
-                s_probs = torch.nn.functional.softmax(s_logits, dim=-1)
-                logger.info(f"[DIAG] synth full probs: {s_probs[0].tolist()}")
-
-                # 2. Evaluate Face Forgeries
-                raw_df_inputs = models['df_proc'](images=img, return_tensors="pt")
-                df_inputs = {k: v.to(DEVICE) for k, v in raw_df_inputs.items()}
-                d_logits = models['df'](**df_inputs).logits
-                d_probs = torch.nn.functional.softmax(d_logits, dim=-1)
-                logger.info(f"[DIAG] df   full probs: {d_probs[0].tolist()}")
-
-                synth_outputs.append(s_probs[0][artificial_idx].item())
-                df_outputs.append(d_probs[0][fake_idx].item())
-
-        avg_synth = sum(synth_outputs) / len(synth_outputs)
-        avg_df = sum(df_outputs) / len(df_outputs)
-        final = max(avg_synth, avg_df)
-        
-        diag_logs = f"synth_id2label: {synth_id2label} | df_id2label: {df_id2label} | artificial_idx: {artificial_idx} | fake_idx: {fake_idx} | avg_synth: {avg_synth:.4f} | avg_df: {avg_df:.4f}"
-        logger.info(f"[DIAG] {diag_logs}")
-        
-        return final, diag_logs
-
-    except Exception as e:
-        import traceback
-        err_msg = traceback.format_exc()
-        logger.error(f"Classifier Array Panicked: {e}\n{err_msg}")
-        return 0.0, err_msg
+    status_value = status_for_scores(result["score"] for result in results.values())
+    return results, status_value, "; ".join(errors) or None
 
 
-def _embed_matrix(media_arrays: List[List[Image.Image]]) -> tuple[List[List[float]], List[str], List[float], Optional[str]]:
+def _embed_matrix(media_arrays: List[List[Image.Image]]) -> tuple[
+    List[List[float]], List[str], List[Optional[float]],
+    List[Optional[dict]], List[str], Optional[str]
+]:
     master_vectors = []
     master_phashes = []
     master_synth_probs = []
+    master_classifier_scores = []
+    master_classifier_status = []
     master_debug = None
 
     if startup_error:
@@ -343,9 +334,11 @@ def _embed_matrix(media_arrays: List[List[Image.Image]]) -> tuple[List[List[floa
             center_frame = frame_group[len(frame_group) // 2]
             master_phashes.append(str(imagehash.phash(center_frame)))
 
-            # 2. Synthetic Probability — trace exceptions dynamically
-            synth_score, dbg = _calculate_synthetic_probability(frame_group)
-            master_synth_probs.append(round(float(synth_score), 4))
+            # Keep the legacy probability slot null; model scores are separate and uncalibrated.
+            master_synth_probs.append(None)
+            scores, classifier_status, dbg = _calculate_classifier_scores(frame_group)
+            master_classifier_scores.append(scores)
+            master_classifier_status.append(classifier_status)
             if dbg:
                 master_debug = f"{master_debug}\n---\n{dbg}" if master_debug else dbg
 
@@ -360,7 +353,14 @@ def _embed_matrix(media_arrays: List[List[Image.Image]]) -> tuple[List[List[floa
             avg_vector = avg_vector / avg_vector.norm(dim=-1, keepdim=True)
             master_vectors.append(avg_vector[0].cpu().tolist())
 
-        return master_vectors, master_phashes, master_synth_probs, master_debug
+        return (
+            master_vectors,
+            master_phashes,
+            master_synth_probs,
+            master_classifier_scores,
+            master_classifier_status,
+            master_debug,
+        )
 
     except Exception as e:
         import traceback
@@ -396,9 +396,23 @@ async def embed_media(request: VisionEmbedRequest, _: str = Depends(verify_api_k
         media_arrays = await asyncio.to_thread(_process_media_payloads, request.image_urls, request.image_base64)
         
         # Complex Matrix GPU/CPU Algebra execution
-        vectors, phashes, synthetics, dbg_msg = await asyncio.to_thread(_embed_matrix, media_arrays)
+        (
+            vectors,
+            phashes,
+            legacy_synthetic_probabilities,
+            classifier_scores,
+            classifier_status,
+            dbg_msg,
+        ) = await asyncio.to_thread(_embed_matrix, media_arrays)
         
-        return VisionEmbedResponse(embeddings=vectors, phashes=phashes, synthetic_prob=synthetics, debug=dbg_msg)
+        return VisionEmbedResponse(
+            embeddings=vectors,
+            phashes=phashes,
+            synthetic_prob=legacy_synthetic_probabilities,
+            classifier_scores=classifier_scores,
+            classifier_status=classifier_status,
+            debug=dbg_msg,
+        )
         
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))

@@ -22,18 +22,35 @@ const neo4j = require('neo4j-driver');
 const { Pool } = require('pg');
 const cookieParser = require('cookie-parser');
 const helmet = require('helmet');
-const authModule = require('./routes/auth');
-const graphRoutes = require('./routes/graph');
 const fs = require('fs');
 const path = require('path');
-
-const MIGRATION_ADVISORY_LOCK_KEY = 1234567890;
 if (process.env.NODE_ENV !== 'production') {
     dotenv.config({ path: path.join(__dirname, '../ai_engine/.env') });
 }
+const authModule = require('./routes/auth');
+const graphRoutes = require('./routes/graph');
+
+const MIGRATION_ADVISORY_LOCK_KEY = 1234567890;
 
 const app = express();
 const PORT = process.env.PORT || 4000;
+const configuredOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(origin => origin.trim())
+    .filter(Boolean);
+const allowedOrigins = new Set(configuredOrigins.length
+    ? configuredOrigins
+    : process.env.NODE_ENV === 'production'
+        ? []
+        : [
+            'http://localhost:5173',
+            'http://127.0.0.1:5173',
+            'http://localhost:3000',
+            'http://localhost:5000',
+        ]);
+if (process.env.NODE_ENV === 'production' && allowedOrigins.size === 0) {
+    throw new Error('ALLOWED_ORIGINS must contain at least one trusted frontend origin in production');
+}
 
 // ─── Middleware ──────────────────────────────────────────────────────────────
 app.use(helmet({
@@ -52,17 +69,22 @@ app.use(helmet({
     crossOriginResourcePolicy: { policy: "cross-origin" }
 }));
 app.use(cors({
-    origin: [
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-        'http://localhost:3000',
-        'http://localhost:5000',
-        'https://truth-graph-frontend-umg3.onrender.com'
-    ],
+    origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
     credentials: true
 }));
 app.use(express.json({ limit: '10mb' })); // Increased for Base64 image uploads
 app.use(cookieParser());
+app.use((req, res, next) => {
+    const origin = req.get('origin');
+    const unsafeMethod = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    if (origin && allowedOrigins.size > 0 && !allowedOrigins.has(origin)) {
+        return res.status(403).json({ error: 'Request origin is not allowed' });
+    }
+    if (unsafeMethod && req.cookies?.token && (!origin || !allowedOrigins.has(origin))) {
+        return res.status(403).json({ error: 'Cookie-authenticated requests require a trusted origin' });
+    }
+    return next();
+});
 
 // ─── Database Connections ────────────────────────────────────────────────────
 const neo4jDriver = neo4j.driver(
@@ -126,7 +148,7 @@ async function runMigrations() {
                 CREATE TABLE IF NOT EXISTS raw_urls (
                     id SERIAL PRIMARY KEY,
                     source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE,
-                    url TEXT UNIQUE NOT NULL,
+                    url TEXT NOT NULL,
                     metadata JSONB,
                     status TEXT DEFAULT 'PENDING_SCRAPE',
                     ingested_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -235,6 +257,7 @@ async function runMigrations() {
                     email TEXT UNIQUE NOT NULL,
                     password_hash TEXT NOT NULL,
                     role VARCHAR(50) DEFAULT 'reviewer',
+                    is_active BOOLEAN NOT NULL DEFAULT TRUE,
                     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
             `);
@@ -275,7 +298,7 @@ async function runMigrations() {
             CREATE TABLE IF NOT EXISTS raw_urls (
                 id SERIAL PRIMARY KEY,
                 source_id INTEGER REFERENCES sources(id) ON DELETE CASCADE,
-                url TEXT UNIQUE NOT NULL,
+                url TEXT NOT NULL,
                 metadata JSONB,
                 status TEXT DEFAULT 'PENDING_SCRAPE',
                 ingested_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
@@ -325,6 +348,8 @@ async function runMigrations() {
         `);
 
         await client.query(`
+            ALTER TABLE auth_users
+                ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
             CREATE TABLE IF NOT EXISTS api_keys (
                 id SERIAL PRIMARY KEY,
                 user_id INTEGER REFERENCES auth_users(id) ON DELETE CASCADE,
@@ -334,6 +359,146 @@ async function runMigrations() {
                 active BOOLEAN DEFAULT TRUE,
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
             );
+        `);
+
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS organizations (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_by_user_id INTEGER REFERENCES auth_users(id),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS projects (
+                id SERIAL PRIMARY KEY,
+                organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                created_by_user_id INTEGER REFERENCES auth_users(id),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (id, organization_id),
+                UNIQUE (organization_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS organization_memberships (
+                organization_id INTEGER NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+                role VARCHAR(16) NOT NULL CHECK (role IN ('owner', 'admin')),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (organization_id, user_id)
+            );
+            CREATE TABLE IF NOT EXISTS project_memberships (
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+                role VARCHAR(16) NOT NULL CHECK (role IN ('analyst', 'viewer')),
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (project_id, user_id)
+            );
+            ALTER TABLE auth_invites
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER,
+                ADD COLUMN IF NOT EXISTS project_role VARCHAR(16) NOT NULL DEFAULT 'analyst'
+                    CHECK (project_role IN ('analyst', 'viewer'));
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'auth_invites_scope_pair_check'
+                      AND conrelid = 'auth_invites'::regclass
+                ) THEN
+                    ALTER TABLE auth_invites
+                        ADD CONSTRAINT auth_invites_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'auth_invites_project_scope_fk'
+                      AND conrelid = 'auth_invites'::regclass
+                ) THEN
+                    ALTER TABLE auth_invites
+                        ADD CONSTRAINT auth_invites_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            ALTER TABLE raw_urls
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER;
+            ALTER TABLE raw_urls DROP CONSTRAINT IF EXISTS raw_urls_url_key;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'raw_urls_scope_pair_check'
+                      AND conrelid = 'raw_urls'::regclass
+                ) THEN
+                    ALTER TABLE raw_urls
+                        ADD CONSTRAINT raw_urls_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            UPDATE raw_urls
+            SET status = 'QUARANTINED'
+            WHERE project_id IS NULL
+              AND (
+                  url LIKE 'internal://%'
+                  OR metadata->>'source' = 'internal_url_submission'
+                  OR metadata->>'origin' = 'internal_url_submission'
+                  OR source_id IN (SELECT id FROM sources WHERE category = 'Internal')
+              );
+            UPDATE raw_articles ra
+            SET status = 'QUARANTINED'
+            FROM raw_urls ru
+            WHERE ra.url_id = ru.id AND ru.status = 'QUARANTINED';
+            UPDATE extracted_claims ec
+            SET status = 'QUARANTINED'
+            FROM raw_articles ra
+            WHERE ec.article_id = ra.id AND ra.status = 'QUARANTINED';
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'raw_urls_project_scope_fk'
+                      AND conrelid = 'raw_urls'::regclass
+                ) THEN
+                    ALTER TABLE raw_urls
+                        ADD CONSTRAINT raw_urls_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            ALTER TABLE api_keys
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'api_keys_scope_pair_check'
+                      AND conrelid = 'api_keys'::regclass
+                ) THEN
+                    ALTER TABLE api_keys
+                        ADD CONSTRAINT api_keys_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'api_keys_project_scope_fk'
+                      AND conrelid = 'api_keys'::regclass
+                ) THEN
+                    ALTER TABLE api_keys
+                        ADD CONSTRAINT api_keys_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            CREATE INDEX IF NOT EXISTS idx_raw_urls_project_scope
+                ON raw_urls (organization_id, project_id, status);
+            CREATE UNIQUE INDEX IF NOT EXISTS raw_urls_public_url_unique
+                ON raw_urls (url) WHERE project_id IS NULL;
+            CREATE UNIQUE INDEX IF NOT EXISTS raw_urls_project_url_unique
+                ON raw_urls (url, project_id) WHERE project_id IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS idx_project_memberships_user
+                ON project_memberships (user_id, project_id);
+            CREATE INDEX IF NOT EXISTS idx_auth_invites_project
+                ON auth_invites (project_id, expires_at) WHERE used = FALSE;
         `);
 
         // system_settings for storing dynamic UI configurations (like external API URLs)
@@ -585,6 +750,40 @@ async function runMigrations() {
                 created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
                 completed_at TIMESTAMP WITH TIME ZONE
             );
+        `);
+        await client.query(`
+            ALTER TABLE investigations
+                ADD COLUMN IF NOT EXISTS organization_id INTEGER REFERENCES organizations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS project_id INTEGER,
+                ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER REFERENCES auth_users(id);
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'investigations_project_scope_fk'
+                      AND conrelid = 'investigations'::regclass
+                ) THEN
+                    ALTER TABLE investigations
+                        ADD CONSTRAINT investigations_project_scope_fk
+                        FOREIGN KEY (project_id, organization_id)
+                        REFERENCES projects(id, organization_id) ON DELETE CASCADE;
+                END IF;
+            END $$;
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_constraint
+                    WHERE conname = 'investigations_scope_pair_check'
+                      AND conrelid = 'investigations'::regclass
+                ) THEN
+                    ALTER TABLE investigations
+                        ADD CONSTRAINT investigations_scope_pair_check
+                        CHECK ((organization_id IS NULL) = (project_id IS NULL));
+                END IF;
+            END $$;
+            UPDATE investigations
+            SET status = 'QUARANTINED'
+            WHERE project_id IS NULL AND status <> 'QUARANTINED';
+            CREATE INDEX IF NOT EXISTS idx_investigations_project_scope
+                ON investigations (organization_id, project_id, created_at DESC);
         `);
 
         await client.query(`
@@ -986,7 +1185,7 @@ const { fork } = require('child_process');
     
     // Attach WebSocket Firehose Handler
     const setupFirehose = require('./routes/firehose');
-    const { wss, firehoseWorker } = setupFirehose(server, pgPool);
+    const { wss, firehoseWorker } = setupFirehose(server, pgPool, allowedOrigins);
 
     process.on('exit', () => {
         neo4jDriver.close();

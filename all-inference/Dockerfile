@@ -15,7 +15,8 @@ WORKDIR /app
 COPY all-inference/requirements-vision.txt /app/requirements-vision.txt
 RUN python3 -m pip install --no-cache-dir -r /app/requirements-vision.txt
 
-COPY VisionInferenceServer/main.py /app/vision_main.py
+COPY all-inference/vision_main.py /app/vision_main.py
+COPY all-inference/classifier_results.py /app/classifier_results.py
 COPY all-inference/serve.py /app/serve.py
 
 RUN python3 -c "import cv2, filetype, imagehash, torch, transformers, vllm; print('Inference image dependencies OK')"

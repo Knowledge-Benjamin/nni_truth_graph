@@ -9,8 +9,13 @@ const { Router } = require('express');
 const rateLimit = require('express-rate-limit');
 const fs = require('fs');
 const path = require('path');
-const { authenticateAdmin, requireAdmin } = require('./auth');
+const { authenticateAdmin } = require('./auth');
+const { requireProjectAccess } = require('../middleware/projectAccess');
 const router = Router();
+router.use(authenticateAdmin, (req, res, next) => {
+    const write = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+    return requireProjectAccess({ write })(req, res, next);
+});
 
 // ─── Rate Limiters ───────────────────────────────────────────────────────────
 const searchLimiter = rateLimit({
@@ -26,6 +31,422 @@ const searchLimiter = rateLimit({
 
 function neo4j(req) { return req.app.locals.neo4j; }
 function pgPool(req) { return req.app.locals.pgPool; }
+
+function isSystemAdmin(req) {
+    return req.user?.role === 'admin';
+}
+
+function requireSystemAdmin(req, res) {
+    if (isSystemAdmin(req)) return true;
+    res.status(403).json({ error: 'Forbidden: Admin access required' });
+    return false;
+}
+
+const PROJECT_SOURCE_SCOPE = `(
+    (
+        ru.project_id = $1
+        AND ru.organization_id = $2
+        AND ru.status <> 'QUARANTINED'
+        AND ra.status <> 'QUARANTINED'
+    )
+    OR (
+        ru.project_id IS NULL
+        AND ru.organization_id IS NULL
+        AND ru.url NOT LIKE 'internal://%'
+        AND ru.status <> 'QUARANTINED'
+        AND ra.status <> 'QUARANTINED'
+    )
+)`;
+
+const PROJECT_GRAPH_CLAIMS = `
+    SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
+           ec.temporal_anchor, ec.spatial_anchor, ec.epistemic_score,
+           ec.extraction_confidence, ec.status, ec.lifecycle,
+           ec.claim_statement, ec.model_version, ec.prompt_version,
+           ec.created_at, ec.quote_context, ec.ai_metadata,
+           cp.neo4j_stance, cp.neo4j_matched_claim_id, cp.neo4j_similarity,
+           cp.stance_method, cp.stance_model_version, cp.stance_prompt_version,
+           cp.stance_assessed_at, cp.internet_original_url,
+           cp.internet_original_source, cp.internet_original_date,
+           ra.title AS article_title, ra.author, ra.publish_date,
+           ra.scraped_at AS captured_at, ra.content_sha256,
+           ra.snapshot_path, ru.url AS source_url, ru.archive_url,
+           ru.ingested_at, s.name AS source_name, s.epistemic_trust_score
+    FROM extracted_claims ec
+    JOIN raw_articles ra ON ra.id = ec.article_id
+    JOIN raw_urls ru ON ru.id = ra.url_id
+    JOIN sources s ON s.id = ru.source_id
+    LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
+`;
+
+function projectScopeParams(req) {
+    return [req.projectContext.projectId, req.projectContext.organizationId];
+}
+
+function toProjectGraphClaim(row) {
+    return {
+        id: String(row.id),
+        subject: row.subject,
+        predicate: row.predicate,
+        object: row.object_entity,
+        temporal: row.temporal_anchor,
+        spatial: row.spatial_anchor,
+        epistemic_score: row.epistemic_score,
+        extraction_confidence: row.extraction_confidence,
+        lifecycle: row.lifecycle,
+        is_current: !['SUPERSEDED', 'STALE', 'RETRACTED', 'REJECTED'].includes(row.lifecycle),
+        quote_context: row.quote_context || '',
+        article_title: row.article_title || '',
+        source_url: row.source_url || '',
+        source_name: row.source_name || '',
+        publish_date: row.publish_date || null,
+        author: row.author || null,
+        captured_at: row.captured_at || null,
+        ingested_at: row.ingested_at || null,
+        content_sha256: row.content_sha256 || null,
+        snapshot_path: row.snapshot_path || null,
+        neo4j_stance: row.neo4j_stance || null,
+        neo4j_matched_claim_id: row.neo4j_matched_claim_id || null,
+        neo4j_similarity: row.neo4j_similarity ?? null,
+    };
+}
+
+async function queryProjectClaims(req, extraSql = '', extraParams = [], limit = 200) {
+    const result = await pgPool(req).query(
+        `${PROJECT_GRAPH_CLAIMS}
+         WHERE ec.status = 'GRAPH_COMMITTED'
+           AND ${PROJECT_SOURCE_SCOPE}
+           ${extraSql}
+         ORDER BY ec.epistemic_score DESC NULLS LAST, ec.id
+         LIMIT $${3 + extraParams.length}`,
+        [...projectScopeParams(req), ...extraParams, limit]
+    );
+    return result.rows;
+}
+
+function buildProjectNeighborhood(name, rows, visibleMentionCounts = new Map()) {
+    const nodes = new Map();
+    const edges = [];
+    const mentionCounts = new Map();
+    const claims = rows.map(toProjectGraphClaim);
+    const visibleClaimIds = new Set(claims.map(claim => claim.id));
+    const resolvedName = claims.find(claim => claim.subject.toLowerCase() === name.toLowerCase())?.subject
+        || claims.find(claim => claim.object.toLowerCase() === name.toLowerCase())?.object
+        || name;
+
+    for (const claim of claims) {
+        mentionCounts.set(claim.subject, (mentionCounts.get(claim.subject) || 0) + 1);
+        mentionCounts.set(claim.object, (mentionCounts.get(claim.object) || 0) + 1);
+        nodes.set(`e:${claim.subject}`, {
+            id: `e:${claim.subject}`, type: 'Entity', role: claim.subject === resolvedName ? 'focal' : 'linked',
+            label: claim.subject, mention_count: 0,
+        });
+        nodes.set(`e:${claim.object}`, {
+            id: `e:${claim.object}`, type: 'Entity', role: claim.object === resolvedName ? 'focal' : 'linked',
+            label: claim.object, mention_count: 0,
+        });
+        nodes.set(`c:${claim.id}`, {
+            id: `c:${claim.id}`, type: 'Claim', label: claim.predicate || '',
+            subject: claim.subject, predicate: claim.predicate, object: claim.object,
+            temporal: claim.temporal || '', spatial: claim.spatial || '',
+            score: claim.epistemic_score ?? null, lifecycle: claim.lifecycle || 'ACTIVE',
+            is_current: claim.is_current, quote_context: claim.quote_context,
+            article_title: claim.article_title, source_url: claim.source_url,
+            source_name: claim.source_name, publish_date: claim.publish_date || '',
+        });
+        edges.push(
+            { id: `hs-${claim.id}`, source: `e:${claim.subject}`, target: `c:${claim.id}`, type: 'HAS_SUBJECT', label: '' },
+            { id: `ho-${claim.id}`, source: `c:${claim.id}`, target: `e:${claim.object}`, type: 'HAS_OBJECT', label: '' }
+        );
+        if (claim.quote_context) {
+            const evidenceId = `ev:${claim.id}`;
+            nodes.set(evidenceId, {
+                id: evidenceId, type: 'Evidence', label: 'Evidence',
+                raw_text: claim.quote_context, article_title: claim.article_title,
+                published_by: claim.source_name, epistemic_conf: claim.extraction_confidence || 0,
+            });
+            edges.push({ id: `sb-${claim.id}`, source: `c:${claim.id}`, target: evidenceId, type: 'SUPPORTED_BY', label: '' });
+        }
+    }
+
+    for (const claim of claims) {
+        const matchedId = String(claim.neo4j_matched_claim_id || '');
+        if (!matchedId || !visibleClaimIds.has(matchedId)) continue;
+        const relation = {
+            CORROBORATES: 'CORROBORATED_BY',
+            CONTRADICTS: 'CONTRADICTS',
+            EVOLVES: 'EVOLVES',
+            DUPLICATE: 'DUPLICATE_OF',
+            SUPPORTS: 'SUPPORTS',
+            ENRICHES: 'ENRICHES',
+            DEBUNKS: 'DEBUNKS',
+        }[claim.neo4j_stance];
+        if (relation) {
+            edges.push({
+                id: `st-${claim.id}-${matchedId}`,
+                source: `c:${claim.id}`, target: `c:${matchedId}`,
+                type: relation, similarity: claim.neo4j_similarity || 0,
+                label: relation.toLowerCase().replace(/_/g, ' '),
+            });
+        }
+    }
+
+    for (const [entity, count] of mentionCounts) {
+        const node = nodes.get(`e:${entity}`);
+        if (node) node.mention_count = visibleMentionCounts.get(entity) ?? count;
+    }
+    const focal = nodes.get(`e:${resolvedName}`);
+    if (focal) focal.role = 'focal';
+    return { focal: resolvedName, nodes: Array.from(nodes.values()), edges };
+}
+
+async function getProjectClaimDetail(req, claimId) {
+    const result = await pgPool(req).query(
+        `${PROJECT_GRAPH_CLAIMS}
+         WHERE ec.id::text = $3
+           AND ec.status = 'GRAPH_COMMITTED'
+           AND ${PROJECT_SOURCE_SCOPE}`,
+        [...projectScopeParams(req), String(claimId)]
+    );
+    const row = result.rows[0];
+    if (!row) return null;
+    const auditResult = await pgPool(req).query(
+        `SELECT
+           CASE WHEN EXISTS (
+               SELECT 1
+               FROM extracted_claims matched
+               JOIN raw_articles matched_ra ON matched_ra.id = matched.article_id
+               JOIN raw_urls matched_ru ON matched_ru.id = matched_ra.url_id
+               WHERE matched.id::text = cp.neo4j_matched_claim_id
+                 AND matched.status = 'GRAPH_COMMITTED'
+                 AND (
+                   (matched_ru.project_id = $1 AND matched_ru.organization_id = $2)
+                   OR (
+                       matched_ru.project_id IS NULL
+                       AND matched_ru.organization_id IS NULL
+                       AND matched_ru.url NOT LIKE 'internal://%'
+                       AND matched_ru.status <> 'QUARANTINED'
+                       AND matched_ra.status <> 'QUARANTINED'
+                   )
+                 )
+           ) THEN cp.neo4j_matched_claim_id ELSE NULL END AS matched_claim_id,
+           (
+               SELECT jsonb_build_object(
+                   'text', matched.quote_context,
+                   'url', matched_ru.url,
+                   'publisher', matched_s.name,
+                   'title', matched_ra.title,
+                   'author', matched_ra.author,
+                   'publicationDate', matched_ra.publish_date,
+                   'documentSha256', matched_ra.content_sha256,
+                   'snapshotPath', matched_ra.snapshot_path,
+                   'exactMatch', CASE
+                       WHEN matched.quote_context IS NULL OR matched_ra.raw_text IS NULL
+                           THEN FALSE
+                       ELSE POSITION(matched.quote_context IN matched_ra.raw_text) > 0
+                   END
+               )
+               FROM extracted_claims matched
+               JOIN raw_articles matched_ra ON matched_ra.id = matched.article_id
+               JOIN raw_urls matched_ru ON matched_ru.id = matched_ra.url_id
+               JOIN sources matched_s ON matched_s.id = matched_ru.source_id
+               WHERE matched.id::text = cp.neo4j_matched_claim_id
+                 AND matched.status = 'GRAPH_COMMITTED'
+                 AND (
+                   (matched_ru.project_id = $1 AND matched_ru.organization_id = $2)
+                   OR (
+                       matched_ru.project_id IS NULL
+                       AND matched_ru.organization_id IS NULL
+                       AND matched_ru.url NOT LIKE 'internal://%'
+                       AND matched_ru.status <> 'QUARANTINED'
+                       AND matched_ra.status <> 'QUARANTINED'
+                   )
+                 )
+               LIMIT 1
+           ) AS matched_passage,
+            CASE
+                WHEN ec.quote_context IS NULL OR ec.quote_context = '' OR ra.raw_text IS NULL
+                    THEN FALSE
+                ELSE POSITION(ec.quote_context IN ra.raw_text) > 0
+            END AS passage_is_exact,
+            NULLIF(POSITION(ec.quote_context IN ra.raw_text), 0) - 1 AS passage_start,
+            COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'passage', cc.quote_context,
+                    'url', COALESCE(cc.evidence_url, corroboration_ru.url),
+                    'publisher', COALESCE(cc.evidence_source, corroboration_s.name),
+                    'documentTitle', corroboration_ra.title,
+                    'author', corroboration_ra.author,
+                    'publicationDate', corroboration_ra.publish_date,
+                    'capturedAt', corroboration_ra.scraped_at,
+                    'documentSha256', corroboration_ra.content_sha256,
+                    'snapshotPath', corroboration_ra.snapshot_path,
+                    'exactMatch', CASE
+                        WHEN cc.quote_context IS NULL OR corroboration_ra.raw_text IS NULL
+                            THEN FALSE
+                        ELSE POSITION(cc.quote_context IN corroboration_ra.raw_text) > 0
+                    END
+                ) ORDER BY cc.discovered_at)
+                FROM claim_corroborations cc
+                LEFT JOIN raw_articles corroboration_ra ON corroboration_ra.id = cc.raw_article_id
+                LEFT JOIN raw_urls corroboration_ru ON corroboration_ru.id = corroboration_ra.url_id
+                LEFT JOIN sources corroboration_s
+                    ON corroboration_s.id = COALESCE(cc.source_id, corroboration_ru.source_id)
+                WHERE cc.claim_id = ec.id
+                  AND (
+                    (corroboration_ru.project_id = $1 AND corroboration_ru.organization_id = $2)
+                    OR (
+                        corroboration_ru.project_id IS NULL
+                        AND corroboration_ru.organization_id IS NULL
+                        AND corroboration_ru.url NOT LIKE 'internal://%'
+                        AND corroboration_ru.status <> 'QUARANTINED'
+                        AND corroboration_ra.status <> 'QUARANTINED'
+                    )
+                  )
+            ), '[]'::jsonb) AS related_passages,
+            COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'id', review.id,
+                    'reviewerId', review.reviewer_id,
+                    'reviewerEmail', review.reviewer_email,
+                    'decision', review.decision,
+                    'note', review.note,
+                    'before', review.claim_before,
+                    'after', review.claim_after,
+                    'createdAt', review.created_at
+                ) ORDER BY review.created_at, review.id)
+                FROM claim_review_events review
+                WHERE review.claim_id = ec.id
+            ), '[]'::jsonb) AS human_reviews,
+            COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'stage', assessment.assessment_stage,
+                    'stance', assessment.stance,
+                    'matchedClaimId', CASE WHEN EXISTS (
+                        SELECT 1
+                        FROM extracted_claims matched
+                        JOIN raw_articles matched_ra ON matched_ra.id = matched.article_id
+                        JOIN raw_urls matched_ru ON matched_ru.id = matched_ra.url_id
+                        WHERE matched.id::text = assessment.matched_claim_id
+                          AND matched.status = 'GRAPH_COMMITTED'
+                          AND (
+                            (matched_ru.project_id = $1 AND matched_ru.organization_id = $2)
+                            OR (
+                                matched_ru.project_id IS NULL
+                                AND matched_ru.organization_id IS NULL
+                                AND matched_ru.url NOT LIKE 'internal://%'
+                                AND matched_ru.status <> 'QUARANTINED'
+                                AND matched_ra.status <> 'QUARANTINED'
+                            )
+                          )
+                    ) THEN assessment.matched_claim_id ELSE NULL END,
+                    'similarity', assessment.similarity,
+                    'method', assessment.assessment_method,
+                    'modelVersion', assessment.model_version,
+                    'promptVersion', assessment.prompt_version,
+                    'assessedAt', assessment.assessed_at
+                ) ORDER BY assessment.assessed_at, assessment.id)
+                FROM claim_assessment_events assessment
+                WHERE assessment.claim_id = ec.id
+            ), '[]'::jsonb) AS assessment_history
+         FROM extracted_claims ec
+         JOIN raw_articles ra ON ra.id = ec.article_id
+         JOIN raw_urls ru ON ru.id = ra.url_id
+         LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
+         WHERE ec.id::text = $3
+           AND ec.status = 'GRAPH_COMMITTED'
+           AND ${PROJECT_SOURCE_SCOPE}`,
+        [...projectScopeParams(req), String(claimId)]
+    );
+    const auditFields = auditResult.rows[0];
+    const claim = toProjectGraphClaim(row);
+    claim.neo4j_matched_claim_id = auditFields?.matched_claim_id || null;
+    const metadata = row.ai_metadata || {};
+    const quote = row.quote_context || '';
+    const sourcePassageIsExact = Boolean(auditFields?.passage_is_exact || metadata.source_passage_verbatim === true);
+    const passageStart = metadata.source_passage_start ?? auditFields?.passage_start ?? null;
+    return {
+        claim,
+        subject: { name: row.subject },
+        object: { name: row.object_entity },
+        evidence: quote ? [{
+            raw_text: quote, article_title: row.article_title,
+            published_by: row.source_name, epistemic_conf: row.extraction_confidence,
+        }] : [],
+        evidences: quote ? [{
+            raw_text: quote, article_title: row.article_title,
+            published_by: row.source_name, epistemic_conf: row.extraction_confidence,
+        }] : [],
+        original_source: row.source_name || null,
+        published_by: row.source_name || null,
+        source_trust: row.epistemic_trust_score,
+        article_title: row.article_title,
+        supersedes: null,
+        superseded_by: null,
+        confirmed_by: [],
+        audit: {
+            sourceDocument: {
+                url: row.source_url,
+                originalUrl: row.internet_original_url,
+                originalSource: row.internet_original_source,
+                originalDate: row.internet_original_date,
+                title: row.article_title,
+                publisher: row.source_name,
+                author: row.author,
+                publicationDate: row.publish_date,
+                capturedAt: row.captured_at,
+                ingestedAt: row.ingested_at,
+                archivedUrl: row.archive_url,
+                sha256: row.content_sha256,
+                snapshotPath: row.snapshot_path,
+            },
+            sourcePassage: {
+                text: quote,
+                exactMatch: sourcePassageIsExact,
+                origin: metadata.source_passage_origin || (
+                    sourcePassageIsExact ? 'LEGACY_SOURCE_TEXT_MATCH' : 'LEGACY_UNVERIFIED'
+                ),
+                start: passageStart,
+                end: metadata.source_passage_end ?? (
+                    passageStart === null ? null : passageStart + quote.length
+                ),
+            },
+            relatedPassages: auditFields?.related_passages || [],
+            assessmentHistory: auditFields?.assessment_history || [],
+            extraction: {
+                statement: row.claim_statement,
+                subject: row.subject,
+                predicate: row.predicate,
+                object: row.object_entity,
+                temporalAnchor: row.temporal_anchor,
+                spatialAnchor: row.spatial_anchor,
+                extractedAt: row.created_at,
+                modelVersion: row.model_version,
+                promptVersion: row.prompt_version,
+                confidence: row.extraction_confidence,
+                passageMatchOrigin: metadata.source_passage_origin || (
+                    sourcePassageIsExact ? 'LEGACY_SOURCE_TEXT_MATCH' : 'LEGACY_UNVERIFIED'
+                ),
+            },
+            automatedAssessment: row.neo4j_stance ? {
+                stance: row.neo4j_stance,
+                matchedClaimId: auditFields?.matched_claim_id || null,
+                similarity: row.neo4j_similarity,
+                method: row.stance_method || 'MODEL_INFERRED_LEGACY_METHOD_UNKNOWN',
+                modelVersion: row.stance_model_version,
+                promptVersion: row.stance_prompt_version,
+                assessedAt: row.stance_assessed_at,
+                matchedPassage: auditFields?.matched_passage || null,
+                isSourceVerification: false,
+            } : null,
+            humanReview: {
+                currentStatus: row.status,
+                currentLifecycle: row.lifecycle,
+                events: auditFields?.human_reviews || [],
+            },
+        },
+    };
+}
 
 function toPlain(obj) {
     // Convert neo4j integer types to JS numbers
@@ -59,6 +480,58 @@ async function getSystemSettings(pool) {
 router.get('/search', searchLimiter, async (req, res) => {
     const { q, type = 'all' } = req.query;
     if (!q) return res.status(400).json({ error: 'q parameter required' });
+
+    if (!isSystemAdmin(req)) {
+        try {
+            const results = {};
+            const queryText = `%${String(q)}%`;
+            if (type === 'all' || type === 'entity') {
+                const entities = await pgPool(req).query(
+                    `SELECT name, COUNT(*) AS mentions
+                     FROM (
+                         SELECT ec.subject AS name
+                         FROM extracted_claims ec
+                         JOIN raw_articles ra ON ra.id = ec.article_id
+                         JOIN raw_urls ru ON ru.id = ra.url_id
+                         WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                         UNION ALL
+                         SELECT ec.object_entity AS name
+                         FROM extracted_claims ec
+                         JOIN raw_articles ra ON ra.id = ec.article_id
+                         JOIN raw_urls ru ON ru.id = ra.url_id
+                         WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                     ) names
+                     WHERE name ILIKE $3
+                     GROUP BY name
+                     ORDER BY COUNT(*) DESC, name
+                     LIMIT 10`,
+                    [...projectScopeParams(req), queryText]
+                );
+                results.entities = entities.rows;
+            }
+            if (type === 'all' || type === 'claim') {
+                const claims = await queryProjectClaims(
+                    req,
+                    `AND (ec.subject ILIKE $3 OR ec.object_entity ILIKE $3 OR ec.claim_statement ILIKE $3)`,
+                    [queryText],
+                    20
+                );
+                results.claims = claims.map(row => ({
+                    id: String(row.id),
+                    subject: row.subject,
+                    predicate: row.predicate,
+                    object: row.object_entity,
+                    score: row.epistemic_score,
+                    is_current: !['SUPERSEDED', 'STALE', 'RETRACTED', 'REJECTED'].includes(row.lifecycle),
+                    lifecycle: row.lifecycle,
+                }));
+            }
+            return res.json(results);
+        } catch (error) {
+            console.error('[project graph search]', error);
+            return res.status(500).json({ error: 'Failed to search project graph' });
+        }
+    }
 
     const session = neo4j(req).session();
     try {
@@ -116,6 +589,7 @@ router.get('/search', searchLimiter, async (req, res) => {
 
 // ─── Get Entity Article (Living Wikipedia) ──────────────────────────────────
 router.get('/entity/:name/article', async (req, res) => {
+    if (!requireSystemAdmin(req, res)) return;
     const session = neo4j(req).session(); // Use neo4j(req) consistent with other routes
     try {
         const result = await session.run(`
@@ -189,6 +663,7 @@ function getNextGroqKey() {
 
 // ─── POST /api/chat (Supreme AI Agent — ReAct Loop) ──────────────────────────
 router.post('/chat', async (req, res) => {
+    if (!requireSystemAdmin(req, res)) return;
     const { messages, context } = req.body;
     // context = { current_entity: string, viewport_entities: string[] }
     if (!messages || !Array.isArray(messages) || messages.length === 0) {
@@ -601,6 +1076,56 @@ META-QUESTIONS ("what can I ask?"): yield_final_answer immediately with 2 exampl
 
 // ─── GET /api/entity/:name ────────────────────────────────────────────────────
 router.get('/entity/:name', async (req, res) => {
+    if (!isSystemAdmin(req)) {
+        try {
+            const name = req.params.name;
+            const rows = await queryProjectClaims(
+                req,
+                `AND (LOWER(ec.subject) = LOWER($3) OR LOWER(ec.object_entity) = LOWER($3))`,
+                [name],
+                200
+            );
+            if (!rows.length) return res.status(404).json({ error: 'Entity not found' });
+            const mentionCount = await pgPool(req).query(
+                `SELECT COUNT(DISTINCT ec.id) AS mentions
+                 FROM extracted_claims ec
+                 JOIN raw_articles ra ON ra.id = ec.article_id
+                 JOIN raw_urls ru ON ru.id = ra.url_id
+                 WHERE ec.status = 'GRAPH_COMMITTED'
+                   AND ${PROJECT_SOURCE_SCOPE}
+                   AND (LOWER(ec.subject) = LOWER($3) OR LOWER(ec.object_entity) = LOWER($3))`,
+                [...projectScopeParams(req), name]
+            );
+            const claims = rows.map(toProjectGraphClaim);
+            const resolvedName = rows.find(row => row.subject.toLowerCase() === name.toLowerCase())?.subject
+                || rows.find(row => row.object_entity.toLowerCase() === name.toLowerCase())?.object_entity
+                || name;
+            return res.json({
+                entity: resolvedName,
+                mentions: Number(mentionCount.rows[0].mentions),
+                claims: claims.map(claim => ({
+                    id: claim.id,
+                    subject: claim.subject,
+                    predicate: claim.predicate,
+                    object: claim.object,
+                    temporal: claim.temporal,
+                    lifecycle: claim.lifecycle,
+                    is_current: claim.is_current,
+                    valid_from: null,
+                    valid_until: null,
+                    quote_context: claim.quote_context,
+                    article_title: claim.article_title,
+                    source_url: claim.source_url,
+                    source_name: claim.source_name,
+                    publish_date: claim.publish_date,
+                })),
+            });
+        } catch (error) {
+            console.error('[project graph entity]', error);
+            return res.status(500).json({ error: 'Failed to fetch project graph entity' });
+        }
+    }
+
     const session = neo4j(req).session();
     try {
         const r = await session.run(`
@@ -639,6 +1164,20 @@ router.get('/entity/:name', async (req, res) => {
 
 // ─── GET /api/claim/:id ───────────────────────────────────────────────────────
 router.get('/claim/:id', async (req, res) => {
+    if (!isSystemAdmin(req)) {
+        if (!/^[1-9]\d*$/.test(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid claim id' });
+        }
+        try {
+            const detail = await getProjectClaimDetail(req, req.params.id);
+            if (!detail) return res.status(404).json({ error: 'Claim not found' });
+            return res.json(detail);
+        } catch (error) {
+            console.error('[project graph claim]', error);
+            return res.status(500).json({ error: 'Failed to fetch project claim' });
+        }
+    }
+
     const session = neo4j(req).session();
     try {
         const r = await session.run(`
@@ -905,6 +1444,10 @@ router.get('/claim/:id/source', async (req, res) => {
 
     const client = await pgPool(req).connect();
     try {
+        const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+        const params = isSystemAdmin(req)
+            ? [Number(id)]
+            : [...projectScopeParams(req), Number(id)];
         const { rows } = await client.query(`
             SELECT ra.raw_text, ra.content_sha256, ra.snapshot_path,
                    ra.title, ra.author, ra.publish_date, ra.scraped_at,
@@ -914,8 +1457,10 @@ router.get('/claim/:id/source', async (req, res) => {
             JOIN raw_articles ra ON ra.id = ec.article_id
             JOIN raw_urls ru ON ru.id = ra.url_id
             JOIN sources s ON s.id = ru.source_id
-            WHERE ec.id = $1
-        `, [Number(id)]);
+            WHERE ec.id = $${params.length}
+              AND ec.status <> 'QUARANTINED'
+              ${scopeSql}
+        `, params);
 
         if (!rows.length) {
             return res.status(404).json({ error: 'Captured source document not found' });
@@ -963,12 +1508,19 @@ router.get('/claim/:id/source-file', async (req, res) => {
 
     const client = await pgPool(req).connect();
     try {
+        const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+        const params = isSystemAdmin(req)
+            ? [Number(id)]
+            : [...projectScopeParams(req), Number(id)];
         const { rows } = await client.query(`
             SELECT ra.snapshot_path
             FROM extracted_claims ec
             JOIN raw_articles ra ON ra.id = ec.article_id
-            WHERE ec.id = $1
-        `, [Number(id)]);
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            WHERE ec.id = $${params.length}
+              AND ec.status <> 'QUARANTINED'
+              ${scopeSql}
+        `, params);
         if (!rows.length || !rows[0].snapshot_path) {
             return res.status(404).json({ error: 'Captured source snapshot is not available' });
         }
@@ -1012,6 +1564,42 @@ router.get('/claim/:id/source-file', async (req, res) => {
 // ─── GET /api/timeline/:subject/:predicate ────────────────────────────────────
 router.get('/timeline/:subject/:predicate', async (req, res) => {
     const { subject, predicate } = req.params;
+    if (!isSystemAdmin(req)) {
+        try {
+            const rows = await queryProjectClaims(
+                req,
+                `AND LOWER(ec.subject) = LOWER($3) AND LOWER(ec.predicate) = LOWER($4)`,
+                [subject, predicate],
+                1000
+            );
+            return res.json({
+                subject,
+                predicate,
+                timeline: rows.map(row => {
+                    const claim = toProjectGraphClaim(row);
+                    return {
+                        id: claim.id,
+                        subject: claim.subject,
+                        predicate: claim.predicate,
+                        score: claim.epistemic_score,
+                        is_current: claim.is_current,
+                        lifecycle: claim.lifecycle,
+                        valid_from: null,
+                        valid_until: null,
+                        quote_context: claim.quote_context,
+                        article_title: claim.article_title,
+                        source_url: claim.source_url,
+                        source_name: claim.source_name,
+                        publish_date: claim.publish_date,
+                    };
+                }),
+            });
+        } catch (error) {
+            console.error('[project graph timeline]', error);
+            return res.status(500).json({ error: 'Failed to fetch project timeline' });
+        }
+    }
+
     const session = neo4j(req).session();
     try {
         const r = await session.run(`
@@ -1043,9 +1631,67 @@ router.get('/timeline/:subject/:predicate', async (req, res) => {
 });
 
 // ─── GET /api/contradictions ──────────────────────────────────────────────────
-router.get('/contradictions', requireAdmin, async (req, res) => {
+router.get('/contradictions', async (req, res) => {
     const skip = parseInt(req.query.skip || '0');
     const limit = parseInt(req.query.limit || '50');
+    if (!isSystemAdmin(req)) {
+        if (!Number.isInteger(skip) || skip < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+            return res.status(400).json({ error: 'Invalid pagination' });
+        }
+        try {
+            const result = await pgPool(req).query(
+                `SELECT ec.subject, ec.predicate,
+                        COUNT(DISTINCT ec.id) AS claim_count,
+                        MAX(ec.created_at) AS created_at,
+                        jsonb_agg(DISTINCT jsonb_build_object(
+                            'id', ec.id::text,
+                            'object', ec.object_entity,
+                            'score', ec.epistemic_score,
+                            'lifecycle', ec.lifecycle
+                        )) AS competing_claims
+                 FROM extracted_claims ec
+                 JOIN raw_articles ra ON ra.id = ec.article_id
+                 JOIN raw_urls ru ON ru.id = ra.url_id
+                 JOIN claim_provenance cp ON cp.claim_id = ec.id
+                 WHERE ec.status = 'GRAPH_COMMITTED'
+                   AND cp.neo4j_stance = 'CONTRADICTS'
+                   AND ec.lifecycle = 'DISPUTED'
+                   AND ${PROJECT_SOURCE_SCOPE}
+                 GROUP BY ec.subject, ec.predicate
+                 ORDER BY MAX(ec.created_at) DESC
+                 OFFSET $3 LIMIT $4`,
+                [...projectScopeParams(req), skip, limit]
+            );
+            const count = await pgPool(req).query(
+                `SELECT COUNT(*) AS total
+                 FROM (
+                     SELECT ec.subject, ec.predicate
+                     FROM extracted_claims ec
+                     JOIN raw_articles ra ON ra.id = ec.article_id
+                     JOIN raw_urls ru ON ru.id = ra.url_id
+                     JOIN claim_provenance cp ON cp.claim_id = ec.id
+                     WHERE ec.status = 'GRAPH_COMMITTED'
+                       AND cp.neo4j_stance = 'CONTRADICTS'
+                       AND ec.lifecycle = 'DISPUTED'
+                       AND ${PROJECT_SOURCE_SCOPE}
+                     GROUP BY ec.subject, ec.predicate
+                 ) controversies`,
+                projectScopeParams(req)
+            );
+            return res.json({
+                skip, limit, total: Number(count.rows[0].total),
+                items: result.rows.map(row => ({
+                    ...row,
+                    claim_count: Number(row.claim_count),
+                    competing_claims: row.competing_claims || [],
+                })),
+            });
+        } catch (error) {
+            console.error('[project graph contradictions]', error);
+            return res.status(500).json({ error: 'Failed to fetch project contradictions' });
+        }
+    }
+
     const session = neo4j(req).session();
     try {
         const countRes = await session.run(`
@@ -1083,7 +1729,8 @@ router.get('/contradictions', requireAdmin, async (req, res) => {
 });
 
 // ─── GET /api/admin/articles ─────────────────────────────────────────────────
-router.get('/admin/articles', requireAdmin, async (req, res) => {
+router.get('/admin/articles', async (req, res) => {
+    if (!requireSystemAdmin(req, res)) return;
     const session = neo4j(req).session();
     try {
         const metricsResult = await session.run(`
@@ -1140,7 +1787,7 @@ router.get('/admin/articles', requireAdmin, async (req, res) => {
 });
 
 // ─── GET /api/human-review?page=1&limit=20 ───────────────────────────────────
-router.get('/human-review', requireAdmin, async (req, res) => {
+router.get('/human-review', async (req, res) => {
     const page = parseInt(req.query.page || '1');
     const limit = parseInt(req.query.limit || '20');
     const offset = (page - 1) * limit;
@@ -1148,6 +1795,9 @@ router.get('/human-review', requireAdmin, async (req, res) => {
     try {
         const client = await pgPool(req).connect();
         try {
+            const scopeParams = isSystemAdmin(req) ? [] : projectScopeParams(req);
+            const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+            const limitParam = scopeParams.length + 1;
             const { rows } = await client.query(`
         SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
                ec.temporal_anchor, ec.extraction_confidence,
@@ -1165,44 +1815,53 @@ router.get('/human-review', requireAdmin, async (req, res) => {
         JOIN sources s       ON ru.source_id = s.id
         LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
         WHERE ec.status = 'HUMAN_REVIEW'
+          ${scopeSql}
         ORDER BY ec.epistemic_score DESC
-        LIMIT $1 OFFSET $2
-      `, [limit, offset]);
+        LIMIT $${limitParam} OFFSET $${limitParam + 1}
+      `, [...scopeParams, limit, offset]);
 
-            const count = await client.query(
-                "SELECT COUNT(*) FROM extracted_claims WHERE status = 'HUMAN_REVIEW'"
-            );
+            const count = isSystemAdmin(req)
+                ? await client.query("SELECT COUNT(*) FROM extracted_claims WHERE status = 'HUMAN_REVIEW'")
+                : await client.query(
+                    `SELECT COUNT(*)
+                     FROM extracted_claims ec
+                     JOIN raw_articles ra ON ra.id = ec.article_id
+                     JOIN raw_urls ru ON ru.id = ra.url_id
+                     WHERE ec.status = 'HUMAN_REVIEW'
+                       AND ${PROJECT_SOURCE_SCOPE}`,
+                    projectScopeParams(req)
+                );
 
-            const session = neo4j(req).session();
-            try {
-                for (const row of rows) {
-                    if (row.lifecycle === 'DISPUTED') {
-                        // Find the controversy and the other claim
-                        const result = await session.run(`
-                            MATCH (c1:Claim {id: $id})<-[:INCLUDES]-(cv:Controversy)-[:INCLUDES]->(c2:Claim)
-                            WHERE c1 <> c2
-                            RETURN c2.subject AS subject, c2.predicate AS predicate, c2.object AS object,
-                                   c2.source_name AS source_name, c2.source_url AS source_url, 
-                                   c2.epistemic_score AS score
-                        `, { id: String(row.id) });
-                        
-                        if (result.records.length > 0) {
-                            const rec = result.records[0];
-                            row.controversy_context = {
-                                subject: rec.get('subject'),
-                                predicate: rec.get('predicate'),
-                                object: rec.get('object'),
-                                source_name: rec.get('source_name'),
-                                source_url: rec.get('source_url'),
-                                score: rec.get('score')
-                            };
+            if (isSystemAdmin(req)) {
+                const session = neo4j(req).session();
+                try {
+                    for (const row of rows) {
+                        if (row.lifecycle === 'DISPUTED') {
+                            const result = await session.run(`
+                                MATCH (c1:Claim {id: $id})<-[:INCLUDES]-(cv:Controversy)-[:INCLUDES]->(c2:Claim)
+                                WHERE c1 <> c2
+                                RETURN c2.subject AS subject, c2.predicate AS predicate, c2.object AS object,
+                                       c2.source_name AS source_name, c2.source_url AS source_url,
+                                       c2.epistemic_score AS score
+                            `, { id: String(row.id) });
+                            if (result.records.length > 0) {
+                                const rec = result.records[0];
+                                row.controversy_context = {
+                                    subject: rec.get('subject'),
+                                    predicate: rec.get('predicate'),
+                                    object: rec.get('object'),
+                                    source_name: rec.get('source_name'),
+                                    source_url: rec.get('source_url'),
+                                    score: rec.get('score')
+                                };
+                            }
                         }
                     }
+                } catch (err) {
+                    console.error("Neo4j Controversy Fetch Error:", err);
+                } finally {
+                    await session.close();
                 }
-            } catch (err) {
-                console.error("Neo4j Controversy Fetch Error:", err);
-            } finally {
-                await session.close();
             }
 
             res.json({
@@ -1221,7 +1880,7 @@ router.get('/human-review', requireAdmin, async (req, res) => {
 
 // ─── POST /api/human-review/:id/resolve ──────────────────────────────────────
 // Body: { decision: "APPROVE" | "REJECT" | "RETRACT", note: "..." }
-router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
+router.post('/human-review/:id/resolve', async (req, res) => {
     const claimId = req.params.id;
     const { decision, note } = req.body;
 
@@ -1236,13 +1895,19 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
 
     try {
         await client.query('BEGIN');
+        const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+        const scopeParams = isSystemAdmin(req) ? [] : projectScopeParams(req);
+        const idParam = scopeParams.length + 1;
         const existingClaim = await client.query(`
-            SELECT id, subject, claim_statement, predicate, object_entity,
-                   quote_context, status, lifecycle, ai_metadata
-            FROM extracted_claims
-            WHERE id = $1
-            FOR UPDATE
-        `, [claimId]);
+            SELECT ec.id, ec.subject, ec.claim_statement, ec.predicate, ec.object_entity,
+                   ec.quote_context, ec.status, ec.lifecycle, ec.ai_metadata
+            FROM extracted_claims ec
+            JOIN raw_articles ra ON ra.id = ec.article_id
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            WHERE ec.id = $${idParam}
+              ${scopeSql}
+            FOR UPDATE OF ec
+        `, [...scopeParams, claimId]);
         if (existingClaim.rowCount === 0 || existingClaim.rows[0].status !== 'HUMAN_REVIEW') {
             await client.query('ROLLBACK');
             return res.status(409).json({ error: 'Claim is not pending human review' });
@@ -1325,6 +1990,24 @@ router.get('/sources', async (req, res) => {
     try {
         const client = await pgPool(req).connect();
         try {
+            if (!isSystemAdmin(req)) {
+                const { rows } = await client.query(`
+                    SELECT s.id, s.name, s.url, s.domain, s.category,
+                           ROUND(s.epistemic_trust_score::numeric, 3) AS trust_score,
+                           s.trust_updated_at, COUNT(DISTINCT ru.id) AS articles_ingested
+                    FROM sources s
+                    JOIN raw_urls ru ON ru.source_id = s.id
+                    JOIN raw_articles ra ON ra.url_id = ru.id
+                    JOIN extracted_claims ec ON ec.article_id = ra.id
+                    WHERE ec.status = 'GRAPH_COMMITTED'
+                      AND ${PROJECT_SOURCE_SCOPE}
+                    GROUP BY s.id, s.name, s.url, s.domain, s.category,
+                             s.epistemic_trust_score, s.trust_updated_at
+                    ORDER BY s.epistemic_trust_score DESC
+                    LIMIT 100
+                `, projectScopeParams(req));
+                return res.json(rows);
+            }
             const { rows } = await client.query(`
         SELECT id, name, url, domain, category,
                ROUND(epistemic_trust_score::numeric, 3) AS trust_score,
@@ -1352,6 +2035,59 @@ router.get('/sources', async (req, res) => {
 router.get('/entities', async (req, res) => {
     const skip = parseInt(req.query.skip || '0');
     const limit = parseInt(req.query.limit || '50');
+    if (!isSystemAdmin(req)) {
+        if (!Number.isInteger(skip) || skip < 0 || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+            return res.status(400).json({ error: 'Invalid pagination' });
+        }
+        try {
+            const params = [...projectScopeParams(req), limit, skip];
+            const result = await pgPool(req).query(
+                `SELECT name, COUNT(*) AS mentions
+                 FROM (
+                     SELECT ec.subject AS name
+                     FROM extracted_claims ec
+                     JOIN raw_articles ra ON ra.id = ec.article_id
+                     JOIN raw_urls ru ON ru.id = ra.url_id
+                     WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                     UNION ALL
+                     SELECT ec.object_entity AS name
+                     FROM extracted_claims ec
+                     JOIN raw_articles ra ON ra.id = ec.article_id
+                     JOIN raw_urls ru ON ru.id = ra.url_id
+                     WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                 ) names
+                 GROUP BY name
+                 ORDER BY COUNT(*) DESC, name
+                 OFFSET $3 LIMIT $4`,
+                params
+            );
+            const count = await pgPool(req).query(
+                `SELECT COUNT(*) FROM (
+                     SELECT name FROM (
+                         SELECT ec.subject AS name
+                         FROM extracted_claims ec
+                         JOIN raw_articles ra ON ra.id = ec.article_id
+                         JOIN raw_urls ru ON ru.id = ra.url_id
+                         WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                         UNION
+                         SELECT ec.object_entity AS name
+                         FROM extracted_claims ec
+                         JOIN raw_articles ra ON ra.id = ec.article_id
+                         JOIN raw_urls ru ON ru.id = ra.url_id
+                         WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                     ) entity_names
+                 ) visible_entities`,
+                projectScopeParams(req)
+            );
+            return res.json({
+                skip, limit, total: Number(count.rows[0].count), items: result.rows,
+            });
+        } catch (error) {
+            console.error('[project graph entities]', error);
+            return res.status(500).json({ error: 'Failed to list project graph entities' });
+        }
+    }
+
     const session = neo4j(req).session();
     try {
         const countRes = await session.run('MATCH (e:Entity) RETURN count(e) AS total');
@@ -1379,6 +2115,7 @@ router.get('/entities', async (req, res) => {
 // ─── POST /api/entities/merge ─────────────────────────────────────────────────
 // Body: { targetEntity: "Apple Inc.", sourceEntities: ["Apple", "Apple (Company)"] }
 router.post('/entities/merge', async (req, res) => {
+    if (!requireSystemAdmin(req, res)) return;
     const { targetEntity, sourceEntities } = req.body;
     if (!targetEntity || !Array.isArray(sourceEntities) || !sourceEntities.length) {
         return res.status(400).json({ error: 'Need targetEntity (str) and sourceEntities (array).' });
@@ -1420,6 +2157,69 @@ router.post('/entities/merge', async (req, res) => {
 
 // ─── GET /api/stats ───────────────────────────────────────────────────────────
 router.get('/stats', async (req, res) => {
+    if (!isSystemAdmin(req)) {
+        try {
+            const result = await pgPool(req).query(
+                `WITH visible AS (
+                   SELECT ec.id, ec.subject, ec.predicate, ec.object_entity, ec.status, ec.lifecycle,
+                          ec.pipeline_stage, ec.article_id, ru.source_id, cp.neo4j_stance
+                    FROM extracted_claims ec
+                    JOIN raw_articles ra ON ra.id = ec.article_id
+                    JOIN raw_urls ru ON ru.id = ra.url_id
+                    LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
+                    WHERE ${PROJECT_SOURCE_SCOPE}
+                 ),
+                 entities AS (
+                    SELECT subject AS name FROM visible WHERE status = 'GRAPH_COMMITTED'
+                    UNION
+                    SELECT object_entity AS name FROM visible WHERE status = 'GRAPH_COMMITTED'
+                 ),
+                 controversies AS (
+                    SELECT subject, predicate, neo4j_stance
+                    FROM visible
+                    WHERE status = 'GRAPH_COMMITTED' AND neo4j_stance = 'CONTRADICTS'
+                    GROUP BY subject, predicate, neo4j_stance
+                 )
+                 SELECT
+                    (SELECT COUNT(*) FROM visible WHERE status = 'GRAPH_COMMITTED') AS claims,
+                    (SELECT COUNT(*) FROM entities) AS entities,
+                    (SELECT COUNT(DISTINCT source_id) FROM visible WHERE status = 'GRAPH_COMMITTED') AS sources,
+                    (SELECT COUNT(DISTINCT article_id) FROM visible WHERE status = 'GRAPH_COMMITTED') AS articles,
+                    (SELECT COUNT(*) FROM controversies) AS open_controversies,
+                    (SELECT COUNT(*) FROM visible WHERE status = 'GRAPH_COMMITTED' AND lifecycle = 'ACTIVE') AS active_claims,
+                    COUNT(*) FILTER (WHERE status = 'HUMAN_REVIEW') AS human_review_pending,
+                    COUNT(*) FILTER (WHERE lifecycle = 'SUPERSEDED') AS superseded_claims,
+                    COUNT(*) FILTER (WHERE lifecycle = 'STALE') AS stale_claims,
+                    COUNT(*) FILTER (WHERE lifecycle = 'DISPUTED') AS disputed_claims,
+                    COUNT(*) FILTER (WHERE pipeline_stage = 'COMPLETE') AS complete
+                 FROM visible`,
+                projectScopeParams(req)
+            );
+            const row = result.rows[0];
+            return res.json({
+                graph: {
+                    claims: Number(row.claims),
+                    entities: Number(row.entities),
+                    sources: Number(row.sources),
+                    articles: Number(row.articles),
+                    open_controversies: Number(row.open_controversies),
+                    active_claims: Number(row.active_claims),
+                },
+                pipeline: {
+                    human_review_pending: Number(row.human_review_pending),
+                    superseded_claims: Number(row.superseded_claims),
+                    stale_claims: Number(row.stale_claims),
+                    disputed_claims: Number(row.disputed_claims),
+                    complete: Number(row.complete),
+                },
+                generated_at: new Date().toISOString(),
+            });
+        } catch (error) {
+            console.error('[project graph stats]', error);
+            return res.status(500).json({ error: 'Failed to fetch project graph statistics' });
+        }
+    }
+
     const session = neo4j(req).session();
     const timeout = setTimeout(() => {
         console.warn('[/api/stats] Request timeout after 10s');
@@ -1479,6 +2279,49 @@ router.get('/graph/neighborhood/:name', async (req, res) => {
     const { name } = req.params;
     const showAll = req.query.show_all === 'true';
     const limit = Math.min(parseInt(req.query.limit || '60'), 200);
+
+    if (!isSystemAdmin(req)) {
+        if (!Number.isInteger(limit) || limit < 1) {
+            return res.status(400).json({ error: 'Invalid neighborhood limit' });
+        }
+        try {
+            const rows = await queryProjectClaims(
+                req,
+                `AND (LOWER(ec.subject) = LOWER($3) OR LOWER(ec.object_entity) = LOWER($3))
+                 AND ($4::boolean OR ec.lifecycle = 'ACTIVE')`,
+                [name, showAll],
+                limit
+            );
+            if (!rows.length) {
+                return res.status(404).json({ error: `Entity '${name}' not found` });
+            }
+            const entityNames = Array.from(new Set(rows.flatMap(row => [row.subject, row.object_entity]).filter(Boolean)));
+            const mentionResult = await pgPool(req).query(
+                `SELECT name, COUNT(*) AS mentions
+                 FROM (
+                     SELECT ec.subject AS name
+                     FROM extracted_claims ec
+                     JOIN raw_articles ra ON ra.id = ec.article_id
+                     JOIN raw_urls ru ON ru.id = ra.url_id
+                     WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                     UNION ALL
+                     SELECT ec.object_entity AS name
+                     FROM extracted_claims ec
+                     JOIN raw_articles ra ON ra.id = ec.article_id
+                     JOIN raw_urls ru ON ru.id = ra.url_id
+                     WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                 ) names
+                 WHERE name = ANY($3::text[])
+                 GROUP BY name`,
+                [...projectScopeParams(req), entityNames]
+            );
+            const mentionCounts = new Map(mentionResult.rows.map(row => [row.name, Number(row.mentions)]));
+            return res.json(buildProjectNeighborhood(name, rows, mentionCounts));
+        } catch (error) {
+            console.error('[project graph neighborhood]', error);
+            return res.status(500).json({ error: 'Failed to fetch project graph neighborhood' });
+        }
+    }
 
     const session = neo4j(req).session();
     try {

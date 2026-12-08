@@ -2,23 +2,33 @@ const express = require('express');
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const { authenticateAdmin } = require('./auth');
+const { requireProjectAccess } = require('../middleware/projectAccess');
 
 const router = express.Router();
 
 // Only allow authenticated users to manage their keys
 router.use(authenticateAdmin);
 
+function adminOnly(req, res, next) {
+    if (req.user?.role !== 'admin') {
+        return res.status(403).json({ error: 'Platform administrator access required' });
+    }
+    return next();
+}
+
 // Get list of active keys (returns metadata and prefix only, NEVER the raw key)
-router.get('/keys', async (req, res) => {
+router.get('/keys', requireProjectAccess({ requireProject: true }), async (req, res) => {
     try {
         const client = await req.app.locals.pgPool.connect();
         try {
             const { rows } = await client.query(
                 `SELECT id, prefix, tier, active, created_at 
                  FROM api_keys 
-                 WHERE user_id = $1 AND active = TRUE
+                 WHERE user_id = $1
+                   AND organization_id = $2 AND project_id = $3
+                   AND active = TRUE
                  ORDER BY created_at DESC`,
-                [req.user.id]
+                [req.user.id, req.projectContext.organizationId, req.projectContext.projectId]
             );
             res.json({ keys: rows });
         } finally {
@@ -31,7 +41,7 @@ router.get('/keys', async (req, res) => {
 });
 
 // Generate a new secure API key
-router.post('/keys/generate', async (req, res) => {
+router.post('/keys/generate', requireProjectAccess({ requireProject: true, write: true }), async (req, res) => {
     try {
         // Generate 32 bytes of secure random entropy
         const rawEntropy = crypto.randomBytes(32).toString('hex');
@@ -44,10 +54,17 @@ router.post('/keys/generate', async (req, res) => {
         const client = await req.app.locals.pgPool.connect();
         try {
             const { rows } = await client.query(
-                `INSERT INTO api_keys (user_id, api_key_hash, prefix, tier) 
-                 VALUES ($1, $2, $3, $4) 
+                `INSERT INTO api_keys
+                    (user_id, api_key_hash, prefix, tier, organization_id, project_id)
+                 VALUES ($1, $2, $3, 'basic', $4, $5)
                  RETURNING id, prefix, tier, active, created_at`,
-                [req.user.id, keyHash, prefix, 'enterprise'] // Default tier assignment
+                [
+                    req.user.id,
+                    keyHash,
+                    prefix,
+                    req.projectContext.organizationId,
+                    req.projectContext.projectId,
+                ]
             );
 
             // Return the RAW key EXACTLY ONCE to the frontend.
@@ -65,13 +82,20 @@ router.post('/keys/generate', async (req, res) => {
 });
 
 // Revoke an existing API key
-router.post('/keys/:id/revoke', async (req, res) => {
+router.post('/keys/:id/revoke', requireProjectAccess({ requireProject: true, write: true }), async (req, res) => {
     try {
         const client = await req.app.locals.pgPool.connect();
         try {
             const { rowCount } = await client.query(
-                'UPDATE api_keys SET active = FALSE WHERE id = $1 AND user_id = $2',
-                [req.params.id, req.user.id] // Ensure users can only revoke their own keys
+                `UPDATE api_keys SET active = FALSE
+                 WHERE id = $1 AND user_id = $2
+                   AND organization_id = $3 AND project_id = $4`,
+                [
+                    Number(req.params.id),
+                    req.user.id,
+                    req.projectContext.organizationId,
+                    req.projectContext.projectId,
+                ]
             );
             
             if (rowCount === 0) {
@@ -89,7 +113,7 @@ router.post('/keys/:id/revoke', async (req, res) => {
 });
 
 // Get system settings
-router.get('/settings', async (req, res) => {
+router.get('/settings', adminOnly, async (req, res) => {
     try {
         const client = await req.app.locals.pgPool.connect();
         try {
@@ -109,7 +133,7 @@ router.get('/settings', async (req, res) => {
 });
 
 // Update system settings
-router.post('/settings', async (req, res) => {
+router.post('/settings', adminOnly, async (req, res) => {
     try {
         const settings = req.body;
         const client = await req.app.locals.pgPool.connect();
@@ -139,7 +163,7 @@ router.post('/settings', async (req, res) => {
 // ── License Management ──
 
 // Apply a new license key (JWT)
-router.post('/license/apply', async (req, res) => {
+router.post('/license/apply', adminOnly, async (req, res) => {
     try {
         const { token } = req.body;
         if (!token) return res.status(400).json({ error: 'Token required' });
@@ -194,7 +218,7 @@ router.post('/license/apply', async (req, res) => {
 });
 
 // Get current license status and remaining credits
-router.get('/license/status', async (req, res) => {
+router.get('/license/status', adminOnly, async (req, res) => {
     try {
         const client = await req.app.locals.pgPool.connect();
         try {

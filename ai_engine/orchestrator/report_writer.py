@@ -676,7 +676,8 @@ def _normalize_response_content(response: object) -> str:
 def _claim_line(c: dict) -> str:
     """Format a claim with its uncalibrated score, source-origin count, and stance."""
     corroboration = int(c.get('corroboration_count') or 1)
-    epistemic_score = float(c.get('epistemic_score') or 0.5)
+    stored_score = c.get('evidence_routing_score', c.get('epistemic_score'))
+    evidence_routing_score = float(0.5 if stored_score is None else stored_score)
     pred  = str(c.get('predicate') or '').replace('_', ' ').lower()
     statement = str(c.get('claim_statement') or '').strip()
     fallback_statement = f"{c['subject']} {pred} {c['object_entity']}"
@@ -726,13 +727,15 @@ def _claim_line(c: dict) -> str:
         f"Document SHA-256: {str(c.get('content_sha256') or 'Unknown')} | "
         f"Snapshot: {str(c.get('snapshot_path') or 'Unavailable')} | "
         f"Extraction model/prompt: {c.get('model_version') or 'Unknown'}/{c.get('prompt_version') or 'Unknown'} | "
-        f"Internal epistemic score (uncalibrated): {round(epistemic_score, 2)} | "
+        f"Evidence/routing score (uncalibrated heuristic, not probability): {round(evidence_routing_score, 2)} | "
         f"Distinct source origins: {corroboration}{stance_suffix}"
     )
     return line
 
 
 def _reference_record(claim: dict) -> dict:
+    stored_score = claim.get('evidence_routing_score', claim.get('epistemic_score'))
+    evidence_routing_score = float(0.5 if stored_score is None else stored_score)
     return {
         "claim_id": str(claim.get('claim_id') or ''),
         "source_name": claim.get('original_source') or claim.get('source_name') or 'Unknown',
@@ -750,7 +753,8 @@ def _reference_record(claim: dict) -> dict:
         "prompt_version": claim.get('prompt_version') or '',
         "article_title": claim.get('article_title') or '',
         "quote_context": claim.get('quote_context') or '',
-        "epistemic_score": float(claim.get('epistemic_score') or 0.5),
+        "evidence_routing_score": evidence_routing_score,
+        "epistemic_score": evidence_routing_score,
         "corroboration_count": claim.get('corroboration_count', 1),
         "stance": claim.get('neo4j_stance') or '',
         "stance_method": claim.get('stance_method') or '',

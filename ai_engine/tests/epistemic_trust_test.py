@@ -47,6 +47,15 @@ def test_invalid_confidence_values_are_rejected(value):
         )
 
 
+@pytest.mark.parametrize("tier", [0, 4, "tier2", None, True])
+def test_invalid_source_tiers_are_rejected(tier):
+    with pytest.raises(ValueError, match="source_tier must be 1, 2, or 3"):
+        EpistemicTrustScorer().calculate_evidence_routing_score(
+            extraction_confidence=0.5,
+            source_tier=tier,
+        )
+
+
 def test_corroboration_counts_distinct_sources_only():
     scorer = EpistemicTrustScorer()
     records = [
@@ -107,3 +116,24 @@ def test_corroboration_collapses_multiple_source_ids_from_one_domain():
 
 def test_low_evidence_is_uncertain_not_automatically_rejected():
     assert EpistemicTrustScorer().determine_routing(0.1) == "HUMAN_REVIEW"
+
+
+def test_high_heuristic_score_stays_human_review_until_evaluation_gates_exist():
+    assert EpistemicTrustScorer().determine_routing(0.99) == "HUMAN_REVIEW"
+
+
+def test_legacy_score_method_remains_compatible_but_media_score_is_not_used():
+    scorer = EpistemicTrustScorer()
+    legacy_score = scorer.calculate_epistemic_score(
+        extraction_confidence=0.8,
+        source_tier=3,
+        historical_source_reliability=0.4,
+        media_synthetic_prob=0.95,
+    )
+    evidence_score = scorer.calculate_evidence_routing_score(
+        extraction_confidence=0.8,
+        source_tier=3,
+        historical_source_reliability=0.4,
+    )
+
+    assert legacy_score == evidence_score

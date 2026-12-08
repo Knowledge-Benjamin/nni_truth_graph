@@ -1,4 +1,5 @@
 import importlib
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -6,15 +7,25 @@ from neo4j import GraphDatabase
 
 
 class FakeCursor:
-    def __init__(self):
+    def __init__(self, queue_new_url=False, claim_scope=(None, None)):
         self.rowcount = 0
         self._row = None
+        self.queries = []
+        self.parameters = []
+        self.queue_new_url = queue_new_url
+        self.claim_scope = claim_scope
 
     def execute(self, query, params=None):
+        self.queries.append(query)
+        self.parameters.append(params)
         if "INSERT INTO sources" in query:
             self._row = (9,)
+        elif "SELECT ru.organization_id, ru.project_id" in query:
+            self._row = self.claim_scope
         elif "INSERT INTO raw_urls" in query:
-            self.rowcount = 0
+            self.rowcount = 1 if self.queue_new_url else 0
+        elif "UPDATE raw_urls" in query:
+            self.rowcount = 1
 
     def fetchone(self):
         return self._row
@@ -40,3 +51,82 @@ def test_revalidation_rejects_urls_without_a_host(monkeypatch):
 
     with pytest.raises(ValueError, match="Invalid revalidation evidence URL"):
         revalidation.fire_new_ingestion(FakeCursor(), "/relative/path", "source", 42)
+
+
+def test_revalidation_search_snippet_is_preserved_as_unverified_discovery_metadata(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    revalidation = importlib.import_module("ai_engine.pipeline.10_revalidation")
+    cursor = FakeCursor(queue_new_url=True)
+    snippet = "Search excerpt, not the captured article."
+
+    revalidation.fire_new_ingestion(
+        cursor,
+        "https://evidence.example/notice",
+        "Evidence source",
+        42,
+        snippet,
+        "Regulator notice",
+        "Evidence source",
+        "Claim subject predicate object",
+    )
+
+    raw_url_insert = next(
+        index for index, query in enumerate(cursor.queries)
+        if "INSERT INTO raw_urls" in query
+    )
+    metadata = json.loads(cursor.parameters[raw_url_insert][2])
+    assert metadata["discovery"]["type"] == "UNVERIFIED_SEARCH_ASSERTION"
+    assert metadata["discovery"]["provider"] == "serper"
+    assert metadata["discovery"]["snippet"] == snippet
+    assert metadata["discovery"]["title"] == "Regulator notice"
+    assert metadata["discovery"]["query"] == "Claim subject predicate object"
+    assert "quote_context" not in metadata["discovery"]
+    assert cursor.parameters[raw_url_insert][-2:] == (None, None)
+    assert not hasattr(revalidation, "llm_assess_revalidation")
+
+
+def test_revalidation_discovery_keeps_claim_project_scope(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    revalidation = importlib.import_module("ai_engine.pipeline.10_revalidation")
+    cursor = FakeCursor(queue_new_url=True, claim_scope=(11, 29))
+
+    assert revalidation.fire_new_ingestion(
+        cursor,
+        "https://evidence.example/private-case",
+        "Evidence source",
+        42,
+    )
+
+    raw_url_insert = next(
+        index for index, query in enumerate(cursor.queries)
+        if "INSERT INTO raw_urls" in query
+    )
+    assert cursor.parameters[raw_url_insert][-2:] == (11, 29)
+
+
+def test_revalidation_appends_discovery_when_url_is_already_queued(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    revalidation = importlib.import_module("ai_engine.pipeline.10_revalidation")
+    cursor = FakeCursor()
+    snippet = "Unmodified search-result text."
+
+    assert not revalidation.fire_new_ingestion(
+        cursor,
+        "https://evidence.example/notice",
+        "Evidence source",
+        42,
+        snippet,
+        "Regulator notice",
+        "Evidence source",
+        "Claim subject predicate object",
+    )
+
+    update_index = next(
+        index for index, query in enumerate(cursor.queries)
+        if "UPDATE raw_urls" in query
+    )
+    discovery = json.loads(cursor.parameters[update_index][0])
+    assert discovery["type"] == "UNVERIFIED_SEARCH_ASSERTION"
+    assert discovery["snippet"] == snippet
+    assert discovery["url"] == "https://evidence.example/notice"
+    assert cursor.parameters[update_index][1] == discovery["url"]

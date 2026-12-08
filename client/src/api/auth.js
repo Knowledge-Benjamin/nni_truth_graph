@@ -43,10 +43,11 @@ export const authApi = {
         return data;
     },
 
-    generateInvite: async () => {
+    generateInvite: async (projectId, projectRole = 'analyst') => {
         const r = await fetch(`${apiBase}/auth/invite`, {
             ...getFetchOptions(),
-            method: 'POST'
+            method: 'POST',
+            body: JSON.stringify({ project_id: projectId, project_role: projectRole }),
         });
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'Generate invite failed');
@@ -69,6 +70,42 @@ export const authApi = {
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'User fetch failed');
         return data.user;
+    },
+
+    getWorkspaces: async () => {
+        const r = await fetch(`${apiBase}/auth/workspaces`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Workspace fetch failed');
+        return data.workspaces;
+    },
+
+    getOrganizations: async () => {
+        const r = await fetch(`${apiBase}/auth/organizations`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization fetch failed');
+        return data.organizations;
+    },
+
+    createOrganization: async (name) => {
+        const r = await fetch(`${apiBase}/auth/organizations`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify({ name }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization creation failed');
+        return data;
+    },
+
+    createProject: async (organizationId, name) => {
+        const r = await fetch(`${apiBase}/auth/organizations/${encodeURIComponent(organizationId)}/projects`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify({ name }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Project creation failed');
+        return data;
     },
 
     logout: async () => {

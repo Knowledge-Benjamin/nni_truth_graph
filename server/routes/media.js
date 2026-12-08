@@ -1,7 +1,17 @@
 const express = require('express');
 const router = express.Router();
+const { authenticateAdmin } = require('./auth');
 const http = require('http');
 const https = require('https');
+const rateLimit = require('express-rate-limit');
+
+router.use(authenticateAdmin);
+router.use(rateLimit({
+    windowMs: 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+}));
 
 // Minimal POST helper — replaces axios with zero extra deps
 function postJSON(url, body, apiKey = null, timeoutMs = 130000) {   // 130s: covers protracted Cloud Run deepfake Tensor background boot loop
@@ -46,17 +56,20 @@ router.post('/verify', async (req, res) => {
         return res.status(400).json({ error: 'Missing image or intent' });
     }
 
-    const visionUrl = process.env.VISION_INFERENCE_URL;
+    const visionUrl = process.env.ALL_INFERENCE_VISION_URL;
     if (!visionUrl) {
-        console.error('[Media API] VISION_INFERENCE_URL env var is not set on this deployment.');
+        console.error('[Media API] ALL_INFERENCE_VISION_URL env var is not set on this deployment.');
         return res.status(503).json({
-            error: 'Vision service not configured',
-            detail: 'VISION_INFERENCE_URL is not set in this deployment\'s environment variables. Add it in the Render dashboard under Environment.'
+            error: 'Combined inference service not configured',
+            detail: 'ALL_INFERENCE_VISION_URL must point to the combined inference deployment\'s media API (port 7860).'
         });
+    }
+    if (!process.env.VISION_API_KEY) {
+        console.error('[Media API] VISION_API_KEY is not configured for the combined inference service.');
+        return res.status(503).json({ error: 'Combined inference authentication is not configured' });
     }
 
     try {
-        // Send Base64 to VisionInferenceServer — 45s timeout covers Cloud Run cold start
         let data;
         try {
             data = await postJSON(
@@ -74,7 +87,8 @@ router.post('/verify', async (req, res) => {
             throw visionErr;
         }
 
-        const synthProb = data.synthetic_prob?.[0] ?? 0.0;
+        const classifierScores = data.classifier_scores?.[0] ?? null;
+        const classifierStatus = data.classifier_status?.[0] ?? 'unavailable';
         const embedding = data.embeddings?.[0] ?? null;
 
         const pgPool = req.app.locals.pgPool;
@@ -85,8 +99,12 @@ router.post('/verify', async (req, res) => {
             return res.json({
                 intent: 'deepfake',
                 matchFound: false,
-                syntheticProbability: synthProb,
-                message: `Media successfully parsed. Authenticity confidence evaluated.`
+                syntheticProbability: null,
+                classifierScores,
+                classifierStatus,
+                message: classifierStatus === 'unavailable'
+                    ? 'Media was processed, but classifier scores are unavailable.'
+                    : 'Separate, uncalibrated media-model signals are available for human review.'
             });
         }
 
@@ -114,7 +132,9 @@ router.post('/verify', async (req, res) => {
                     return res.json({
                         intent: 'trace',
                         matchFound: false,
-                        syntheticProbability: synthProb,
+                        syntheticProbability: null,
+                        classifierScores,
+                        classifierStatus,
                         message: `This exact media has never been tracked by the Truth Graph.`
                     });
                 }
@@ -122,7 +142,9 @@ router.post('/verify', async (req, res) => {
                 return res.json({
                     intent: 'trace',
                     matchFound: true,
-                    syntheticProbability: synthProb, // The live calculation
+                    syntheticProbability: null,
+                    classifierScores,
+                    classifierStatus,
                     patientZero: results.rows[0],
                     allMatches: results.rows
                 });
@@ -150,7 +172,9 @@ router.post('/verify', async (req, res) => {
                      return res.json({
                         intent: 'debunk',
                         matchFound: false,
-                        syntheticProbability: synthProb,
+                        syntheticProbability: null,
+                        classifierScores,
+                        classifierStatus,
                         message: `Novel media detected. No semantic fact nodes found in our context engine.`
                     });
                 }
@@ -167,7 +191,9 @@ router.post('/verify', async (req, res) => {
                 return res.json({
                     intent: 'debunk',
                     matchFound: true,
-                    syntheticProbability: synthProb,
+                    syntheticProbability: null,
+                    classifierScores,
+                    classifierStatus,
                     claims: claimsRes.rows
                 });
 

@@ -272,7 +272,12 @@ def common_crawl_first_seen(url: str) -> datetime | None:
         print(f"  [CC ERROR] {repr(e)} | Retrying {url[:30]}...")
         raise e
 
-def fire_new_ingestion(url: str, source_name: str):
+def fire_new_ingestion(
+    url: str,
+    source_name: str,
+    organization_id: int | None = None,
+    project_id: int | None = None,
+):
     """Insert a newly discovered original source URL into the Stage 1 queue."""
     pg_conn = None
     try:
@@ -293,12 +298,19 @@ def fire_new_ingestion(url: str, source_name: str):
                 raise RuntimeError(f"Unable to resolve source record for discovered URL: {url}")
             source_id = row[0]
 
-            # Queue the URL for scraping
+            # Keep discoveries attached to the originating project.
             cur.execute("""
-                INSERT INTO raw_urls (source_id, url, metadata, status)
-                VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-                ON CONFLICT (url) DO NOTHING;
-            """, (source_id, url, json.dumps({"origin": "provenance_discovery"})))
+                INSERT INTO raw_urls
+                    (source_id, url, metadata, status, organization_id, project_id)
+                VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                ON CONFLICT DO NOTHING;
+            """, (
+                source_id,
+                url,
+                json.dumps({"origin": "provenance_discovery"}),
+                organization_id,
+                project_id,
+            ))
             pg_conn.commit()
             print(f"      -> [FIRED INGESTION] New original source queued: {url[:60]}")  # type: ignore[index]
     except Exception as e:
@@ -457,7 +469,8 @@ def _claim_resolution_item():
                 SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
                        ec.temporal_anchor, ec.spatial_anchor, ec.extraction_confidence, ec.epistemic_score,
                        ec.created_at,
-                       ra.publish_date, ra.title, ru.url, s.epistemic_trust_score
+                       ra.publish_date, ra.title, ru.url, s.epistemic_trust_score,
+                       ru.organization_id, ru.project_id
                 FROM extracted_claims ec
                 JOIN raw_articles ra ON ec.article_id = ra.id
                 JOIN raw_urls ru     ON ra.url_id = ru.id
@@ -640,7 +653,7 @@ def resolution_worker(worker_id: int):
 
             (claim_id, subject, predicate, obj, temporal, spatial,
              extr_conf, epist_score, claim_created_at, pub_date, art_title,
-             ingest_url, src_trust) = row
+             ingest_url, src_trust, organization_id, project_id) = row
             print(f"  [W-{worker_id}] Resolving: [{predicate}] {subject[:30]} → {obj[:30]}")
 
             # ── Build search fingerprint ──────────────────────────────────────
@@ -737,7 +750,7 @@ def resolution_worker(worker_id: int):
                 if claim_created_at else 0
             )
             support_count = 1 if final_stance == "CORROBORATES" else 0
-            new_score = _scorer.calculate_epistemic_score(
+            new_score = _scorer.calculate_evidence_routing_score(
                 extraction_confidence=extr_conf,
                 source_tier=_scorer.source_tier_for_reliability(src_trust),
                 support_count=support_count,
@@ -761,7 +774,7 @@ def resolution_worker(worker_id: int):
             print(f"      -> [W-{worker_id}] Stance: {final_stance} | Score: {new_score:.2f} | Route: {routing}")
 
             if not is_our_url_original and original_url and original_url != ingest_url:
-                fire_new_ingestion(original_url, original_name)
+                fire_new_ingestion(original_url, original_name, organization_id, project_id)
 
             items_processed += 1
             consecutive_failures = 0

@@ -7,13 +7,13 @@ on:
     paths:
       - ".dockerignore"
       - ".github/workflows/build-all-inference.yml"
-      - "VisionInferenceServer/main.py"
+      - "all-inference/vision_main.py"
       - "all-inference/**"
   pull_request:
     paths:
       - ".dockerignore"
       - ".github/workflows/build-all-inference.yml"
-      - "VisionInferenceServer/main.py"
+      - "all-inference/vision_main.py"
       - "all-inference/**"
   workflow_dispatch:
 

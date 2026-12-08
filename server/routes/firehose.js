@@ -1,32 +1,56 @@
 const { WebSocketServer } = require('ws');
-const crypto = require('crypto');
 const url = require('url');
+const jwt = require('jsonwebtoken');
+const { JWT_SECRET } = require('./auth');
 
-function setupFirehose(server, pgPool) {
+function setupFirehose(server, pgPool, allowedOrigins = new Set()) {
     const wss = new WebSocketServer({ noServer: true });
 
     // Handle initial HTTP upgrade request
     server.on('upgrade', async (request, socket, head) => {
-        const { pathname, query } = url.parse(request.url, true);
+        const { pathname } = url.parse(request.url, true);
         
         if (pathname === '/firehose') {
-            const token = query.api_key;
-            if (!token || token.length < 32) {
+            const origin = request.headers.origin;
+            if (!origin || !allowedOrigins.has(origin)) {
+                socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+                socket.destroy();
+                return;
+            }
+
+            const cookieHeader = request.headers.cookie || '';
+            const token = cookieHeader.split(';')
+                .map(cookie => cookie.trim())
+                .find(cookie => cookie.startsWith('token='))
+                ?.slice('token='.length);
+            if (!token) {
                 socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
                 socket.destroy();
                 return;
             }
 
-            const prefix = token.slice(0, 8);
-            const keyHash = crypto.createHash('sha256').update(token).digest('hex');
-
+            let decoded;
             try {
-                const client = await pgPool.connect();
+                decoded = jwt.verify(decodeURIComponent(token), JWT_SECRET, { algorithms: ['HS256'] });
+            } catch {
+                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                socket.destroy();
+                return;
+            }
+            const userId = Number(decoded.id);
+            if (!Number.isSafeInteger(userId) || userId <= 0) {
+                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                socket.destroy();
+                return;
+            }
+
+            let client;
+            try {
+                client = await pgPool.connect();
                 const { rows } = await client.query(
-                    "SELECT user_id, tier, active FROM api_keys WHERE prefix = $1 AND api_key_hash = $2 AND active = TRUE",
-                    [prefix, keyHash]
+                    'SELECT id FROM auth_users WHERE id = $1 AND role = $2 AND is_active = TRUE',
+                    [userId, 'admin']
                 );
-                client.release();
 
                 if (rows.length === 0) {
                     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
@@ -34,15 +58,8 @@ function setupFirehose(server, pgPool) {
                     return;
                 }
 
-                // If tier doesn't allow firehose, reject (e.g., enterprise only)
-                if (rows[0].tier !== 'enterprise') {
-                    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
-                    socket.destroy();
-                    return;
-                }
-
                 wss.handleUpgrade(request, socket, head, (ws) => {
-                    ws.b2bUser = rows[0];
+                    ws.adminUserId = userId;
                     wss.emit('connection', ws, request);
                 });
             } catch (err) {
@@ -50,13 +67,15 @@ function setupFirehose(server, pgPool) {
                 socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
                 socket.destroy();
                 return;
+            } finally {
+                if (client) client.release();
             }
         }
     });
 
     wss.on('connection', (ws) => {
         ws.subscriptions = new Set();
-        console.log(`[Firehose] Client connected (User ${ws.b2bUser.user_id})`);
+        console.log(`[Firehose] Platform administrator ${ws.adminUserId} connected`);
 
         ws.on('message', (message) => {
             try {
@@ -73,7 +92,7 @@ function setupFirehose(server, pgPool) {
         });
 
         ws.on('close', () => {
-            console.log(`[Firehose] Client disconnected (User ${ws.b2bUser.user_id})`);
+            console.log(`[Firehose] Platform administrator ${ws.adminUserId} disconnected`);
         });
     });
 

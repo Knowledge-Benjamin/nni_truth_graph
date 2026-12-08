@@ -140,7 +140,7 @@ def main():
         children.append(llm_process)
         _wait_for_llm(llm_process)
 
-        print("Starting the SigLIP / media API.", flush=True)
+        print("Starting the SigLIP / media-classifier API.", flush=True)
         vision_process = subprocess.Popen([
             sys.executable, "-m", "uvicorn", "vision_main:app",
             "--host", "0.0.0.0",

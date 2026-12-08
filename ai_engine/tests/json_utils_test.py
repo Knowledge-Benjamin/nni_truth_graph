@@ -29,20 +29,32 @@ def test_approved_jsonb_claim_bypasses_second_human_review(monkeypatch):
     )
 
 
-def test_unapproved_high_synthetic_probability_requires_review(monkeypatch):
+def test_uncalibrated_media_score_does_not_change_claim_routing(monkeypatch):
     monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
     cross_reference = importlib.import_module("ai_engine.pipeline.7_cross_reference")
 
-    assert cross_reference._route_claim("NOVEL", "AUTO_REJECT", {}, 0.95) == (
+    assert cross_reference._route_claim("NOVEL", "AUTO_APPROVE", {
+        "synthetic_probability": 0.95,
+    }) == (
         "HUMAN_REVIEW",
         "STAGE_HELD_FOR_REVIEW",
     )
 
 
-def test_approved_claim_still_bypasses_synthetic_media_review(monkeypatch):
+def test_contradiction_assessment_is_not_automatically_committed(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    cross_reference = importlib.import_module("ai_engine.pipeline.7_cross_reference")
+
+    assert cross_reference._route_claim("CONTRADICTS", "AUTO_APPROVE", {}) == (
+        "HUMAN_REVIEW",
+        "STAGE_HELD_FOR_REVIEW",
+    )
+
+
+def test_human_approved_claim_can_continue_to_mutation_queue(monkeypatch):
     monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
     cross_reference = importlib.import_module("ai_engine.pipeline.7_cross_reference")
 
     assert cross_reference._route_claim(
-        "NOVEL", "AUTO_REJECT", {"human_review_approved": True}, 0.95
+        "NOVEL", "AUTO_REJECT", {"human_review_approved": True}
     ) == ("PROCESSING", "STAGE_8_MUTATION_QUEUE")

@@ -45,15 +45,77 @@ function App() {
 
     const [stats, setStats] = useState(null);
     const [user, setUser] = useState(null);
+    const [workspaces, setWorkspaces] = useState([]);
+    const [workspaceError, setWorkspaceError] = useState(false);
+    const [selectedProject, setSelectedProject] = useState(() => window.localStorage.getItem('selectedProjectId') || '');
     const [authChecked, setAuthChecked] = useState(false);
     const [menuOpen, setMenuOpen] = useState(false);
+    const activeWorkspace = workspaces.find(project => String(project.project_id) === selectedProject);
+    const canWriteProject = Boolean(
+        selectedProject && (
+            user?.role === 'admin' ||
+            ['analyst', 'owner', 'admin'].includes(activeWorkspace?.role)
+        )
+    );
 
     useEffect(() => {
         authApi.getMe()
-            .then(u => setUser(u))
-            .catch(() => setUser(null))
+            .then(async u => {
+                setUser(u);
+                let available;
+                try {
+                    available = await authApi.getWorkspaces();
+                    setWorkspaceError(false);
+                } catch (error) {
+                    console.error('Failed to load workspaces:', error);
+                    setWorkspaces([]);
+                    setWorkspaceError(true);
+                    return;
+                }
+                setWorkspaces(available);
+                const stored = window.localStorage.getItem('selectedProjectId');
+                const validStored = available.some(project => String(project.project_id) === stored);
+                const nextProject = validStored
+                    ? stored
+                    : available.length === 1 ? String(available[0].project_id) : '';
+                if (nextProject) window.localStorage.setItem('selectedProjectId', nextProject);
+                else window.localStorage.removeItem('selectedProjectId');
+                setSelectedProject(nextProject);
+            })
+            .catch(error => {
+                if (error?.message !== 'Authentication required') {
+                    console.error('Failed to load authenticated user:', error);
+                }
+                setUser(null);
+                setWorkspaces([]);
+                setWorkspaceError(false);
+                setSelectedProject('');
+                window.localStorage.removeItem('selectedProjectId');
+            })
             .finally(() => setAuthChecked(true));
     }, [location.pathname]);
+
+    useEffect(() => {
+        const refreshWorkspaces = async () => {
+            try {
+                const available = await authApi.getWorkspaces();
+                setWorkspaces(available);
+                const stored = window.localStorage.getItem('selectedProjectId');
+                const nextProject = available.some(project => String(project.project_id) === stored)
+                    ? stored
+                    : available.length === 1 ? String(available[0].project_id) : '';
+                if (nextProject) window.localStorage.setItem('selectedProjectId', nextProject);
+                else window.localStorage.removeItem('selectedProjectId');
+                setSelectedProject(nextProject);
+                setWorkspaceError(false);
+            } catch (error) {
+                console.error('Failed to refresh workspaces:', error);
+                setWorkspaceError(true);
+            }
+        };
+        window.addEventListener('truth:workspaces-changed', refreshWorkspaces);
+        return () => window.removeEventListener('truth:workspaces-changed', refreshWorkspaces);
+    }, []);
 
     useEffect(() => {
         if (activeTab === 'login' || activeTab === 'signup') return;
@@ -70,13 +132,13 @@ function App() {
 
     // All nav items compiled into one list for reuse in both desktop + mobile drawer
     const navItems = [
-        { id: 'explore',       icon: <Search size={16} />,     label: 'Graph Explorer',   path: '/',               show: true },
+        { id: 'explore',       icon: <Search size={16} />,     label: 'Graph Explorer',   path: '/',               show: !!user && (user.role === 'admin' || workspaces.length > 0) },
         { id: 'verify',        icon: <Camera size={16} />,     label: 'Media Portal',     path: '/verify',         show: true },
         { id: 'docs',          icon: <BookOpen size={16} />,   label: 'API Docs',         path: '/docs',           show: true },
         { id: 'calibration',   icon: <Settings size={16} />,   label: 'Evaluation',       path: '/calibration',    show: user?.role === 'admin' },
-        { id: 'contradictions',icon: <GitMerge size={16} />,   label: 'Controversies',    path: '/contradictions', show: user?.role === 'admin', badge: stats?.graph?.open_controversies },
-        { id: 'review',        icon: <ShieldAlert size={16} />,label: 'Human Review',     path: '/review',         show: user?.role === 'admin', badge: stats?.pipeline?.human_review_pending, danger: stats?.pipeline?.human_review_pending > 0 },
-        { id: 'investigations',icon: <Search size={16} />,     label: 'Investigations',   path: '/investigations', show: user?.role === 'admin' },
+        { id: 'contradictions',icon: <GitMerge size={16} />,   label: 'Controversies',    path: '/contradictions', show: !!user && workspaces.length > 0, badge: stats?.graph?.open_controversies },
+        { id: 'review',        icon: <ShieldAlert size={16} />,label: 'Human Review',     path: '/review',         show: !!user && workspaces.length > 0, badge: stats?.pipeline?.human_review_pending, danger: stats?.pipeline?.human_review_pending > 0 },
+        { id: 'investigations',icon: <Search size={16} />,     label: 'Investigations',   path: '/investigations', show: !!user },
         { id: 'articles',      icon: <BookOpen size={16} />,   label: 'Article Engine',   path: '/articles',       show: user?.role === 'admin' },
         { id: 'developer',     icon: <Terminal size={16} />,   label: 'Developer Portal', path: '/developer',      show: !!user },
     ].filter(i => i.show);
@@ -121,6 +183,36 @@ function App() {
 
                 {/* Right side: auth + hamburger */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
+                    {user && workspaces.length > 0 && (
+                        <select
+                            aria-label="Select project"
+                            value={selectedProject}
+                            onChange={event => {
+                                const projectId = event.target.value;
+                                if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
+                                else window.localStorage.removeItem('selectedProjectId');
+                                setSelectedProject(projectId);
+                                window.location.reload();
+                            }}
+                            style={{
+                                maxWidth: 220, padding: '8px 10px', borderRadius: 6,
+                                border: '1px solid rgba(255,255,255,0.12)',
+                                background: '#0f172a', color: '#e2e8f0',
+                            }}
+                        >
+                            <option value="" disabled>Select project</option>
+                            {workspaces.map(project => (
+                                <option key={project.project_id} value={String(project.project_id)}>
+                                    {project.organization_name} / {project.project_name}
+                                </option>
+                            ))}
+                        </select>
+                    )}
+                    {user && workspaceError && (
+                        <span role="alert" style={{ color: '#f87171', fontSize: 12 }}>
+                            Projects unavailable
+                        </span>
+                    )}
                     {/* Auth buttons — desktop only */}
                     <div className="desktop-auth">
                         {authChecked && !user && (
@@ -269,20 +361,20 @@ function App() {
             {/* Main Content */}
             <main className="app-main">
                 <Routes>
-                    <Route path="/" element={<ExplorerPane />} />
-                    <Route path="/entity/:slug" element={<ExplorerPane />} />
-                    <Route path="/claim/:id" element={<ExplorerPane />} />
+                    <Route path="/" element={<ProtectedRoute><ExplorerPane /></ProtectedRoute>} />
+                    <Route path="/entity/:slug" element={<ProtectedRoute><ExplorerPane /></ProtectedRoute>} />
+                    <Route path="/claim/:id" element={<ProtectedRoute><ExplorerPane /></ProtectedRoute>} />
                     <Route path="/login" element={<Login />} />
                     <Route path="/signup" element={<Signup />} />
                     <Route path="/contradictions" element={<ProtectedRoute><ContradictionsPanel /></ProtectedRoute>} />
-                    <Route path="/review" element={<ProtectedRoute><HumanReviewQueue /></ProtectedRoute>} />
-                    <Route path="/investigations" element={<ProtectedRoute><Investigations /></ProtectedRoute>} />
+                    <Route path="/review" element={<ProtectedRoute><HumanReviewQueue canResolve={canWriteProject} /></ProtectedRoute>} />
+                    <Route path="/investigations" element={<ProtectedRoute><Investigations canWrite={canWriteProject} /></ProtectedRoute>} />
                     <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
-                    <Route path="/articles" element={<ProtectedRoute><ArticleDashboard /></ProtectedRoute>} />
+                    <Route path="/articles" element={<ProtectedRoute adminOnly><ArticleDashboard /></ProtectedRoute>} />
                     <Route path="/developer" element={<ProtectedRoute><DeveloperDashboard /></ProtectedRoute>} />
                     <Route path="/docs" element={<ApiDocs />} />
                     <Route path="/verify" element={<MediaPortal />} />
-                    <Route path="/calibration" element={<ProtectedRoute><CalibrationPage /></ProtectedRoute>} />
+                    <Route path="/calibration" element={<ProtectedRoute adminOnly><CalibrationPage /></ProtectedRoute>} />
                 </Routes>
             </main>
         </div>

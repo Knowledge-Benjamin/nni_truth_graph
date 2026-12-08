@@ -59,7 +59,7 @@ const ENDPOINTS = [
         desc: 'Query canonical SPO facts from the Truth Graph.',
         params: [
             { name: 'subject', type: 'string', desc: 'Filter by entity name (e.g. "Tesla", "WHO")' },
-            { name: 'min_score', type: 'float', desc: 'Minimum epistemic trust score (0.0 – 1.0)' },
+            { name: 'min_score', type: 'float', desc: 'Minimum uncalibrated evidence/routing score (0.0 – 1.0)' },
             { name: 'limit', type: 'int', desc: 'Max results to return (default: 50, max: 1000)' },
             { name: 'offset', type: 'int', desc: 'Pagination offset' },
         ],
@@ -688,7 +688,7 @@ export default function DeveloperDashboard() {
   "meta": { "limit": 10, "offset": 0 }
 }`} />
                                 <p style={{ color: '#94a3b8', fontSize: 13, marginTop: 8 }}>
-                                    The <code style={{ backgroundColor: '#1e293b', padding: '1px 5px', borderRadius: 4 }}>epistemic_score</code> (0–1.0) represents the Truth Engine's confidence. Scores above 0.85 are considered high-trust signals.
+                                    <code style={{ backgroundColor: '#1e293b', padding: '1px 5px', borderRadius: 4 }}>epistemic_score</code> is a backward-compatible field name for an uncalibrated evidence/routing heuristic, not a probability or truth verdict. Automatic routing remains disabled until independent held-out evaluation gates are met.
                                 </p>
                             </div>
                         </div>

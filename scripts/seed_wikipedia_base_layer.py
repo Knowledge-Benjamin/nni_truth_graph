@@ -171,7 +171,7 @@ def seed_worker(entity_name: str):
             cur.execute("""
                 INSERT INTO sources (name, url, domain, category, epistemic_trust_score)
                 VALUES ('Wikipedia (Foundational)', 'https://en.wikipedia.org', 'wikipedia.org', 'API', 0.95)
-                ON CONFLICT (url) DO NOTHING
+                ON CONFLICT DO NOTHING
                 RETURNING id;
             """)
             row = cur.fetchone()
@@ -184,7 +184,7 @@ def seed_worker(entity_name: str):
             cur.execute("""
                 INSERT INTO raw_urls (source_id, url, status)
                 VALUES (%s, %s, 'SCRAPED')
-                ON CONFLICT (url) DO NOTHING
+                ON CONFLICT DO NOTHING
                 RETURNING id;
             """, (source_id, url))
             row = cur.fetchone()

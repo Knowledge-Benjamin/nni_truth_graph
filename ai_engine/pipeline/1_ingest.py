@@ -206,7 +206,7 @@ def process_rss_source(source_tuple):
                     cursor.execute("""
                         INSERT INTO raw_urls (source_id, url, metadata, status)
                         VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-                        ON CONFLICT (url) DO NOTHING
+                        ON CONFLICT DO NOTHING
                         RETURNING id;
                     """, (source_id, link, Json(metadata)))
                     
@@ -313,7 +313,7 @@ def ingest_urls():
                     cursor.execute("""
                         INSERT INTO sources (name, url, domain, category, epistemic_trust_score)
                         VALUES ('SearXNG Dynamic Ingest', %s, 'searxng.local', 'Dynamic', 0.5)
-                        ON CONFLICT (url) DO NOTHING
+                        ON CONFLICT DO NOTHING
                         RETURNING id;
                     """, (searxng_url,))
                     row = cursor.fetchone()
@@ -342,7 +342,7 @@ def ingest_urls():
                                 cursor.execute("""
                                     INSERT INTO raw_urls (source_id, url, metadata, status)
                                     VALUES (%s, %s, %s, 'PENDING_SCRAPE')
-                                    ON CONFLICT (url) DO NOTHING
+                                    ON CONFLICT DO NOTHING
                                     RETURNING id;
                                 """, (dynamic_source_id, link, Json(metadata)))
                                 if cursor.fetchone():

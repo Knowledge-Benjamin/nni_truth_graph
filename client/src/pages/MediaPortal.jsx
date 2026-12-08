@@ -68,7 +68,7 @@ export default function MediaPortal() {
     };
 
     const dials = {
-        deepfake: { icon: <Activity size={18} />, title: "Authenticity Engine" },
+        deepfake: { icon: <Activity size={18} />, title: "Media Model Signals", label: "Model Signals" },
         trace: { icon: <Search size={18} />, title: "Chrono-Trace Engine" },
         debunk: { icon: <ShieldCheck size={18} />, title: "Cross-Modal Truth Check" }
     };
@@ -76,11 +76,10 @@ export default function MediaPortal() {
     return (
         <div className="pane media-portal-pane">
             <div className="pane-header">
-                <h2>Multimedia Verification Portal</h2>
+                <h2>Media analysis &amp; graph context</h2>
                 <div className="header-actions">
-                    <span className="api-badge realtime" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <div className="live-dot" style={{ width: 8, height: 8, background: '#10b981', borderRadius: '50%', boxShadow: '0 0 8px #10b981' }}/>
-                        Vision Node Online
+                    <span className="api-badge" title="Media inference is provided by the combined inference deployment">
+                        Combined inference
                     </span>
                 </div>
             </div>
@@ -104,7 +103,7 @@ export default function MediaPortal() {
                                     fontWeight: intent === key ? 600 : 400, cursor: 'pointer', transition: 'all 0.2s'
                                 }}
                             >
-                                {val.icon} {key.charAt(0).toUpperCase() + key.slice(1)}
+                                {val.icon} {val.label || key.charAt(0).toUpperCase() + key.slice(1)}
                             </button>
                         ))}
                     </div>
@@ -156,7 +155,7 @@ export default function MediaPortal() {
                         }}
                     >
                         {loading ? <RefreshCw className="spin" size={20} /> : <Camera size={20} />}
-                        {loading ? 'Analyzing Tensors...' : `Engage ${dials[intent].title}`}
+                        {loading ? 'Analyzing media...' : `Run ${dials[intent].title}`}
                     </button>
                     {error && <div style={{ background: 'rgba(239, 68, 68, 0.1)', color: '#f87171', padding: '12px', borderRadius: '8px', fontSize: '13px', display: 'flex', gap: '8px', alignItems: 'center' }}><AlertTriangle size={16}/> {error}</div>}
                 </div>
@@ -181,24 +180,36 @@ export default function MediaPortal() {
                         <AnimatePresence>
                             <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
                                 
-                                {/* Deepfake Authenticity Dial */}
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '24px', background: 'rgba(255,255,255,0.02)', padding: '20px', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.05)' }}>
-                                    <div style={{ position: 'relative', width: '100px', height: '100px' }}>
-                                        <svg viewBox="0 0 36 36" style={{ width: '100%', height: '100%', transform: 'rotate(-90deg)' }}>
-                                            <path d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke="rgba(255,255,255,0.05)" strokeWidth="3" />
-                                            <path d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831" fill="none" stroke={result.syntheticProbability > 0.5 ? '#f43f5e' : '#10b981'} strokeWidth="3" strokeDasharray={`${result.syntheticProbability * 100}, 100`} style={{ transition: 'stroke-dasharray 1s ease-out' }} />
-                                        </svg>
-                                        <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
-                                            <div style={{ fontSize: '24px', fontWeight: 700, color: result.syntheticProbability > 0.5 ? '#f43f5e' : '#10b981' }}>{Math.round(result.syntheticProbability * 100)}<span style={{ fontSize: '14px' }}>%</span></div>
+                                <div style={{ background: 'rgba(255,255,255,0.02)', padding: '20px', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.05)' }}>
+                                    <h3 style={{ margin: '0 0 8px', fontSize: '18px', color: '#f8fafc' }}>Media model signals</h3>
+                                    <p style={{ margin: '0 0 14px', fontSize: '13px', color: '#94a3b8', lineHeight: 1.5 }}>
+                                        These model outputs are uncalibrated triage signals, not probabilities or authenticity findings. They do not establish that media is genuine or manipulated.
+                                    </p>
+                                    {result.classifierStatus === 'unavailable' && (
+                                        <div role="status" style={{ color: '#fcd34d', fontSize: 13, marginBottom: 10 }}>
+                                            Classifier scores are unavailable. No authenticity conclusion was made.
                                         </div>
-                                    </div>
-                                    <div>
-                                        <h3 style={{ margin: '0 0 8px 0', fontSize: '18px', color: '#f8fafc' }}>
-                                            {result.syntheticProbability > 0.5 ? 'AI Generation Detected' : 'Authentic Media'}
-                                        </h3>
-                                        <p style={{ margin: 0, fontSize: '14px', color: '#94a3b8', lineHeight: 1.5 }}>
-                                            Vision nodes analyzed the pixel tensors and derived a <strong>{(result.syntheticProbability * 100).toFixed(1)}%</strong> probability that this media relies on synthetic manipulations.
-                                        </p>
+                                    )}
+                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 10 }}>
+                                        {Object.entries(result.classifierScores || {}).map(([signal, details]) => (
+                                            <div key={signal} style={{ background: 'rgba(0,0,0,0.25)', borderRadius: 8, padding: 12 }}>
+                                                <div style={{ color: '#cbd5e1', fontSize: 12, marginBottom: 6 }}>
+                                                    {signal === 'imageGeneration' ? 'Image-generation model' : 'Face-manipulation model'}
+                                                </div>
+                                                <div style={{ color: '#e2e8f0', fontSize: 13 }}>
+                                                    {details?.score === null || details?.score === undefined
+                                                        ? 'Score unavailable'
+                                                        : `Uncalibrated score: ${Number(details.score).toFixed(3)}`}
+                                                </div>
+                                                <div style={{ color: '#64748b', fontSize: 10, marginTop: 5, overflowWrap: 'anywhere' }}>
+                                                    {details?.model || 'Model version not reported'}
+                                                    {details?.classLabel ? ` · ${details.classLabel}` : ''}
+                                                </div>
+                                            </div>
+                                        ))}
+                                        {Object.keys(result.classifierScores || {}).length === 0 && result.classifierStatus !== 'unavailable' && (
+                                            <div style={{ color: '#94a3b8', fontSize: 12 }}>No classifier scores returned.</div>
+                                        )}
                                     </div>
                                 </div>
 
@@ -228,7 +239,9 @@ export default function MediaPortal() {
                                                 <div key={claim.id} style={{ background: 'rgba(56, 189, 248, 0.05)', padding: '12px', borderRadius: '8px', border: '1px solid rgba(56, 189, 248, 0.1)' }}>
                                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
                                                         <span style={{ fontSize: '11px', background: 'rgba(255,255,255,0.1)', padding: '2px 6px', borderRadius: '4px', color: '#e2e8f0' }}>Fact Node</span>
-                                                        <span style={{ fontSize: '11px', color: claim.epistemic_score > 0.6 ? '#10b981' : '#f43f5e' }}>Score: {Math.round(claim.epistemic_score * 100)}%</span>
+                                                        <span style={{ fontSize: '11px', color: '#94a3b8' }}>
+                                                            Evidence/routing score (uncalibrated): {claim.epistemic_score == null ? 'not recorded' : Number(claim.epistemic_score).toFixed(2)}
+                                                        </span>
                                                     </div>
                                                     <div style={{ fontSize: '14px', color: '#f8fafc', fontWeight: 500 }}>
                                                         {claim.subject} <span style={{ color: '#38bdf8' }}>{claim.predicate}</span> {claim.object_entity}

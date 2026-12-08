@@ -1,12 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { authApi } from '../api/auth';
 
-export default function ProtectedRoute({ children }) {
+export default function ProtectedRoute({ children, adminOnly = false }) {
     const [status, setStatus] = useState('loading'); // loading, auth, unauth
 
     useEffect(() => {
         authApi.getMe()
-            .then(() => setStatus('auth'))
+            .then(user => setStatus(adminOnly && user.role !== 'admin' ? 'forbidden' : 'auth'))
             .catch(() => {
                 setStatus('unauth');
                 // Redirect using native location change for simplicity
@@ -23,6 +23,9 @@ export default function ProtectedRoute({ children }) {
         );
     }
 
-    if (status === 'unauth') return null;
+    if (status === 'unauth' || status === 'forbidden') {
+        if (status === 'forbidden') window.location.href = '/investigations';
+        return null;
+    }
     return children;
 }

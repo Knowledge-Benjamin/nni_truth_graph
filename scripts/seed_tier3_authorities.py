@@ -31,7 +31,7 @@ def _ensure_source_exists(cur, name: str, url: str, domain: str, category: str, 
     cur.execute("""
         INSERT INTO sources (name, url, domain, category, epistemic_trust_score)
         VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (url) DO NOTHING
+        ON CONFLICT DO NOTHING
         RETURNING id;
     """, (name, url, domain, category, score))
     row = cur.fetchone()
@@ -100,7 +100,7 @@ def fetch_openalex_abstracts(limit: int = 50):
                 cur.execute("""
                     INSERT INTO raw_urls (source_id, url, status)
                     VALUES (%s, %s, 'SCRAPED')
-                    ON CONFLICT (url) DO NOTHING
+                    ON CONFLICT DO NOTHING
                     RETURNING id;
                 """, (source_id, doi_url))
                 row = cur.fetchone()
@@ -175,7 +175,7 @@ def fetch_gdelt_events(limit: int = 50):
                 cur.execute("""
                     INSERT INTO raw_urls (source_id, url)
                     VALUES (%s, %s)
-                    ON CONFLICT (url) DO NOTHING
+                    ON CONFLICT DO NOTHING
                     RETURNING id;
                 """, (source_id, url))
                 
