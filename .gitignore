@@ -78,6 +78,7 @@ test_*.py
 
 # ─── Database Dumps ───────────────────────────────────────────────────────────
 *.sql
+!database/migrations/*.sql
 *.dump
 *.db
 *.sqlite3
