@@ -32,6 +32,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine/.env'))
 
 from ai_engine.core.epistemic_trust import EpistemicTrustScorer  # type: ignore
+from ai_engine.core.claim_assessment_audit import record_claim_assessment
 from ai_engine.core.json_utils import parse_json_object
 from ai_engine.core.logger import get_printer  # type: ignore
 print = get_printer(7)  # Cyan
@@ -49,6 +50,9 @@ neo4j_driver = GraphDatabase.driver(
 _scorer      = EpistemicTrustScorer()
 # Cross-ref is LLM + Neo4j heavy; keep concurrency low on HF Spaces.
 MAX_WORKERS = 6
+
+STANCE_MODEL_ROUTE = "TIER_LIGHT"
+STANCE_PROMPT_VERSION = "claim-relation-v1"
 
 
 def detect_stance(new_claim: dict, existing_claim: dict) -> str:
@@ -69,7 +73,7 @@ Classification rules:
 Reply with exactly one word: SUPPORTS, CONTRADICTS, EVOLVES, or NOVEL."""
     try:
         resp = llm_pool.chat_completions_create(
-            model='TIER_LIGHT',
+            model=STANCE_MODEL_ROUTE,
             messages=[
                 {"role": "system", "content": "You are an epistemic stance detection engine. Reply with exactly one word: SUPPORTS, CONTRADICTS, EVOLVES, or NOVEL."},
                 {"role": "user", "content": prompt}
@@ -306,6 +310,21 @@ def cross_ref_worker(worker_id: int):
                                     final_matched_id = str(stance_claim_id)
                                     break
 
+                    if enrich_target is not None:
+                        assessment_method = "ENRICHMENT_LINK"
+                        assessment_model_version = None
+                        assessment_prompt_version = None
+                    elif stances:
+                        assessment_method = "MODEL_INFERRED"
+                        assessment_model_version = (
+                            f"{STANCE_MODEL_ROUTE} (provider model not reported)"
+                        )
+                        assessment_prompt_version = STANCE_PROMPT_VERSION
+                    else:
+                        assessment_method = "NO_MATCHING_CLAIMS"
+                        assessment_model_version = None
+                        assessment_prompt_version = None
+
                     src_tier = _scorer.source_tier_for_reliability(src_trust)
                     if claim_created_at and claim_created_at.tzinfo is None:
                         claim_created_at = claim_created_at.replace(tzinfo=timezone.utc)
@@ -411,12 +430,36 @@ def cross_ref_worker(worker_id: int):
                             ))
 
                             cur.execute("""
-                                UPDATE claim_provenance
-                                SET neo4j_stance = %s,
-                                    neo4j_matched_claim_id = %s,
-                                    evolution_processed_at = NULL
-                                WHERE claim_id = %s
-                            """, (final_stance, final_matched_id, claim_id))
+                                INSERT INTO claim_provenance (
+                                    claim_id, neo4j_stance, neo4j_matched_claim_id,
+                                    stance_method, stance_model_version, stance_prompt_version,
+                                    stance_assessed_at
+                                )
+                                VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                                ON CONFLICT (claim_id) DO UPDATE SET
+                                    neo4j_stance = EXCLUDED.neo4j_stance,
+                                    neo4j_matched_claim_id = EXCLUDED.neo4j_matched_claim_id,
+                                    evolution_processed_at = NULL,
+                                    stance_method = EXCLUDED.stance_method,
+                                    stance_model_version = EXCLUDED.stance_model_version,
+                                    stance_prompt_version = EXCLUDED.stance_prompt_version,
+                                    stance_assessed_at = EXCLUDED.stance_assessed_at
+                            """, (
+                                claim_id, final_stance, final_matched_id,
+                                assessment_method, assessment_model_version,
+                                assessment_prompt_version,
+                            ))
+                            record_claim_assessment(
+                                cur,
+                                claim_id=claim_id,
+                                stage="STAGE_7",
+                                stance=final_stance,
+                                matched_claim_id=final_matched_id,
+                                similarity=None,
+                                method=assessment_method,
+                                model_version=assessment_model_version,
+                                prompt_version=assessment_prompt_version,
+                            )
                             pg_conn.commit()
 
                     print(

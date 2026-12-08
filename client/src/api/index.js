@@ -18,10 +18,33 @@ export const api = {
         return r.json();
     },
 
-    // Calibration Curve
+    // Human-adjudicated model quality evaluation
     getCalibrationCurve: async () => {
         const r = await fetch(`${apiBase}/calibration/curve`, getFetchOptions());
-        if (!r.ok) throw new Error('Failed to fetch calibration curve');
+        if (!r.ok) throw new Error('Failed to fetch quality evaluation');
+        return r.json();
+    },
+    getEvaluationReviewQueue: async () => {
+        const r = await fetch(`${apiBase}/calibration/review-queue`, getFetchOptions());
+        if (!r.ok) throw new Error('Failed to fetch evaluation review queue');
+        return r.json();
+    },
+    annotateEvaluationCase: async (id, annotation) => {
+        const r = await fetch(`${apiBase}/calibration/cases/${encodeURIComponent(id)}/annotate`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify(annotation),
+        });
+        if (!r.ok) throw new Error('Failed to annotate evaluation case');
+        return r.json();
+    },
+    adjudicateEvaluationCase: async (id, adjudication) => {
+        const r = await fetch(`${apiBase}/calibration/cases/${encodeURIComponent(id)}/adjudicate`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify(adjudication),
+        });
+        if (!r.ok) throw new Error('Failed to adjudicate evaluation case');
         return r.json();
     },
 

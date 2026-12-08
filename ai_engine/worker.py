@@ -53,7 +53,7 @@ PRESSURE_QUERIES = {
         SELECT COUNT(*), SUM(CASE WHEN (metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_urls WHERE status = 'PENDING_SCRAPE'
     """,
     "2a_video_scrape.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_urls WHERE status = 'PENDING_SCRAPE' AND domain IN ('youtube.com', 'youtu.be', 'tiktok.com', 'x.com', 'twitter.com', 'vimeo.com', 'instagram.com')
+        SELECT COUNT(*), SUM(CASE WHEN (metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_urls WHERE status = 'PENDING_VIDEO' AND domain IN ('youtube.com', 'youtu.be', 'tiktok.com', 'x.com', 'twitter.com', 'vimeo.com', 'instagram.com')
     """,
     "3_classification.py": """
         SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_articles ra JOIN raw_urls ru ON ra.url_id = ru.id WHERE ra.status = 'PENDING_CLASSIFICATION'
@@ -110,7 +110,7 @@ PIPELINE_ORDER = [
 # ─────────────────────────────────────────────────────────────────────────────
 
 def get_pressure_map() -> dict:
-    """Query Postgres for queue depths. Returns {script_name: int}."""
+    """Return each stage's (total queue depth, investigation queue depth)."""
     pressures = {}
     try:
         conn = psycopg2.connect(DATABASE_URL)
@@ -149,6 +149,14 @@ def fmt_timer(ticks_remaining: int) -> str:
     elif m:
         return f"{m}m {s:02d}s"
     return f"{s}s"
+
+
+def _normalise_pressure(value) -> tuple[int, int]:
+    if isinstance(value, (tuple, list)):
+        total = value[0] if value else 0
+        investigation = value[1] if len(value) > 1 else 0
+        return total or 0, investigation or 0
+    return value or 0, 0
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -247,6 +255,10 @@ class StageScheduler:
         Evaluate stage eligibility for this tick.
         Returns list of script names to dispatch.
         """
+        pressures = {
+            script: _normalise_pressure(value)
+            for script, value in pressures.items()
+        }
         self._prune_completed_tasks()
         self._tick += 1
         to_dispatch = []

@@ -481,7 +481,7 @@ export default function ExplorerPane() {
                 if (res.subject?.name) {
                     loadedSlugRef.current = encodeURIComponent(res.subject.name);
                     loadNeighborhood(res.subject.name).then(() => {
-                        setSelectedNode({ type: 'Claim', ...res.claim });
+                        setSelectedNode({ type: 'Claim', ...res.claim, audit: res.audit });
                     });
                 }
             }).catch(e => console.error("Fact link broken:", e));
@@ -822,6 +822,19 @@ export default function ExplorerPane() {
             }
             if (d.type === 'Claim' || d.type === 'Evidence' || (d.type === 'Entity' && d.role === 'focal')) {
                 setSelectedNode(d);
+                if (d.type === 'Claim') {
+                    const claimId = (d.id || '').replace(/^c:/, '');
+                    api.getClaim(claimId).then(res => {
+                        setSelectedNode(current => current?.id === d.id
+                            ? { ...current, ...res.claim, audit: res.audit }
+                            : current);
+                    }).catch(error => {
+                        console.error('Claim audit record could not be loaded:', error);
+                        setSelectedNode(current => current?.id === d.id
+                            ? { ...current, auditError: error.message }
+                            : current);
+                    });
+                }
             }
         });
 
@@ -1839,15 +1852,127 @@ export default function ExplorerPane() {
                                     </div>
                                 )}
 
-                                {selectedNode.quote_context && (
+                                {selectedNode.audit?.extraction && (
+                                    <div style={{ marginBottom: 20, padding: 12, borderRadius: 8, background: 'rgba(139,92,246,0.06)', border: '1px solid rgba(139,92,246,0.18)' }}>
+                                        <h3 style={{ fontSize: 12, color: '#c4b5fd', textTransform: 'uppercase', margin: '0 0 8px' }}>System extraction (not source text)</h3>
+                                        <div style={{ fontSize: 13, lineHeight: 1.5, color: '#e2e8f0' }}>{selectedNode.audit.extraction.statement || 'No standalone extraction statement recorded.'}</div>
+                                        <div style={{ marginTop: 8, fontSize: 11, color: '#94a3b8' }}>
+                                            Model: {selectedNode.audit.extraction.modelVersion || 'not recorded'} · Prompt: {selectedNode.audit.extraction.promptVersion || 'not recorded'}
+                                        </div>
+                                    </div>
+                                )}
+
+                                {selectedNode.auditError && (
+                                    <div role="alert" style={{ marginBottom: 16, padding: 10, borderRadius: 6, color: '#fecaca', background: 'rgba(127,29,29,0.25)', fontSize: 12 }}>
+                                        Audit record unavailable: {selectedNode.auditError}
+                                    </div>
+                                )}
+
+                                {(selectedNode.audit?.sourcePassage?.text || selectedNode.quote_context) && (
                                     <div style={{ marginBottom: 24 }}>
-                                        <h3 style={{ fontSize: 12, color: '#94a3b8', textTransform: 'uppercase', marginBottom: 8 }}>Source Excerpt</h3>
+                                        <h3 style={{ fontSize: 12, color: '#94a3b8', textTransform: 'uppercase', marginBottom: 8 }}>Recorded source passage</h3>
+                                        <div style={{ fontSize: 11, marginBottom: 8, color: selectedNode.audit?.sourcePassage?.exactMatch ? '#86efac' : '#fcd34d' }}>
+                                            {selectedNode.audit?.sourcePassage?.exactMatch
+                                                ? 'Exact passage match in captured source text'
+                                                : selectedNode.audit?.sourcePassage?.origin === 'CAPTURED_TRANSCRIPT'
+                                                    ? 'Speech-to-text transcript; not verbatim-verified against original audio'
+                                                    : selectedNode.audit?.sourcePassage?.origin === 'TRANSLATED_TRANSCRIPT'
+                                                        ? 'Translated speech-to-text transcript; not verbatim-verified against original audio'
+                                                    : selectedNode.audit?.sourcePassage?.origin === 'MODEL_GENERATED_VISUAL_NARRATIVE'
+                                                        ? 'Model-generated visual description; not a source quotation'
+                                                        : 'Passage is not verified as an exact source quotation'}
+                                        </div>
                                         <div style={{
                                             fontSize: 13, lineHeight: 1.6, color: '#cbd5e1', fontStyle: 'italic',
                                             borderLeft: '2px solid #3b82f6', paddingLeft: 12
                                         }}>
-                                            "{selectedNode.quote_context}"
+                                            "{selectedNode.audit?.sourcePassage?.text || selectedNode.quote_context}"
                                         </div>
+                                    </div>
+                                )}
+
+                                {selectedNode.audit && (
+                                    <div style={{ marginBottom: 20, padding: 12, borderRadius: 8, background: 'rgba(59,130,246,0.05)', border: '1px solid rgba(59,130,246,0.16)' }}>
+                                        <h3 style={{ fontSize: 12, color: '#93c5fd', textTransform: 'uppercase', margin: '0 0 8px' }}>Captured source document</h3>
+                                        {[
+                                            ['Publisher', selectedNode.audit.sourceDocument.publisher],
+                                            ['Author', selectedNode.audit.sourceDocument.author],
+                                            ['Publication date', selectedNode.audit.sourceDocument.publicationDate],
+                                            ['Ingested', selectedNode.audit.sourceDocument.ingestedAt],
+                                            ['Captured', selectedNode.audit.sourceDocument.capturedAt],
+                                            ['SHA-256', selectedNode.audit.sourceDocument.sha256],
+                                            ['Snapshot reference', selectedNode.audit.sourceDocument.snapshotPath]
+                                        ].filter(([, value]) => value).map(([label, value]) => (
+                                            <div key={label} style={{ fontSize: 11, color: '#cbd5e1', marginBottom: 4, overflowWrap: 'anywhere' }}>
+                                                <strong style={{ color: '#94a3b8' }}>{label}:</strong> {String(value)}
+                                            </div>
+                                        ))}
+                                        <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 8 }}>
+                                            {selectedNode.audit.sourceDocument.url && (
+                                                <a href={selectedNode.audit.sourceDocument.url} target="_blank" rel="noreferrer" style={{ color: '#60a5fa', fontSize: 11 }}>Original URL ↗</a>
+                                            )}
+                                            {selectedNode.audit.sourceDocument.archivedUrl && (
+                                                <a href={selectedNode.audit.sourceDocument.archivedUrl} target="_blank" rel="noreferrer" style={{ color: '#60a5fa', fontSize: 11 }}>Archive ↗</a>
+                                            )}
+                                            {selectedNode.id && (
+                                                <a href={`${apiBase}/claim/${encodeURIComponent(String(selectedNode.id).replace(/^c:/, ''))}/source`} target="_blank" rel="noreferrer" style={{ color: '#60a5fa', fontSize: 11 }}>Captured text ↗</a>
+                                            )}
+                                            {selectedNode.id && ['CAPTURED_TRANSCRIPT', 'TRANSLATED_TRANSCRIPT'].includes(selectedNode.audit.sourcePassage?.origin) && (
+                                                <a href={`${apiBase}/claim/${encodeURIComponent(String(selectedNode.id).replace(/^c:/, ''))}/source?transcript=source`} target="_blank" rel="noreferrer" style={{ color: '#60a5fa', fontSize: 11 }}>Original speech transcript ↗</a>
+                                            )}
+                                            {selectedNode.id && selectedNode.audit.sourceDocument.snapshotPath && (
+                                                <a href={`${apiBase}/claim/${encodeURIComponent(String(selectedNode.id).replace(/^c:/, ''))}/source-file`} target="_blank" rel="noreferrer" style={{ color: '#60a5fa', fontSize: 11 }}>Captured original file ↗</a>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+
+                                {(selectedNode.audit?.automatedAssessment || selectedNode.audit?.assessmentHistory?.length > 0) && (
+                                    <div style={{ marginBottom: 16, padding: 12, borderRadius: 8, background: 'rgba(245,158,11,0.05)', border: '1px solid rgba(245,158,11,0.16)' }}>
+                                        <h3 style={{ fontSize: 12, color: '#fcd34d', textTransform: 'uppercase', margin: '0 0 6px' }}>Automated relation assessment</h3>
+                                        {selectedNode.audit.automatedAssessment ? (
+                                            <>
+                                                <div style={{ fontSize: 12, color: '#e2e8f0' }}>
+                                                    {selectedNode.audit.automatedAssessment.stance} · {selectedNode.audit.automatedAssessment.method}
+                                                </div>
+                                                <div style={{ fontSize: 11, color: '#fbbf24', marginTop: 4 }}>This is a system inference, not source verification or human confirmation.</div>
+                                                <div style={{ fontSize: 10, color: '#94a3b8', marginTop: 4 }}>
+                                                    Model: {selectedNode.audit.automatedAssessment.modelVersion || 'not recorded'} · Prompt: {selectedNode.audit.automatedAssessment.promptVersion || 'not recorded'}
+                                                </div>
+                                            </>
+                                        ) : (
+                                            <div style={{ fontSize: 11, color: '#fbbf24' }}>Current assessment record is unavailable; historical events are shown below.</div>
+                                        )}
+                                        {selectedNode.audit.assessmentHistory?.length > 0 && (
+                                            <div style={{ marginTop: 10, borderTop: '1px solid rgba(148,163,184,0.2)', paddingTop: 8 }}>
+                                                <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 6 }}>Recorded assessment history</div>
+                                                {selectedNode.audit.assessmentHistory.map((assessment, index) => (
+                                                    <div key={`${assessment.stage}-${assessment.assessedAt || index}`} style={{ fontSize: 10, color: '#cbd5e1', marginBottom: 6 }}>
+                                                        {assessment.stage}: {assessment.stance} · {assessment.method}
+                                                        <div style={{ color: '#94a3b8' }}>
+                                                            Model: {assessment.modelVersion || 'not applicable'} · Prompt: {assessment.promptVersion || 'not applicable'}
+                                                            {assessment.assessedAt ? ` · ${new Date(assessment.assessedAt).toLocaleString()}` : ''}
+                                                        </div>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+
+                                {selectedNode.audit?.humanReview && (
+                                    <div style={{ marginBottom: 20, padding: 12, borderRadius: 8, background: 'rgba(16,185,129,0.04)', border: '1px solid rgba(16,185,129,0.14)' }}>
+                                        <h3 style={{ fontSize: 12, color: '#6ee7b7', textTransform: 'uppercase', margin: '0 0 6px' }}>Human review</h3>
+                                        <div style={{ fontSize: 11, color: '#cbd5e1' }}>Current state: {selectedNode.audit.humanReview.currentStatus} · {selectedNode.audit.humanReview.currentLifecycle}</div>
+                                        {selectedNode.audit.humanReview.events.map(event => (
+                                            <div key={event.id} style={{ marginTop: 8, fontSize: 11, color: '#cbd5e1' }}>
+                                                {event.decision} by {event.reviewerEmail || `reviewer ${event.reviewerId || 'unknown'}`} · {event.createdAt ? new Date(event.createdAt).toLocaleString() : 'time not recorded'}
+                                                {event.note && <div>Note: {event.note}</div>}
+                                            </div>
+                                        ))}
+                                        {selectedNode.audit.humanReview.events.length === 0 && (
+                                            <div style={{ fontSize: 11, color: '#94a3b8' }}>No human decision is recorded for this claim.</div>
+                                        )}
                                     </div>
                                 )}
 

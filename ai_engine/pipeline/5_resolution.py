@@ -41,6 +41,7 @@ if PROJECT_ROOT not in sys.path:
 print("[INIT] Importing core modules (this may block if testing API keys)...")
 from ai_engine.core.epistemic_trust import EpistemicTrustScorer  # type: ignore[import]
 from ai_engine.core.logger import get_printer  # type: ignore[import]
+from ai_engine.core.claim_assessment_audit import record_claim_assessment
 from ai_engine.core.searxng_client import request_searxng_rotating  # type: ignore[import]
 print("[INIT] Importing inference_pool...")
 from ai_engine.core.inference_pool import inference_pool as hf_pool  # type: ignore[import]
@@ -312,6 +313,10 @@ def fire_new_ingestion(url: str, source_name: str):
 # NEO4J CROSS-REFERENCE
 # ─────────────────────────────────────────────────────────────────────────────
 
+STANCE_MODEL_ROUTE = "TIER_HEAVY"
+STANCE_PROMPT_VERSION = "neo4j-claim-relation-v1"
+
+
 def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embedding: list[float]) -> dict:
     """
     Query Neo4j for existing claims similar to this one.
@@ -319,7 +324,15 @@ def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embeddin
     Fallback: Python cosine loop over predicate-filtered scan (used if index not yet built).
     Returns the best matching claim and the classification.
     """
-    result: dict = {"stance": "ORIGINAL", "matched_claim_id": None, "similarity": 0.0, "contradiction_weights": []}
+    result: dict = {
+        "stance": "ORIGINAL",
+        "matched_claim_id": None,
+        "similarity": 0.0,
+        "contradiction_weights": [],
+        "stance_method": "SIMILARITY_THRESHOLD",
+        "stance_model_version": None,
+        "stance_prompt_version": None,
+    }
 
     try:
         with _get_neo4j_driver().session() as session:
@@ -398,7 +411,7 @@ Reply with exactly one word: DUPLICATE, CONTRADICTS, CORROBORATES, or EVOLVES.
 """
                 try:
                     stance_resp = llm_client.chat_completions_create(
-                        model='TIER_HEAVY',
+                        model=STANCE_MODEL_ROUTE,
                         messages=[
                             {"role": "system", "content": "You are a logical stance detector. Reply with exactly one word: DUPLICATE, CONTRADICTS, CORROBORATES, or EVOLVES."},
                             {"role": "user", "content": stance_prompt}
@@ -408,9 +421,18 @@ Reply with exactly one word: DUPLICATE, CONTRADICTS, CORROBORATES, or EVOLVES.
                     stance_word = stance_resp.choices[0].message.content.strip().upper().split()[0]
                     if stance_word in ("DUPLICATE", "CONTRADICTS", "CORROBORATES", "EVOLVES"):
                         result["stance"] = stance_word
+                        result["stance_method"] = "MODEL_INFERRED"
+                        result["stance_model_version"] = (
+                            getattr(stance_resp, "model", None)
+                            or f"{STANCE_MODEL_ROUTE} (provider model not reported)"
+                        )
+                        result["stance_prompt_version"] = STANCE_PROMPT_VERSION
+                    else:
+                        raise ValueError(f"Unexpected stance label: {stance_word!r}")
                 except Exception as e:
                     print(f"  [STANCE LLM ERROR] {e}")
                     result["stance"] = "CORROBORATES" if best_sim >= 0.95 else "ORIGINAL"
+                    result["stance_method"] = "AUTOMATED_HEURISTIC"
 
                 result["matched_claim_id"] = best_id
                 result["similarity"] = round(best_sim, 4)  # type: ignore[call-overload]
@@ -495,8 +517,10 @@ def _complete_resolution_item(
                 INSERT INTO claim_provenance
                     (claim_id, internet_original_url, internet_original_source,
                      internet_original_date, is_our_source_original,
-                     neo4j_stance, neo4j_matched_claim_id, neo4j_similarity)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                     neo4j_stance, neo4j_matched_claim_id, neo4j_similarity,
+                     stance_method, stance_model_version, stance_prompt_version,
+                     stance_assessed_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                 ON CONFLICT (claim_id) DO UPDATE SET
                     internet_original_url = EXCLUDED.internet_original_url,
                     internet_original_source = EXCLUDED.internet_original_source,
@@ -504,12 +528,30 @@ def _complete_resolution_item(
                     is_our_source_original = EXCLUDED.is_our_source_original,
                     neo4j_stance = EXCLUDED.neo4j_stance,
                     neo4j_matched_claim_id = EXCLUDED.neo4j_matched_claim_id,
-                    neo4j_similarity = EXCLUDED.neo4j_similarity
+                    neo4j_similarity = EXCLUDED.neo4j_similarity,
+                    stance_method = EXCLUDED.stance_method,
+                    stance_model_version = EXCLUDED.stance_model_version,
+                    stance_prompt_version = EXCLUDED.stance_prompt_version,
+                    stance_assessed_at = EXCLUDED.stance_assessed_at
             """, (
                 claim_id, original_url, original_name, original_date,
                 is_our_url_original, final_stance,
                 neo4j_result["matched_claim_id"], neo4j_result["similarity"],
+                neo4j_result["stance_method"],
+                neo4j_result["stance_model_version"],
+                neo4j_result["stance_prompt_version"],
             ))
+            record_claim_assessment(
+                cur,
+                claim_id=claim_id,
+                stage="STAGE_5",
+                stance=final_stance,
+                matched_claim_id=neo4j_result["matched_claim_id"],
+                similarity=neo4j_result["similarity"],
+                method=neo4j_result["stance_method"],
+                model_version=neo4j_result["stance_model_version"],
+                prompt_version=neo4j_result["stance_prompt_version"],
+            )
         pg_conn.commit()
     except Exception:
         if not pg_conn.closed:

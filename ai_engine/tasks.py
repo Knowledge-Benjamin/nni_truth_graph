@@ -14,6 +14,7 @@ if project_root not in sys.path:
 PIPELINE_ENTRYPOINTS = {
     "1_ingest.py":         "ingest_urls",
     "2_scrape.py":         "process_scraping_queue",
+    "2a_video_scrape.py":  "process_video",
     "3_classification.py": "process_classification_queue",
     "4_extraction.py":     "process_extraction_queue",
     "5_resolution.py":     "process_resolution_queue",
@@ -30,9 +31,7 @@ def launch_pipeline_stage(self, script_name: str):
     
     func_name = PIPELINE_ENTRYPOINTS.get(script_name)
     if not func_name:
-        msg = f"[Celery Worker] Unknown pipeline stage: {script_name}"
-        print(msg)
-        return msg
+        raise ValueError(f"[Celery Worker] Unknown pipeline stage: {script_name}")
 
     module_name = script_name.replace('.py', '')
     module_path = f"ai_engine.pipeline.{module_name}"
@@ -41,12 +40,14 @@ def launch_pipeline_stage(self, script_name: str):
         module = importlib.import_module(module_path)
         process_func = getattr(module, func_name, None)
         if not process_func:
-            return f"Failed to execute {script_name}: function '{func_name}' not found in module"
+            raise AttributeError(
+                f"Pipeline entrypoint '{func_name}' not found in module '{module_path}'"
+            )
         process_func()
         return f"Successfully executed {script_name} via {func_name}"
     except Exception as e:
         print(f"[Celery Worker] Error executing {script_name}: {e}")
-        return f"Error executing {script_name}: {str(e)}"
+        raise
 
 @shared_task(bind=True)
 def run_tier3_ingestion(self):
@@ -65,4 +66,4 @@ def run_tier3_ingestion(self):
         return "Tier 3 Ingestion completed."
     except Exception as e:
         print(f"[Celery Worker] Error executing Tier 3: {e}")
-        return f"Error executing Tier 3: {str(e)}"
+        raise

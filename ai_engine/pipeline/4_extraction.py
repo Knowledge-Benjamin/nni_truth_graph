@@ -50,7 +50,7 @@ class AtomicClaim(BaseModel):
     temporal_anchor: Optional[str] = Field(None, description="When does this claim apply according to the text? e.g., '2026-02-24', 'Future', 'Ongoing', 'In the 1990s', '27th Feb 2025'.")
     spatial_anchor: Optional[str] = Field(None, description="Where did this event or fact take place? e.g., 'Mexico', 'MIT University in Mexico', 'New York City'. Leave empty if not applicable.")
     is_verifiable: bool = Field(description="True if this claim can be objectively proven true or false. False if it is subjective opinion or unprovable.")
-    quote_context: Optional[str] = Field(None, description="A brief verbatim snippet from the article that supports this claim. CRITICAL: use only single-quote characters (') inside this field — NEVER raw double-quote characters (\"). Replace any double quotes in the source text with single quotes.")
+    quote_context: Optional[str] = Field(None, description="A brief exact, verbatim snippet from the supplied source text that supports this claim. Preserve spelling, punctuation, and quotation marks exactly as they appear.")
     extraction_confidence: float = Field(description="Score from 0.0 to 1.0 indicating how confident you are in this extraction. Penalize vague language.")
     epistemic_domain: str = Field(description="The Non-Overlapping Magisteria domain. MUST be exactly one of: 'EMPIRICAL' (science/news/history), 'THEOLOGICAL' (religion/divinity), 'PHILOSOPHICAL', or 'LEXICAL'.")
 
@@ -58,7 +58,8 @@ class ClaimExtractionList(BaseModel):
     """Root wrapper object containing all extracted atomic claims."""
     claims: list[AtomicClaim]
 
-PROMPT_VERSION = "v2.1-gemma-strict"
+PROMPT_VERSION = "v2.2-exact-source-passage"
+MODEL_ROUTE = "TIER_HEAVY"
 
 
 def determine_next_article_status(retryable_failure: bool, extraction_failed_permanently: bool, chunk_index: int, total_chunks: int, extraction_attempts: int) -> str:
@@ -215,7 +216,7 @@ Your output must EXACTLY match this structure:
       "temporal_anchor": "Time or Date",
       "spatial_anchor": "Location",
       "is_verifiable": true,
-      "quote_context": "'Exact snippet with single quotes only'",
+      "quote_context": "Exact source substring, preserving punctuation and quotation marks",
       "extraction_confidence": 0.9,
       "epistemic_domain": "EMPIRICAL"
     }}
@@ -229,6 +230,53 @@ Date: {date}
 Content:
 {text}
 """
+
+
+def classify_source_passage(
+    source_text: str,
+    quote_context: Optional[str],
+    visual_narrative: str = "",
+    is_transcribed_media: bool = False,
+    is_translated_transcript: bool = False,
+) -> dict:
+    """Classify a model-selected passage without claiming generated text is source text."""
+    if not quote_context:
+        return {
+            "verbatim": False,
+            "origin": "MISSING",
+            "start": None,
+            "end": None,
+        }
+
+    start = source_text.find(quote_context)
+    if start >= 0:
+        return {
+            "verbatim": not is_transcribed_media,
+            "origin": (
+                "TRANSLATED_TRANSCRIPT"
+                if is_transcribed_media and is_translated_transcript
+                else "CAPTURED_TRANSCRIPT"
+                if is_transcribed_media
+                else "SOURCE_DOCUMENT"
+            ),
+            "start": start,
+            "end": start + len(quote_context),
+        }
+
+    if visual_narrative and quote_context in visual_narrative:
+        return {
+            "verbatim": False,
+            "origin": "MODEL_GENERATED_VISUAL_NARRATIVE",
+            "start": None,
+            "end": None,
+        }
+
+    return {
+        "verbatim": False,
+        "origin": "UNMATCHED_MODEL_PASSAGE",
+        "start": None,
+        "end": None,
+    }
 
 
 from typing import Optional
@@ -393,7 +441,10 @@ def extraction_worker(worker_id):
                                 WHERE id = (SELECT id FROM selected)
                                 RETURNING id, title, author, publish_date, raw_text, url_id
                             )
-                            SELECT u.id, u.title, u.author, u.publish_date, u.raw_text, s.epistemic_trust_score, urls.metadata
+                            SELECT u.id, u.title, u.author, u.publish_date, u.raw_text,
+                                   s.epistemic_trust_score,
+                                   COALESCE(urls.metadata, '{{}}'::jsonb) ||
+                                   COALESCE(u.metadata, '{{}}'::jsonb)
                             FROM updated u
                             JOIN raw_urls urls ON u.url_id = urls.id
                             JOIN sources s ON urls.source_id = s.id;
@@ -424,7 +475,8 @@ def extraction_worker(worker_id):
                     CHUNK_SIZE = 800
                     OVERLAP = 100
                 
-                    text_to_process = raw_text or ""
+                    source_document_text = raw_text or ""
+                    text_to_process = source_document_text
                 
                     # --- NEW: VLM SCENE EXTRACTION ---
                     visual_scene_desc = ""
@@ -478,12 +530,13 @@ def extraction_worker(worker_id):
                         chunk_attempt = 0
                         chunk_succeeded = False
                         parsed_claims = []
+                        used_model_version = f"{MODEL_ROUTE} (provider model not reported)"
 
                         while chunk_attempt < CHUNK_RETRIES and not chunk_succeeded:
                             chunk_attempt += 1
                             try:
                                 response_obj = groq_pool.chat_completions_create(
-                                    model='TIER_HEAVY',
+                                    model=MODEL_ROUTE,
                                     messages=[
                                         {"role": "system", "content": "You are a specialized Knowledge Graph extraction engine. You must output ONLY valid JSON without any markdown formatting or code blocks."},
                                         {"role": "user", "content": prompt}
@@ -491,6 +544,13 @@ def extraction_worker(worker_id):
                                     temperature=0.1,
                                     response_format={"type": "json_object"}
                                 )
+                                response_model = (
+                                    response_obj.get("model")
+                                    if isinstance(response_obj, dict)
+                                    else getattr(response_obj, "model", None)
+                                )
+                                if response_model:
+                                    used_model_version = str(response_model)
                                 raw_text = groq_pool.extract_text_from_response(response_obj)
                                 if raw_text is None:
                                     if isinstance(response_obj, dict):
@@ -554,6 +614,14 @@ def extraction_worker(worker_id):
                                         0.5 if claim.extraction_confidence is None
                                         else float(claim.extraction_confidence)
                                     )
+                                    quote_context = str(claim.quote_context or "")
+                                    passage_audit = classify_source_passage(
+                                        source_document_text,
+                                        quote_context,
+                                        visual_scene_desc,
+                                        is_transcribed_media=bool(meta_dict.get("transcription_origin")),
+                                        is_translated_transcript=bool(meta_dict.get("translation_text")),
+                                    )
 
                                     preliminary_score = scorer.calculate_epistemic_score(
                                         extraction_confidence=adjusted_conf,
@@ -573,6 +641,15 @@ def extraction_worker(worker_id):
                                         "epistemic_domain": getattr(claim, "epistemic_domain", "EMPIRICAL"),
                                         "subject_entity_type": claim.subject_entity_type,
                                         "object_entity_type": claim.object_entity_type,
+                                        "source_passage_verbatim": passage_audit["verbatim"],
+                                        "source_passage_origin": passage_audit["origin"],
+                                        "source_passage_start": passage_audit["start"],
+                                        "source_passage_end": passage_audit["end"],
+                                        "model_route": MODEL_ROUTE,
+                                        "transcription_origin": meta_dict.get("transcription_origin"),
+                                        "transcription_provider": meta_dict.get("transcription_provider"),
+                                        "transcription_language": meta_dict.get("transcription_language"),
+                                        "translation_applied": bool(meta_dict.get("translation_text")),
                                     })
 
                                     THREAT_KEYWORDS = ["explosion", "strike", "kidnapping", "breach", "fire", "attack", "casualty", "riot", "terror", "lockdown"]
@@ -607,9 +684,9 @@ def extraction_worker(worker_id):
                                         """, (
                                                 article_id, clean_subj, claim_statement, clean_pred, clean_obj,
                                             str(claim.temporal_anchor or "")[:255],
-                                            str(claim.spatial_anchor or "")[:255], bool(claim.is_verifiable), str(claim.quote_context or ""),
+                                            str(claim.spatial_anchor or "")[:255], bool(claim.is_verifiable), quote_context,
                                             adjusted_conf, preliminary_score,
-                                            'gemma-4-heavy-tier/router', PROMPT_VERSION, ai_metadata,
+                                            used_model_version, PROMPT_VERSION, ai_metadata,
                                             meta_dict.get("investigation_id")
                                         ))
                                         ins_row = cursor.fetchone()

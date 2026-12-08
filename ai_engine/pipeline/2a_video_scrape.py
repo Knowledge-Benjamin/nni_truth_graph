@@ -3,9 +3,11 @@ import sys
 import time
 import json
 import base64
+import hashlib
 import math
 import requests
 import psycopg2
+import shutil
 from psycopg2.extras import Json
 from datetime import datetime
 from dotenv import load_dotenv
@@ -25,6 +27,24 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 VIDEO_DOMAINS = ('youtube.com', 'youtu.be', 'tiktok.com', 'x.com', 'twitter.com', 'vimeo.com', 'instagram.com')
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
+SNAPSHOT_DIR = os.path.join(PROJECT_ROOT, 'snapshots')
+
+
+def _archive_video(video_path: str, url: str) -> tuple[str, str]:
+    digest = hashlib.sha256()
+    with open(video_path, 'rb') as video_file:
+        for block in iter(lambda: video_file.read(1024 * 1024), b''):
+            digest.update(block)
+    sha256 = digest.hexdigest()
+    url_hash = hashlib.sha256(url.encode('utf-8')).hexdigest()[:8]
+    extension = os.path.splitext(video_path)[1].lower() or '.video'
+    os.makedirs(SNAPSHOT_DIR, exist_ok=True)
+    filename = f"{sha256[:16]}_{url_hash}{extension}"
+    snapshot_path = os.path.join(SNAPSHOT_DIR, filename)
+    if not os.path.exists(snapshot_path):
+        shutil.copy2(video_path, snapshot_path)
+    return sha256, os.path.relpath(snapshot_path, PROJECT_ROOT)
 
 def extract_keyframes(video_path: str, max_frames: int = 5) -> list[str]:
     """Returns base64 encoded jpeg frames."""
@@ -125,6 +145,7 @@ def process_video():
                     'simulate': False
                 }
                 
+                actual_filename = None
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info = ydl.extract_info(url, download=True)
@@ -138,20 +159,28 @@ def process_video():
                     # 3. Audio Transcription (Sunbird STT -> Translation -> Whisper Fallback)
                     print(f"      -> Transcribing audio with Sunbird AI STT...")
                     from ai_engine.core.sunbird_api import SunbirdClient
+                    transcription_provider = None
+                    transcript_language = None
+                    source_transcript = None
+                    translation_text = None
                     try:
                         # Try Sunbird API first for African language context
                         raw_text = SunbirdClient.transcribe_audio(actual_filename)
                         
                         if raw_text:
+                            transcription_provider = "SunbirdClient.transcribe_audio"
+                            source_transcript = raw_text
                             # Sunbird transcribes, now we check if we need to translate the transcription
                             from langdetect import detect
                             try:
                                 detected_lang = detect(raw_text)
+                                transcript_language = detected_lang
                                 if detected_lang != 'en':
                                     print(f"      -> [TRANSLATION] Detected non-English audio ({detected_lang}). Translating...")
                                     translated = SunbirdClient.translate_to_english(raw_text)
                                     if translated and translated != raw_text:
-                                        raw_text = translated
+                                        translation_text = translated
+                                        raw_text = translation_text
                             except Exception as lang_e:
                                 print(f"      -> [LANGDETECT ERROR] {lang_e}")
                         else:
@@ -166,6 +195,8 @@ def process_video():
                                   model="whisper-large-v3-turbo"
                                 )
                             raw_text = transcription.text
+                            source_transcript = raw_text
+                            transcription_provider = "whisper-large-v3-turbo"
                         except Exception as e:
                              print(f"      -> [Audio Warning] {e}")
                              raw_text = "[No audio or transcription failed]"
@@ -174,13 +205,14 @@ def process_video():
                     frames_b64 = extract_keyframes(actual_filename, max_frames=5)
                     
                     # Cleanup immediately
-                    if os.path.exists(actual_filename):
-                        os.remove(actual_filename)
-                        
                     if len(raw_text) < 10 and not frames_b64:
+                        if os.path.exists(actual_filename):
+                            os.remove(actual_filename)
                         cursor.execute("UPDATE raw_urls SET status = 'FAILED_NO_ACCESS' WHERE id = %s", (url_id,))
                         print(f"      -> [DEAD-END] Extracted neither audio nor frames.")
                         continue
+
+                    video_sha256, snapshot_path = _archive_video(actual_filename, url)
                         
                     # 5. Insert into raw_articles
                     title = info.get('title', 'Unknown Video')
@@ -192,12 +224,30 @@ def process_video():
                          except: pass
 
                     cursor.execute("""
-                        INSERT INTO raw_articles (url_id, title, author, publish_date, raw_text, status)
-                        VALUES (%s, %s, %s, %s, %s, 'PENDING_CLASSIFICATION')
+                        INSERT INTO raw_articles (
+                            url_id, title, author, publish_date, raw_text, status,
+                            content_sha256, snapshot_path, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, 'PENDING_CLASSIFICATION', %s, %s, %s)
                         RETURNING id;
-                    """, (url_id, title, author, pub_date, raw_text))
+                    """, (
+                        url_id, title, author, pub_date, raw_text,
+                        video_sha256, snapshot_path,
+                        Json({
+                            "source_media_type": "VIDEO",
+                            "transcription_origin": "SPEECH_TO_TEXT",
+                            "transcription_provider": transcription_provider,
+                            "transcription_language": transcript_language,
+                            "source_transcript": source_transcript,
+                            "translation_text": translation_text,
+                        }),
+                    ))
                     
                     article_id = cursor.fetchone()[0]
+                    try:
+                        os.remove(actual_filename)
+                    except OSError as cleanup_error:
+                        print(f"      -> [TEMP FILE WARNING] Could not remove {actual_filename}: {cleanup_error}")
                     
                     # 6. Deepfake Backend Detection
                     if frames_b64:
@@ -248,7 +298,9 @@ def process_video():
                                 
                                 # Save keyframes into raw_articles metadata so stage 4 can VLM them
                                 cursor.execute("""
-                                    UPDATE raw_articles SET metadata = %s WHERE id = %s
+                                    UPDATE raw_articles
+                                    SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb
+                                    WHERE id = %s
                                 """, (Json({"video_keyframes": frames_b64}), article_id))
                                 
                         except Exception as e:
@@ -261,7 +313,12 @@ def process_video():
                     
                 except Exception as vid_err:
                     print(f"      -> [ERROR] Failed to process {url}: {vid_err}")
-                    if os.path.exists(tmp_path): os.remove(tmp_path)
+                    for video_path in {tmp_path, actual_filename}:
+                        if video_path and os.path.exists(video_path):
+                            try:
+                                os.remove(video_path)
+                            except OSError as cleanup_error:
+                                print(f"      -> [TEMP FILE WARNING] Could not remove {video_path}: {cleanup_error}")
                     
                     new_retry = retry_count + 1
                     if new_retry >= 3:

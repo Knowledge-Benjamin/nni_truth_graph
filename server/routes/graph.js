@@ -7,6 +7,8 @@
 
 const { Router } = require('express');
 const rateLimit = require('express-rate-limit');
+const fs = require('fs');
+const path = require('path');
 const { authenticateAdmin, requireAdmin } = require('./auth');
 const router = Router();
 
@@ -157,36 +159,6 @@ router.get('/entity/:name/article', async (req, res) => {
     } catch (error) {
         console.error('Error fetching article:', error);
         res.status(500).json({ error: 'Failed to fetch article' });
-    } finally {
-        await session.close();
-    }
-});
-
-// ─── GET /api/claim/:id ──────────────────────────────────────────────────────
-router.get('/claim/:id', async (req, res) => {
-    const { id } = req.params;
-    const session = neo4j(req).session();
-    try {
-        const result = await session.run(`
-            MATCH (c:Claim {id: $id})
-            OPTIONAL MATCH (c)-[:HAS_SUBJECT]->(subj:Entity)
-            OPTIONAL MATCH (c)-[:HAS_OBJECT]->(obj:Entity)
-            OPTIONAL MATCH (c)-[:SUPPORTED_BY]->(ev:Evidence)
-            RETURN c AS claim, subj AS subject, obj AS object, collect(ev) AS evidences
-        `, { id });
-
-        if (!result.records.length) return res.status(404).json({ error: 'Claim not found' });
-
-        const rec = result.records[0];
-        res.json({
-            claim: toPlain(rec.get('claim').properties),
-            subject: rec.get('subject') ? toPlain(rec.get('subject').properties) : null,
-            object: rec.get('object') ? toPlain(rec.get('object').properties) : null,
-            evidences: rec.get('evidences').map(e => toPlain(e.properties))
-        });
-    } catch (e) {
-        console.error(e);
-        res.status(500).json({ error: String(e) });
     } finally {
         await session.close();
     }
@@ -671,6 +643,8 @@ router.get('/claim/:id', async (req, res) => {
     try {
         const r = await session.run(`
       MATCH (c:Claim {id: $id})
+      OPTIONAL MATCH (c)-[:HAS_SUBJECT]->(subj:Entity)
+      OPTIONAL MATCH (c)-[:HAS_OBJECT]->(obj:Entity)
       OPTIONAL MATCH (c)-[:SUPPORTED_BY]->(ev:Evidence)
       OPTIONAL MATCH (c)-[:FIRST_REPORTED_BY]->(orig:Source)
       OPTIONAL MATCH (c)-[:EXTRACTED_FROM]->(a:Article)-[:PUBLISHED_BY]->(src:Source)
@@ -682,6 +656,8 @@ router.get('/claim/:id', async (req, res) => {
         valid_from:  toString(c.valid_from),
         valid_until: toString(c.valid_until)
       } AS claim,
+      head(collect(DISTINCT subj {.*})) AS subject,
+      head(collect(DISTINCT obj {.*}))  AS object,
       collect(DISTINCT ev {.*})        AS evidence,
       orig.name                        AS original_source,
       src.name                         AS published_by,
@@ -695,12 +671,341 @@ router.get('/claim/:id', async (req, res) => {
         if (!r.records.length)
             return res.status(404).json({ error: 'Claim not found' });
 
-        res.json(toPlain(r.records[0].toObject()));
+        const claimDetails = toPlain(r.records[0].toObject());
+        const pgClient = await pgPool(req).connect();
+        let auditRecord;
+        try {
+            const auditResult = await pgClient.query(`
+                SELECT
+                    ec.id,
+                    ec.subject,
+                    ec.claim_statement,
+                    ec.predicate,
+                    ec.object_entity,
+                    ec.temporal_anchor,
+                    ec.spatial_anchor,
+                    ec.quote_context,
+                    ec.extraction_confidence,
+                    ec.model_version,
+                    ec.prompt_version,
+                    ec.ai_metadata,
+                    ec.status,
+                    ec.lifecycle,
+                    ec.created_at AS extracted_at,
+                    ra.title AS document_title,
+                    ra.author,
+                    ra.publish_date,
+                    ra.scraped_at AS captured_at,
+                    ra.content_sha256 AS document_sha256,
+                    ra.snapshot_path,
+                    ru.url AS source_url,
+                    ru.archive_url,
+                    ru.ingested_at,
+                    s.name AS publisher,
+                    s.domain AS publisher_domain,
+                    cp.internet_original_url,
+                    cp.internet_original_source,
+                    cp.internet_original_date,
+                    cp.neo4j_stance AS automated_stance,
+                    cp.neo4j_matched_claim_id AS matched_claim_id,
+                    cp.neo4j_similarity AS match_similarity,
+                    cp.stance_method,
+                    cp.stance_model_version,
+                    cp.stance_prompt_version,
+                    cp.stance_assessed_at,
+                    COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                            'stage', assessment.assessment_stage,
+                            'stance', assessment.stance,
+                            'matchedClaimId', assessment.matched_claim_id,
+                            'similarity', assessment.similarity,
+                            'method', assessment.assessment_method,
+                            'modelVersion', assessment.model_version,
+                            'promptVersion', assessment.prompt_version,
+                            'assessedAt', assessment.assessed_at
+                        ) ORDER BY assessment.assessed_at, assessment.id)
+                        FROM claim_assessment_events assessment
+                        WHERE assessment.claim_id = ec.id
+                    ), '[]'::jsonb) AS assessment_history,
+                    matched_ec.quote_context AS matched_passage,
+                    matched_ra.title AS matched_document_title,
+                    matched_ra.author AS matched_author,
+                    matched_ra.publish_date AS matched_publish_date,
+                    matched_ra.content_sha256 AS matched_document_sha256,
+                    matched_ra.snapshot_path AS matched_snapshot_path,
+                    matched_ru.url AS matched_source_url,
+                    matched_s.name AS matched_publisher,
+                    COALESCE(
+                        (ec.ai_metadata->>'source_passage_verbatim')::boolean,
+                        ec.quote_context <> ''
+                            AND POSITION(ec.quote_context IN ra.raw_text) > 0,
+                        FALSE
+                    ) AS passage_is_exact,
+                    NULLIF(
+                        CASE WHEN ec.quote_context <> ''
+                            THEN POSITION(ec.quote_context IN ra.raw_text)
+                            ELSE 0
+                        END,
+                        0
+                    ) - 1 AS passage_start,
+                    COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                            'passage', cc.quote_context,
+                            'url', COALESCE(cc.evidence_url, corroboration_ru.url),
+                            'publisher', COALESCE(cc.evidence_source, corroboration_s.name),
+                            'documentTitle', corroboration_ra.title,
+                            'author', corroboration_ra.author,
+                            'publicationDate', corroboration_ra.publish_date,
+                            'capturedAt', corroboration_ra.scraped_at,
+                            'documentSha256', corroboration_ra.content_sha256,
+                            'snapshotPath', corroboration_ra.snapshot_path,
+                            'exactMatch', CASE
+                                WHEN cc.quote_context IS NULL OR corroboration_ra.raw_text IS NULL
+                                    THEN FALSE
+                                ELSE POSITION(cc.quote_context IN corroboration_ra.raw_text) > 0
+                            END
+                        ) ORDER BY cc.discovered_at)
+                        FROM claim_corroborations cc
+                        LEFT JOIN raw_articles corroboration_ra
+                            ON corroboration_ra.id = cc.raw_article_id
+                        LEFT JOIN raw_urls corroboration_ru
+                            ON corroboration_ru.id = corroboration_ra.url_id
+                        LEFT JOIN sources corroboration_s
+                            ON corroboration_s.id = COALESCE(cc.source_id, corroboration_ru.source_id)
+                        WHERE cc.claim_id = ec.id
+                    ), '[]'::jsonb) AS related_passages,
+                    COALESCE((
+                        SELECT jsonb_agg(jsonb_build_object(
+                            'id', review.id,
+                            'reviewerId', review.reviewer_id,
+                            'reviewerEmail', review.reviewer_email,
+                            'decision', review.decision,
+                            'note', review.note,
+                            'before', review.claim_before,
+                            'after', review.claim_after,
+                            'createdAt', review.created_at
+                        ) ORDER BY review.created_at, review.id)
+                        FROM claim_review_events review
+                        WHERE review.claim_id = ec.id
+                    ), '[]'::jsonb) AS human_reviews
+                FROM extracted_claims ec
+                JOIN raw_articles ra ON ra.id = ec.article_id
+                JOIN raw_urls ru ON ru.id = ra.url_id
+                JOIN sources s ON s.id = ru.source_id
+                LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
+                LEFT JOIN extracted_claims matched_ec
+                    ON matched_ec.id::text = cp.neo4j_matched_claim_id
+                LEFT JOIN raw_articles matched_ra ON matched_ra.id = matched_ec.article_id
+                LEFT JOIN raw_urls matched_ru ON matched_ru.id = matched_ra.url_id
+                LEFT JOIN sources matched_s ON matched_s.id = matched_ru.source_id
+                WHERE ec.id::text = $1
+            `, [String(claimDetails.claim?.id)]);
+            auditRecord = auditResult.rows[0] || null;
+        } finally {
+            pgClient.release();
+        }
+
+        if (!auditRecord) {
+            return res.status(404).json({
+                error: 'Claim exists in the graph but has no matching PostgreSQL extraction record'
+            });
+        }
+
+        const metadata = auditRecord.ai_metadata || {};
+        const sourcePassage = {
+            text: auditRecord.quote_context,
+            exactMatch: auditRecord.passage_is_exact,
+            origin: metadata.source_passage_origin || (
+                auditRecord.passage_is_exact ? 'LEGACY_SOURCE_TEXT_MATCH' : 'LEGACY_UNVERIFIED'
+            ),
+            start: metadata.source_passage_start ?? auditRecord.passage_start,
+            end: metadata.source_passage_end ?? (
+                auditRecord.passage_start === null
+                    ? null
+                    : auditRecord.passage_start + String(auditRecord.quote_context || '').length
+            )
+        };
+        const audit = {
+            sourceDocument: {
+                url: auditRecord.source_url,
+                originalUrl: auditRecord.internet_original_url,
+                originalSource: auditRecord.internet_original_source,
+                title: auditRecord.document_title,
+                publisher: auditRecord.publisher,
+                publisherDomain: auditRecord.publisher_domain,
+                author: auditRecord.author,
+                publicationDate: auditRecord.publish_date,
+                ingestedAt: auditRecord.ingested_at,
+                capturedAt: auditRecord.captured_at,
+                archivedUrl: auditRecord.archive_url,
+                sha256: auditRecord.document_sha256,
+                snapshotPath: auditRecord.snapshot_path
+            },
+            sourcePassage,
+            relatedPassages: auditRecord.related_passages,
+            assessmentHistory: auditRecord.assessment_history,
+            extraction: {
+                statement: auditRecord.claim_statement,
+                subject: auditRecord.subject,
+                predicate: auditRecord.predicate,
+                object: auditRecord.object_entity,
+                temporalAnchor: auditRecord.temporal_anchor,
+                spatialAnchor: auditRecord.spatial_anchor,
+                extractedAt: auditRecord.extracted_at,
+                modelVersion: auditRecord.model_version,
+                promptVersion: auditRecord.prompt_version,
+                confidence: auditRecord.extraction_confidence,
+                passageMatchOrigin: sourcePassage.origin
+            },
+            automatedAssessment: auditRecord.automated_stance ? {
+                stance: auditRecord.automated_stance,
+                matchedClaimId: auditRecord.matched_claim_id,
+                similarity: auditRecord.match_similarity,
+                method: auditRecord.stance_method || 'MODEL_INFERRED_LEGACY_METHOD_UNKNOWN',
+                modelVersion: auditRecord.stance_model_version,
+                promptVersion: auditRecord.stance_prompt_version,
+                assessedAt: auditRecord.stance_assessed_at,
+                matchedPassage: auditRecord.matched_passage ? {
+                    text: auditRecord.matched_passage,
+                    url: auditRecord.matched_source_url,
+                    publisher: auditRecord.matched_publisher,
+                    title: auditRecord.matched_document_title,
+                    author: auditRecord.matched_author,
+                    publicationDate: auditRecord.matched_publish_date,
+                    documentSha256: auditRecord.matched_document_sha256,
+                    snapshotPath: auditRecord.matched_snapshot_path
+                } : null,
+                isSourceVerification: false
+            } : null,
+            humanReview: {
+                currentStatus: auditRecord.status,
+                currentLifecycle: auditRecord.lifecycle,
+                events: auditRecord.human_reviews
+            }
+        };
+
+        res.json({
+            ...claimDetails,
+            evidences: claimDetails.evidence,
+            audit
+        });
     } catch (e) {
         console.error(e);
         res.status(500).json({ error: String(e) });
     } finally {
         await session.close();
+    }
+});
+
+router.get('/claim/:id/source', async (req, res) => {
+    const { id } = req.params;
+    if (!/^[1-9]\d*$/.test(id)) {
+        return res.status(400).json({ error: 'Invalid claim id' });
+    }
+
+    const client = await pgPool(req).connect();
+    try {
+        const { rows } = await client.query(`
+            SELECT ra.raw_text, ra.content_sha256, ra.snapshot_path,
+                   ra.title, ra.author, ra.publish_date, ra.scraped_at,
+                   ra.metadata,
+                   ru.url, ru.archive_url, ru.ingested_at, s.name AS publisher
+            FROM extracted_claims ec
+            JOIN raw_articles ra ON ra.id = ec.article_id
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            JOIN sources s ON s.id = ru.source_id
+            WHERE ec.id = $1
+        `, [Number(id)]);
+
+        if (!rows.length) {
+            return res.status(404).json({ error: 'Captured source document not found' });
+        }
+
+        const source = rows[0];
+        const documentMetadata = source.metadata || {};
+        const requestedTranscript = req.query?.transcript === 'source';
+        const capturedText = requestedTranscript
+            ? documentMetadata.source_transcript
+            : source.raw_text;
+        if (requestedTranscript && !capturedText) {
+            return res.status(404).json({ error: 'Original speech-to-text transcript was not captured' });
+        }
+        res.set({
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': `inline; filename="claim-${id}-${requestedTranscript ? 'original-transcript' : 'captured-source'}.txt"`,
+            'X-Content-Type-Options': 'nosniff',
+            'X-Document-SHA256': source.content_sha256 || '',
+            'X-Document-Snapshot': source.snapshot_path || '',
+            'X-Document-Text-Origin': requestedTranscript
+                ? 'SPEECH_TO_TEXT'
+                : documentMetadata.translation_text
+                    ? 'TRANSLATED_TRANSCRIPT'
+                    : documentMetadata.transcription_origin
+                        ? 'CAPTURED_TRANSCRIPT'
+                        : 'SOURCE_DOCUMENT',
+            'X-Source-URL': source.url || '',
+            'X-Source-Archive-URL': source.archive_url || ''
+        });
+        res.send(capturedText);
+    } catch (error) {
+        console.error('Error fetching captured claim source:', error);
+        res.status(500).json({ error: 'Failed to fetch captured source document' });
+    } finally {
+        client.release();
+    }
+});
+
+router.get('/claim/:id/source-file', async (req, res) => {
+    const { id } = req.params;
+    if (!/^[1-9]\d*$/.test(id)) {
+        return res.status(400).json({ error: 'Invalid claim id' });
+    }
+
+    const client = await pgPool(req).connect();
+    try {
+        const { rows } = await client.query(`
+            SELECT ra.snapshot_path
+            FROM extracted_claims ec
+            JOIN raw_articles ra ON ra.id = ec.article_id
+            WHERE ec.id = $1
+        `, [Number(id)]);
+        if (!rows.length || !rows[0].snapshot_path) {
+            return res.status(404).json({ error: 'Captured source snapshot is not available' });
+        }
+
+        const filename = String(rows[0].snapshot_path).replace(/\\/g, '/').split('/').pop();
+        if (!/^[a-f0-9]{16}_[a-f0-9]{8}(?:\.html\.gz|\.(?:mp4|webm|mkv|mov|m4v|avi|flv|mpeg|3gp|ts|video))$/i.test(filename)) {
+            return res.status(404).json({ error: 'Captured source snapshot path is invalid' });
+        }
+
+        const snapshotRoot = path.resolve(__dirname, '../../snapshots');
+        const snapshotPath = path.resolve(snapshotRoot, filename);
+        if (path.dirname(snapshotPath) !== snapshotRoot) {
+            return res.status(404).json({ error: 'Captured source snapshot path is invalid' });
+        }
+        try {
+            const stat = await fs.promises.stat(snapshotPath);
+            if (!stat.isFile()) {
+                return res.status(404).json({ error: 'Captured source snapshot is not available on this server' });
+            }
+        } catch (error) {
+            if (error.code === 'ENOENT') {
+                return res.status(404).json({ error: 'Captured source snapshot is not available on this server' });
+            }
+            throw error;
+        }
+
+        res.download(snapshotPath, filename, error => {
+            if (error && !res.headersSent) {
+                console.error('Error downloading captured source snapshot:', error);
+                res.status(500).json({ error: 'Failed to download captured source snapshot' });
+            }
+        });
+    } catch (error) {
+        console.error('Error fetching captured source snapshot:', error);
+        res.status(500).json({ error: 'Failed to fetch captured source snapshot' });
+    } finally {
+        client.release();
     }
 });
 
@@ -931,6 +1236,17 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
 
     try {
         await client.query('BEGIN');
+        const existingClaim = await client.query(`
+            SELECT id, subject, claim_statement, predicate, object_entity,
+                   quote_context, status, lifecycle, ai_metadata
+            FROM extracted_claims
+            WHERE id = $1
+            FOR UPDATE
+        `, [claimId]);
+        if (existingClaim.rowCount === 0 || existingClaim.rows[0].status !== 'HUMAN_REVIEW') {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'Claim is not pending human review' });
+        }
 
         const statusMap = {
             APPROVE: 'PROCESSING', REJECT: 'AUTO_REJECT',
@@ -957,7 +1273,8 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
                       ELSE ai_metadata
                   END
             WHERE id = $5 AND status = 'HUMAN_REVIEW'
-            RETURNING id
+            RETURNING id, subject, claim_statement, predicate, object_entity,
+                      quote_context, status, lifecycle, ai_metadata
         `, [
             statusMap[decision],
             stageMap[decision],
@@ -969,6 +1286,22 @@ router.post('/human-review/:id/resolve', requireAdmin, async (req, res) => {
             await client.query('ROLLBACK');
             return res.status(409).json({ error: 'Claim is not pending human review' });
         }
+
+        await client.query(`
+            INSERT INTO claim_review_events (
+                claim_id, reviewer_id, reviewer_email, decision, note,
+                claim_before, claim_after
+            )
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
+        `, [
+            claimId,
+            req.user?.id || null,
+            req.user?.email || null,
+            decision,
+            note || null,
+            JSON.stringify(existingClaim.rows[0]),
+            JSON.stringify(claimUpdate.rows[0])
+        ]);
 
         // 2. Persist the graph update intent with the PostgreSQL decision.
         await client.query(`

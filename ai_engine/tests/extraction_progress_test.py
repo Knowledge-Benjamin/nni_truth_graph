@@ -46,3 +46,56 @@ def test_stale_recovery_preserves_saved_chunk_progress():
     assert connection.committed is True
     assert len(connection.fake_cursor.statements) == 1
     assert "UPDATE raw_articles" in connection.fake_cursor.statements[0]
+
+
+def test_source_passage_requires_exact_source_text_match():
+    passage = "A $40 processing fee."
+
+    exact = MODULE.classify_source_passage(
+        f"Applicants pay {passage}",
+        passage,
+    )
+    punctuation_mismatch = MODULE.classify_source_passage(
+        "Applicants pay a $40 processing fee",
+        passage,
+    )
+    unmatched = MODULE.classify_source_passage(
+        "Applicants pay an application fee.",
+        passage,
+    )
+
+    assert exact == {
+        "verbatim": True,
+        "origin": "SOURCE_DOCUMENT",
+        "start": 15,
+        "end": 36,
+    }
+    assert punctuation_mismatch["verbatim"] is False
+    assert punctuation_mismatch["origin"] == "UNMATCHED_MODEL_PASSAGE"
+    assert unmatched["origin"] == "UNMATCHED_MODEL_PASSAGE"
+
+
+def test_transcripts_and_visual_narratives_are_not_reported_as_verbatim_source():
+    transcript = MODULE.classify_source_passage(
+        "They asked me to pay the fee.",
+        "pay the fee",
+        is_transcribed_media=True,
+    )
+    translated_transcript = MODULE.classify_source_passage(
+        "They asked me to pay the fee.",
+        "pay the fee",
+        is_transcribed_media=True,
+        is_translated_transcript=True,
+    )
+    visual_narrative = MODULE.classify_source_passage(
+        "Original transcript.",
+        "A person hands over a document.",
+        visual_narrative="A person hands over a document.",
+    )
+
+    assert transcript["verbatim"] is False
+    assert transcript["origin"] == "CAPTURED_TRANSCRIPT"
+    assert translated_transcript["verbatim"] is False
+    assert translated_transcript["origin"] == "TRANSLATED_TRANSCRIPT"
+    assert visual_narrative["verbatim"] is False
+    assert visual_narrative["origin"] == "MODEL_GENERATED_VISUAL_NARRATIVE"

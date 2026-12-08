@@ -98,6 +98,25 @@ def _build_claim_key(claim: dict) -> tuple[str, str, str, str, str, str]:
     return (subject, predicate, object_entity, temporal, spatial, fingerprint)
 
 
+def _choose_canonical_claim(candidates: list[dict]) -> dict | None:
+    """Choose the highest-scoring candidate, breaking ties by numeric then lexical ID."""
+    if not candidates:
+        return None
+
+    def sort_key(claim: dict) -> tuple[float, tuple[int, int | str]]:
+        claim_id = str(claim.get("id", ""))
+        try:
+            id_key = (0, int(claim_id))
+        except ValueError:
+            id_key = (1, claim_id)
+        score = _coerce_unit_score(
+            claim.get("epistemic_score"), "epistemic_score", default=0.0
+        )
+        return (-score, id_key)
+
+    return min(candidates, key=sort_key)
+
+
 def _embed_text(text: str) -> list | None:
     """768-dim embedding via shared InferencePool endpoint."""
     try:
@@ -159,20 +178,35 @@ def write_claim_to_graph(session, claim: dict):
     session.run("""
         MERGE (a:Article {url: $url})
           ON CREATE SET a.title = $title,
+                        a.author = $author,
+                        a.publish_date = $publish_date,
+                        a.captured_at = $captured_at,
+                        a.ingested_at = $ingested_at,
                         a.created_at = datetime(),
                         a.content_sha256 = $sha256,
-                        a.snapshot_path = $snap
-          ON MATCH SET  a.content_sha256 = CASE
-                          WHEN $sha256 IS NOT NULL AND $sha256 <> '' THEN $sha256
-                          ELSE a.content_sha256 END
+                        a.snapshot_path = $snap,
+                        a.archive_url = $archive_url
+          ON MATCH SET
+                        a.author = coalesce($author, a.author),
+                        a.publish_date = coalesce($publish_date, a.publish_date),
+                        a.captured_at = coalesce($captured_at, a.captured_at),
+                        a.ingested_at = coalesce($ingested_at, a.ingested_at),
+                        a.content_sha256 = coalesce($sha256, a.content_sha256),
+                        a.snapshot_path = coalesce($snap, a.snapshot_path),
+                        a.archive_url = coalesce($archive_url, a.archive_url)
         WITH a
         MATCH (src:Source {name: $source_name})
         MERGE (a)-[:PUBLISHED_BY]->(src)
     """, url=claim["article_url"] or "",
          title=claim["article_title"] or "",
+         author=claim.get("author"),
+         publish_date=str(claim.get("publish_date") or "") or None,
+         captured_at=str(claim.get("captured_at") or "") or None,
+         ingested_at=str(claim.get("ingested_at") or "") or None,
          source_name=claim["source_name"],
-         sha256=claim.get("content_sha256") or "",
-         snap=claim.get("snapshot_path") or "")
+         sha256=claim.get("content_sha256"),
+         snap=claim.get("snapshot_path"),
+         archive_url=claim.get("archive_url"))
 
     # 4. Claim node + entity links + direct SPO edge
     session.run("""
@@ -195,13 +229,38 @@ def write_claim_to_graph(session, claim: dict):
             c.is_current            = true,
             c.lifecycle             = 'ACTIVE',
             c.verdict               = 'UNVERIFIED',
+            c.claim_statement       = $claim_statement,
             c.quote_context         = $quote,
+            c.source_passage_verbatim = $source_passage_verbatim,
+            c.source_passage_origin = $source_passage_origin,
+            c.source_passage_start  = $source_passage_start,
+            c.source_passage_end    = $source_passage_end,
+            c.model_version         = $model_version,
+            c.prompt_version        = $prompt_version,
+            c.author                = $author,
+            c.document_sha256       = $sha256,
+            c.snapshot_path         = $snapshot_path,
+            c.captured_at           = $captured_at,
+            c.ingested_at           = $ingested_at,
             c.article_title         = $article_title,
             c.source_url            = $article_url,
             c.source_name           = $source_name,
             c.publish_date          = $publish_date
           ON MATCH SET
-            c.epistemic_score = $score
+            c.epistemic_score = $score,
+            c.claim_statement = coalesce($claim_statement, c.claim_statement),
+            c.quote_context = coalesce($quote, c.quote_context),
+            c.source_passage_verbatim = $source_passage_verbatim,
+            c.source_passage_origin = $source_passage_origin,
+            c.source_passage_start = $source_passage_start,
+            c.source_passage_end = $source_passage_end,
+            c.model_version = coalesce($model_version, c.model_version),
+            c.prompt_version = coalesce($prompt_version, c.prompt_version),
+            c.author = coalesce($author, c.author),
+            c.document_sha256 = coalesce($sha256, c.document_sha256),
+            c.snapshot_path = coalesce($snapshot_path, c.snapshot_path),
+            c.captured_at = coalesce($captured_at, c.captured_at),
+            c.ingested_at = coalesce($ingested_at, c.ingested_at)
         WITH c
         MATCH (s:Entity {name: $subject}), (o:Entity {name: $object})
         MERGE (c)-[:HAS_SUBJECT]->(s)
@@ -235,13 +294,25 @@ def write_claim_to_graph(session, claim: dict):
         conf=_coerce_unit_score(claim.get("extraction_confidence"), "extraction_confidence"),
         verifiable=bool(claim["is_verifiable"]),
         fingerprint=claim.get("spo_fingerprint") or "",
+        claim_statement=claim.get("claim_statement"),
         quote=claim.get("quote_context") or "",
+        source_passage_verbatim=bool(claim.get("source_passage_verbatim")),
+        source_passage_origin=claim.get("source_passage_origin") or "UNKNOWN",
+        source_passage_start=claim.get("source_passage_start"),
+        source_passage_end=claim.get("source_passage_end"),
+        model_version=claim.get("model_version"),
+        prompt_version=claim.get("prompt_version"),
+        author=claim.get("author"),
+        sha256=claim.get("content_sha256"),
+        snapshot_path=claim.get("snapshot_path"),
+        captured_at=str(claim.get("captured_at") or "") or None,
+        ingested_at=str(claim.get("ingested_at") or "") or None,
         article_title=claim.get("article_title") or "",
         article_url=claim.get("article_url") or "",
         source_name=claim.get("source_name") or "",
-        publish_date=str(claim.get("publish_date") or ""),
+        publish_date=str(claim.get("publish_date") or "") or None,
         agent="OSINT_SYNTHETIC_AGENT" if claim.get("synthetic_osint") else "WEB_SCRAPER",
-        sha256=claim.get("content_sha256") or "")
+    )
 
     # 5. Evidence node — the raw text snippet that supports the claim
     if claim.get("quote_context"):
@@ -256,13 +327,24 @@ def write_claim_to_graph(session, claim: dict):
                 e.article_title  = $title,
                 e.published_by   = $src_name,
                 e.epistemic_conf = $conf,
+                e.is_verbatim_source_passage = $verbatim,
+                e.passage_origin = $origin,
+                e.document_sha256 = $document_sha256,
                 e.created_at     = datetime()
+              ON MATCH SET
+                e.raw_text = $quote,
+                e.is_verbatim_source_passage = $verbatim,
+                e.passage_origin = $origin,
+                e.document_sha256 = $document_sha256
             MERGE (c)-[:SUPPORTED_BY]->(e)
         """, claim_id=str(claim["id"]),
              src_url=claim["article_url"] or "",
-             quote=str(claim.get("quote_context") or "")[:2000],  # type: ignore
+             quote=str(claim.get("quote_context") or ""),
              title=claim.get("article_title") or "",
              src_name=claim.get("source_name") or "",
+             verbatim=bool(claim.get("source_passage_verbatim")),
+             origin=claim.get("source_passage_origin") or "UNKNOWN",
+             document_sha256=claim.get("content_sha256") or "",
              conf=_coerce_unit_score(
                  claim.get("extraction_confidence"), "extraction_confidence"
              ))
@@ -475,7 +557,9 @@ def mutation_worker(worker_id: int):
                                        ec.ai_metadata, ra.id,
                                        ru.metadata->>'investigation_id' as inv_id,
                                        ru.metadata->>'synthetic_osint' as synthetic_osint,
-                                       ra.content_sha256, ra.snapshot_path
+                                       ra.content_sha256, ra.snapshot_path,
+                                       ec.model_version, ec.prompt_version, ec.claim_statement,
+                                       ra.author, ra.scraped_at, ru.ingested_at, ru.archive_url
                                 FROM extracted_claims ec
                                 JOIN raw_articles ra  ON ec.article_id = ra.id
                                 JOIN raw_urls ru      ON ra.url_id = ru.id
@@ -507,7 +591,9 @@ def mutation_worker(worker_id: int):
                              orig_url, orig_src, orig_date,
                              stance, matched_id, similarity, ai_metadata, raw_article_id,
                              inv_id, synthetic_osint,
-                             content_sha256, snapshot_path) = row
+                             content_sha256, snapshot_path, model_version, prompt_version,
+                             claim_statement, author, captured_at, ingested_at,
+                             archive_url) = row
                             cur.execute("UPDATE extracted_claims SET pipeline_stage = 'STAGE_8_MUTATION_IN_PROGRESS' WHERE id = %s", (claim_id,))
                             pg_conn.commit()
 
@@ -569,7 +655,15 @@ def mutation_worker(worker_id: int):
                         extraction_confidence=conf, epistemic_score=score,
                         is_verifiable=verifiable, spo_fingerprint=fingerprint,
                         quote_context=quote,
+                        claim_statement=claim_statement,
                         article_title=art_title, publish_date=pub_date,
+                        author=author, captured_at=captured_at,
+                        ingested_at=ingested_at, archive_url=archive_url,
+                        model_version=model_version, prompt_version=prompt_version,
+                        source_passage_verbatim=ai_data.get("source_passage_verbatim"),
+                        source_passage_origin=ai_data.get("source_passage_origin"),
+                        source_passage_start=ai_data.get("source_passage_start"),
+                        source_passage_end=ai_data.get("source_passage_end"),
                         article_url=art_url, source_name=src_name,
                         source_trust=src_trust, source_tier=src_tier,
                         internet_original_url=orig_url,

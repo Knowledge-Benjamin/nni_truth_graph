@@ -1,4 +1,5 @@
 import hashlib
+from collections.abc import Mapping
 
 
 def register_search(pg_conn, investigation_id: int, lead_id, query: str, provider: str) -> int:
@@ -19,9 +20,12 @@ def register_search(pg_conn, investigation_id: int, lead_id, query: str, provide
             (investigation_id, lead_id, query, fingerprint, provider.strip()),
         )
         row = cur.fetchone()
-        if not row or row[0] is None:
+        if not row:
             raise RuntimeError("The investigation search ledger did not return an ID")
-        search_id = int(row[0])
+        search_id = row.get("id") if isinstance(row, Mapping) else row[0]
+        if search_id is None:
+            raise RuntimeError("The investigation search ledger did not return an ID")
+        search_id = int(search_id)
     pg_conn.commit()
     return search_id
 

@@ -143,7 +143,10 @@ async function runMigrations() {
                     publish_date TIMESTAMP WITH TIME ZONE,
                     raw_text TEXT NOT NULL,
                     status TEXT DEFAULT 'PENDING_EXTRACTION',
-                    scraped_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    scraped_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    content_sha256 TEXT,
+                    snapshot_path TEXT,
+                    metadata JSONB
                 );
             `);
             
@@ -377,6 +380,187 @@ async function runMigrations() {
         `);
         
         console.log('[Migrations] ✓ graph_outbox ready');
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS claim_review_events (
+                id BIGSERIAL PRIMARY KEY,
+                claim_id INTEGER NOT NULL REFERENCES extracted_claims(id) ON DELETE CASCADE,
+                reviewer_id INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+                reviewer_email TEXT,
+                decision VARCHAR(16) NOT NULL
+                    CHECK (decision IN ('APPROVE', 'REJECT', 'RETRACT')),
+                note TEXT,
+                claim_before JSONB NOT NULL,
+                claim_after JSONB NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_claim_review_events_claim
+                ON claim_review_events (claim_id, created_at);
+        `);
+
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS claim_assessment_events (
+                id BIGSERIAL PRIMARY KEY,
+                claim_id INTEGER NOT NULL REFERENCES extracted_claims(id) ON DELETE CASCADE,
+                assessment_stage VARCHAR(16) NOT NULL
+                    CHECK (assessment_stage IN ('STAGE_5', 'STAGE_7')),
+                stance VARCHAR(50) NOT NULL,
+                matched_claim_id VARCHAR(255),
+                similarity FLOAT,
+                assessment_method VARCHAR(50) NOT NULL,
+                model_version TEXT,
+                prompt_version TEXT,
+                assessed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_claim_assessment_events_claim
+                ON claim_assessment_events (claim_id, assessed_at, id);
+        `);
+
+        await client.query(`
+            CREATE TABLE IF NOT EXISTS quality_evaluation_split_assignments (
+                dataset_version TEXT NOT NULL,
+                task VARCHAR(32) NOT NULL CHECK (task IN (
+                    'EXTRACTION_FIDELITY',
+                    'CITATION_ACCURACY',
+                    'DUPLICATE_MATCHING',
+                    'STANCE_CLASSIFICATION'
+                )),
+                source_group_key TEXT NOT NULL,
+                dataset_split VARCHAR(16) NOT NULL
+                    CHECK (dataset_split IN ('DEVELOPMENT', 'HOLDOUT')),
+                PRIMARY KEY (dataset_version, task, source_group_key)
+            );
+            CREATE TABLE IF NOT EXISTS quality_evaluation_cases (
+                id BIGSERIAL PRIMARY KEY,
+                case_key TEXT NOT NULL UNIQUE,
+                source_group_key TEXT NOT NULL,
+                task VARCHAR(32) NOT NULL CHECK (task IN (
+                    'EXTRACTION_FIDELITY',
+                    'CITATION_ACCURACY',
+                    'DUPLICATE_MATCHING',
+                    'STANCE_CLASSIFICATION'
+                )),
+                dataset_version TEXT NOT NULL,
+                system_version TEXT NOT NULL,
+                dataset_split VARCHAR(16) NOT NULL
+                    CHECK (dataset_split IN ('DEVELOPMENT', 'HOLDOUT')),
+                model_version TEXT,
+                source_refs JSONB NOT NULL CHECK (jsonb_typeof(source_refs) = 'array'),
+                input JSONB NOT NULL CHECK (jsonb_typeof(input) = 'object'),
+                prediction JSONB NOT NULL CHECK (jsonb_typeof(prediction) = 'object'),
+                status VARCHAR(24) NOT NULL DEFAULT 'PENDING'
+                    CHECK (status IN ('PENDING', 'NEEDS_ADJUDICATION', 'UNCERTAIN', 'ADJUDICATED')),
+                annotation JSONB,
+                annotation_note TEXT,
+                annotator_id INTEGER REFERENCES auth_users(id) ON DELETE RESTRICT,
+                gold_label JSONB,
+                adjudication_note TEXT,
+                adjudicator_id INTEGER REFERENCES auth_users(id) ON DELETE RESTRICT,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                adjudicated_at TIMESTAMP WITH TIME ZONE,
+                created_by INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE RESTRICT,
+                CHECK ((status = 'ADJUDICATED') = (gold_label IS NOT NULL)),
+                UNIQUE (dataset_version, system_version, task, source_group_key)
+            );
+            ALTER TABLE quality_evaluation_cases
+                ADD COLUMN IF NOT EXISTS system_version TEXT;
+            UPDATE quality_evaluation_cases
+                SET system_version = 'legacy-unspecified'
+                WHERE system_version IS NULL OR system_version = '';
+            ALTER TABLE quality_evaluation_cases
+                ALTER COLUMN system_version SET DEFAULT 'legacy-unspecified',
+                ALTER COLUMN system_version SET NOT NULL;
+            DO $$
+            DECLARE constraint_row RECORD;
+            BEGIN
+                FOR constraint_row IN
+                    SELECT constraint_entry.conname,
+                           ARRAY(
+                               SELECT attribute_entry.attname::text
+                               FROM unnest(constraint_entry.conkey) WITH ORDINALITY AS key_entry(attnum, ordinality)
+                               JOIN pg_attribute attribute_entry
+                                 ON attribute_entry.attrelid = constraint_entry.conrelid
+                                AND attribute_entry.attnum = key_entry.attnum
+                               ORDER BY key_entry.ordinality
+                           ) AS column_names
+                    FROM pg_constraint constraint_entry
+                    WHERE constraint_entry.conrelid = 'quality_evaluation_cases'::regclass
+                      AND constraint_entry.contype = 'u'
+                LOOP
+                    IF constraint_row.column_names = ARRAY[
+                        'dataset_version', 'task', 'source_group_key'
+                    ]::text[] THEN
+                        EXECUTE format(
+                            'ALTER TABLE quality_evaluation_cases DROP CONSTRAINT %I',
+                            constraint_row.conname
+                        );
+                    END IF;
+                END LOOP;
+
+                IF NOT EXISTS (
+                    SELECT 1
+                    FROM pg_constraint constraint_entry
+                    WHERE constraint_entry.conrelid = 'quality_evaluation_cases'::regclass
+                      AND constraint_entry.contype = 'u'
+                      AND ARRAY(
+                          SELECT attribute_entry.attname::text
+                          FROM unnest(constraint_entry.conkey) WITH ORDINALITY AS key_entry(attnum, ordinality)
+                          JOIN pg_attribute attribute_entry
+                            ON attribute_entry.attrelid = constraint_entry.conrelid
+                           AND attribute_entry.attnum = key_entry.attnum
+                          ORDER BY key_entry.ordinality
+                      ) = ARRAY[
+                          'dataset_version', 'system_version', 'task', 'source_group_key'
+                      ]::text[]
+                ) THEN
+                    ALTER TABLE quality_evaluation_cases
+                        ADD CONSTRAINT quality_evaluation_cases_system_group_unique
+                        UNIQUE (dataset_version, system_version, task, source_group_key);
+                END IF;
+            END $$;
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1
+                    FROM quality_evaluation_cases evaluation_case
+                    JOIN quality_evaluation_split_assignments split_assignment
+                      ON split_assignment.dataset_version = evaluation_case.dataset_version
+                     AND split_assignment.task = evaluation_case.task
+                     AND split_assignment.source_group_key = evaluation_case.source_group_key
+                    WHERE split_assignment.dataset_split <> evaluation_case.dataset_split
+                ) OR EXISTS (
+                    SELECT 1
+                    FROM quality_evaluation_cases
+                    GROUP BY dataset_version, task, source_group_key
+                    HAVING COUNT(DISTINCT dataset_split) > 1
+                ) THEN
+                    RAISE EXCEPTION 'Existing evaluation cases conflict with the immutable source-group split assignment';
+                END IF;
+            END $$;
+            INSERT INTO quality_evaluation_split_assignments (
+                dataset_version, task, source_group_key, dataset_split
+            )
+            SELECT dataset_version, task, source_group_key, dataset_split
+            FROM quality_evaluation_cases
+            ON CONFLICT (dataset_version, task, source_group_key) DO NOTHING;
+            CREATE INDEX IF NOT EXISTS idx_quality_evaluation_queue
+                ON quality_evaluation_cases (status, task, created_at);
+            CREATE INDEX IF NOT EXISTS idx_quality_evaluation_dataset
+                ON quality_evaluation_cases (dataset_version, task, status);
+            CREATE TABLE IF NOT EXISTS quality_evaluation_case_events (
+                id BIGSERIAL PRIMARY KEY,
+                case_id BIGINT NOT NULL REFERENCES quality_evaluation_cases(id) ON DELETE CASCADE,
+                action VARCHAR(24) NOT NULL
+                    CHECK (action IN ('ANNOTATE', 'ADJUDICATED', 'UNCERTAIN')),
+                label JSONB,
+                note TEXT,
+                reviewer_id INTEGER REFERENCES auth_users(id) ON DELETE SET NULL,
+                reviewer_email TEXT,
+                created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_quality_evaluation_case_events
+                ON quality_evaluation_case_events (case_id, created_at, id);
+        `);
 
         // ── OSINT Investigator Tables ─────────────────────────────────────────
         // investigations: one row per long-running investigation session
@@ -488,6 +672,7 @@ async function runMigrations() {
             ALTER TABLE raw_articles
                 ADD COLUMN IF NOT EXISTS content_sha256 TEXT,
                 ADD COLUMN IF NOT EXISTS snapshot_path TEXT,
+                ADD COLUMN IF NOT EXISTS metadata JSONB,
                 ADD COLUMN IF NOT EXISTS extraction_attempts INTEGER DEFAULT 0;
             ALTER TABLE extracted_claims
                 ADD COLUMN IF NOT EXISTS claim_statement TEXT,
@@ -495,12 +680,18 @@ async function runMigrations() {
                 ADD COLUMN IF NOT EXISTS article_incorporated BOOLEAN DEFAULT FALSE,
                 ADD COLUMN IF NOT EXISTS enrichment_target_neo4j_id TEXT,
                 ADD COLUMN IF NOT EXISTS ai_metadata JSONB,
-                ADD COLUMN IF NOT EXISTS investigation_id INTEGER REFERENCES investigations(id) ON DELETE CASCADE;
+                ADD COLUMN IF NOT EXISTS investigation_id INTEGER REFERENCES investigations(id) ON DELETE CASCADE,
+                ADD COLUMN IF NOT EXISTS model_version VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS prompt_version VARCHAR(255);
             ALTER TABLE claim_provenance
                 ADD COLUMN IF NOT EXISTS internet_original_date TIMESTAMP WITH TIME ZONE,
                 ADD COLUMN IF NOT EXISTS internet_original_url TEXT,
                 ADD COLUMN IF NOT EXISTS is_our_source_original BOOLEAN,
-                ADD COLUMN IF NOT EXISTS evolution_processed_at TIMESTAMP WITH TIME ZONE;
+                ADD COLUMN IF NOT EXISTS evolution_processed_at TIMESTAMP WITH TIME ZONE,
+                ADD COLUMN IF NOT EXISTS stance_method VARCHAR(64),
+                ADD COLUMN IF NOT EXISTS stance_model_version VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS stance_prompt_version VARCHAR(255),
+                ADD COLUMN IF NOT EXISTS stance_assessed_at TIMESTAMP WITH TIME ZONE;
             CREATE UNIQUE INDEX IF NOT EXISTS claim_provenance_claim_id_unique
                 ON claim_provenance (claim_id);
             CREATE INDEX IF NOT EXISTS idx_raw_articles_sha256

@@ -158,14 +158,34 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
                 ), 1) AS corroboration_count,
                 ra.title         AS article_title,
                 ra.publish_date,
+                ra.author,
+                ra.scraped_at AS captured_at,
+                ra.content_sha256,
+                ra.snapshot_path,
                 ru.url           AS source_url,
+                ru.ingested_at,
+                ru.archive_url,
                 s.name           AS source_name,
                 s.epistemic_trust_score,
+                ec.model_version,
+                ec.prompt_version,
+                COALESCE(
+                    (ec.ai_metadata->>'source_passage_verbatim')::boolean,
+                    ec.quote_context <> ''
+                        AND POSITION(ec.quote_context IN ra.raw_text) > 0,
+                    FALSE
+                ) AS passage_is_exact,
+                COALESCE(ec.ai_metadata->>'source_passage_origin', 'LEGACY_UNVERIFIED')
+                    AS passage_origin,
                 cp.internet_original_url   AS original_url,
                 cp.internet_original_source AS original_source,
                 cp.neo4j_stance,
                 cp.neo4j_matched_claim_id,
-                cp.neo4j_similarity
+                cp.neo4j_similarity,
+                cp.stance_method,
+                cp.stance_model_version,
+                cp.stance_prompt_version,
+                cp.stance_assessed_at
             FROM extracted_claims ec
             JOIN raw_articles ra ON ec.article_id = ra.id
             JOIN raw_urls     ru ON ra.url_id = ru.id
@@ -663,22 +683,49 @@ def _claim_line(c: dict) -> str:
     line  = f"[REF:{c['claim_id']}] {statement or fallback_statement}"
     if c.get('temporal_anchor'): line += f" (event date as recorded: {c['temporal_anchor']})"
     if c.get('spatial_anchor'):  line += f" (where: {c['spatial_anchor']})"
-    if c.get('quote_context'):   line += f'\n   > "{str(c["quote_context"])[:200]}"'
+    if c.get('quote_context'):
+        exact = c.get('passage_is_exact') is True
+        origin = c.get('passage_origin') or 'LEGACY_UNVERIFIED'
+        if origin == 'CAPTURED_TRANSCRIPT':
+            passage_label = "Speech-to-text transcript (not verbatim-verified against original audio)"
+        elif origin == 'TRANSLATED_TRANSCRIPT':
+            passage_label = "Translated speech-to-text transcript (not verbatim-verified against original audio)"
+        elif origin == 'MODEL_GENERATED_VISUAL_NARRATIVE':
+            passage_label = "Model-generated visual description (not source text)"
+        elif exact:
+            passage_label = "Exact passage match in captured source text"
+        else:
+            passage_label = "Unverified model-selected passage (not an exact source match)"
+        line += f'\n   {passage_label}: "{str(c["quote_context"])}"'
     src = c.get('original_source') or c.get('source_name') or 'Unknown'
     url = c.get('original_url') or c.get('source_url') or 'N/A'
     stance = str(c.get('neo4j_stance') or '').upper()
     matched = c.get('neo4j_matched_claim_id')
     similarity = c.get('neo4j_similarity')
     stance_suffix = ""
-    if stance in {"CONTRADICTS", "EVOLVES", "CORROBORATES", "ENRICHES"}:
-        stance_suffix = f" | Stance: {stance.lower()}"
+    if stance:
+        stance_suffix = (
+            f" | Stance: {stance.lower()} (automated relation assessment; "
+            f"{c.get('stance_method') or 'method unknown; legacy record'})"
+        )
         if matched:
             stance_suffix += f" | Matched claim: {matched}"
         if similarity is not None:
             stance_suffix += f" | Similarity: {round(float(similarity), 2)}"
+        stance_suffix += " | Not source verification or human confirmation"
+        if c.get('stance_model_version'):
+            stance_suffix += f" | Model: {c['stance_model_version']}"
+        if c.get('stance_prompt_version'):
+            stance_suffix += f" | Prompt: {c['stance_prompt_version']}"
     line += (
         f"\n   Source: {src} | URL: {url} | "
+        f"Author: {str(c.get('author') or 'Unknown')} | "
         f"Source publication date: {str(c.get('publish_date') or 'Unknown')} | "
+        f"Ingested: {str(c.get('ingested_at') or 'Unknown')} | "
+        f"Captured: {str(c.get('captured_at') or 'Unknown')} | "
+        f"Document SHA-256: {str(c.get('content_sha256') or 'Unknown')} | "
+        f"Snapshot: {str(c.get('snapshot_path') or 'Unavailable')} | "
+        f"Extraction model/prompt: {c.get('model_version') or 'Unknown'}/{c.get('prompt_version') or 'Unknown'} | "
         f"Internal epistemic score (uncalibrated): {round(epistemic_score, 2)} | "
         f"Distinct source origins: {corroboration}{stance_suffix}"
     )
@@ -691,11 +738,25 @@ def _reference_record(claim: dict) -> dict:
         "source_name": claim.get('original_source') or claim.get('source_name') or 'Unknown',
         "source_url": claim.get('original_url') or claim.get('source_url') or '',
         "publish_date": str(claim.get('publish_date') or ''),
+        "author": claim.get('author') or '',
+        "captured_at": str(claim.get('captured_at') or ''),
+        "ingested_at": str(claim.get('ingested_at') or ''),
+        "archive_url": claim.get('archive_url') or '',
+        "content_sha256": claim.get('content_sha256') or '',
+        "snapshot_path": claim.get('snapshot_path') or '',
+        "passage_is_exact": claim.get('passage_is_exact') is True,
+        "passage_origin": claim.get('passage_origin') or 'LEGACY_UNVERIFIED',
+        "model_version": claim.get('model_version') or '',
+        "prompt_version": claim.get('prompt_version') or '',
         "article_title": claim.get('article_title') or '',
         "quote_context": claim.get('quote_context') or '',
         "epistemic_score": float(claim.get('epistemic_score') or 0.5),
         "corroboration_count": claim.get('corroboration_count', 1),
         "stance": claim.get('neo4j_stance') or '',
+        "stance_method": claim.get('stance_method') or '',
+        "stance_model_version": claim.get('stance_model_version') or '',
+        "stance_prompt_version": claim.get('stance_prompt_version') or '',
+        "stance_assessed_at": str(claim.get('stance_assessed_at') or ''),
     }
 
 
