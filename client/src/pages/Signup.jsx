@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Network } from 'lucide-react';
 import { Navigate } from 'react-router-dom';
 import { authApi } from '../api/auth';
@@ -9,26 +9,27 @@ export default function Signup() {
     const [error, setError] = useState('');
     const [tokenError, setTokenError] = useState('');
     const [loading, setLoading] = useState(false);
+    const token = new URLSearchParams(window.location.search).get('invite');
 
-    // Extract invite token from query params
-    const getInviteToken = () => new URLSearchParams(window.location.search).get('invite');
-    const token = getInviteToken();
     useEffect(() => {
-        if (!token) return;
-        authApi.verifyInvite(token).catch(err => {
-            setTokenError(err.message || 'Invalid or expired invite token.');
-        });
+        let cancelled = false;
+        if (token) {
+            authApi.verifyInvite(token).catch(err => {
+                if (!cancelled) setTokenError(err.message || 'This invitation is invalid or has expired.');
+            });
+        }
+        return () => { cancelled = true; };
     }, [token]);
 
-    const handleSubmit = async (e) => {
-        e.preventDefault();
+    const handleSubmit = async event => {
+        event.preventDefault();
         setError('');
         setLoading(true);
         try {
             await authApi.register(token, email, password);
             window.location.href = '/investigations';
         } catch (err) {
-            setError(err.message || 'Registration failed');
+            setError(err.message || 'Account setup failed. Please try again.');
         } finally {
             setLoading(false);
         }
@@ -36,60 +37,53 @@ export default function Signup() {
 
     if (!token) return <Navigate to="/login" replace />;
 
-    if (tokenError) {
-        return (
-            <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', background: '#0a0a0a', color: 'white' }}>
-                <div style={{ background: '#111', padding: '40px', borderRadius: '12px', border: '1px solid #333', textAlign: 'center' }}>
-                    <div style={{ color: '#ef4444', fontSize: '18px', marginBottom: '20px' }}>⚠️ {tokenError}</div>
-                    <a href="/login" style={{ color: '#4facfe', textDecoration: 'none' }}>Return to Login</a>
-                </div>
-            </div>
-        );
-    }
-
     return (
-        <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', background: '#0a0a0a', color: 'white' }}>
-            <div style={{ background: '#111', padding: '40px', borderRadius: '12px', border: '1px solid #333', width: '100%', maxWidth: '400px' }}>
-                <div style={{ display: 'flex', justifyContent: 'center', marginBottom: '20px' }}>
-                    <div className="app-logo">
-                        <Network color="white" size={32} />
-                    </div>
+        <main className="auth-page">
+            <section className="auth-card" aria-labelledby="invite-title">
+                <div className="auth-brand">
+                    <span className="app-logo"><Network size={20} /></span>
+                    <span>Truth Graph</span>
                 </div>
-                <h2 style={{ textAlign: 'center', marginBottom: '5px' }}>Accept Invite</h2>
-                <p style={{ textAlign: 'center', color: '#888', marginBottom: '25px', fontSize: '14px' }}>Create your investigator account</p>
-
-                {error && <div style={{ color: '#ef4444', background: 'rgba(239, 68, 68, 0.1)', padding: '10px', borderRadius: '6px', marginBottom: '20px', fontSize: '14px', border: '1px solid rgba(239, 68, 68, 0.3)' }}>{error}</div>}
-
-                <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-                    <div>
-                        <label style={{ display: 'block', marginBottom: '5px', fontSize: '12px', color: '#888' }}>Email</label>
-                        <input
-                            type="email"
-                            style={{ width: '100%', padding: '10px', background: '#222', border: '1px solid #444', color: 'white', borderRadius: '6px' }}
-                            value={email}
-                            onChange={e => setEmail(e.target.value)}
-                            required
-                        />
-                    </div>
-                    <div>
-                        <label style={{ display: 'block', marginBottom: '5px', fontSize: '12px', color: '#888' }}>Create Password</label>
-                        <input
-                            type="password"
-                            style={{ width: '100%', padding: '10px', background: '#222', border: '1px solid #444', color: 'white', borderRadius: '6px' }}
-                            value={password}
-                            onChange={e => setPassword(e.target.value)}
-                            required
-                            minLength={8}
-                        />
-                    </div>
-                    <button
-                        type="submit"
-                        disabled={loading}
-                        style={{ marginTop: '10px', width: '100%', padding: '12px', background: 'linear-gradient(90deg, #4facfe 0%, #00f2fe 100%)', color: 'white', border: 'none', borderRadius: '6px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: 'bold' }}>
-                        {loading ? 'Registering...' : 'Create Account'}
-                    </button>
-                </form>
-            </div>
-        </div>
+                {tokenError ? (
+                    <>
+                        <p className="auth-eyebrow">Workspace access</p>
+                        <h1 id="invite-title">Invitation unavailable</h1>
+                        <div className="auth-error" role="alert">{tokenError}</div>
+                        <a className="auth-secondary-link" href="/login">Return to sign in</a>
+                    </>
+                ) : (
+                    <>
+                        <p className="auth-eyebrow">Workspace invitation</p>
+                        <h1 id="invite-title">Set up your account</h1>
+                        <p className="auth-description">Create credentials to join your organization’s investigation workspace.</p>
+                        {error && <div className="auth-error" role="alert">{error}</div>}
+                        <form className="auth-form" onSubmit={handleSubmit}>
+                            <label htmlFor="invite-email">Work email</label>
+                            <input
+                                id="invite-email"
+                                type="email"
+                                autoComplete="email"
+                                value={email}
+                                onChange={event => setEmail(event.target.value)}
+                                required
+                            />
+                            <label htmlFor="invite-password">Password</label>
+                            <input
+                                id="invite-password"
+                                type="password"
+                                autoComplete="new-password"
+                                value={password}
+                                onChange={event => setPassword(event.target.value)}
+                                minLength={8}
+                                required
+                            />
+                            <button className="auth-submit" type="submit" disabled={loading}>
+                                {loading ? 'Creating account…' : 'Join workspace'}
+                            </button>
+                        </form>
+                    </>
+                )}
+            </section>
+        </main>
     );
 }

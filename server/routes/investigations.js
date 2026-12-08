@@ -30,6 +30,7 @@ const SOURCE_ANCHOR_TYPES = new Set(['NONE', 'SOFT', 'REGULATOR', 'COURT', 'REGI
 router.use(
     authenticateAdmin,
     (req, res, next) => requireProjectAccess({
+        requireProject: true,
         write: !['GET', 'HEAD', 'OPTIONS'].includes(req.method),
     })(req, res, next)
 );
@@ -63,12 +64,17 @@ router.get('/sources', async (req, res) => {
                     s.anchor_type, s.source_origin_key, s.classification_reviewed
              FROM sources s
              JOIN raw_urls ru ON ru.source_id = s.id
-             JOIN investigations i ON i.id::text = ru.metadata->>'investigation_id'
+             JOIN investigations i ON i.id = ru.investigation_id
              WHERE i.id = $1
-               AND ($2::integer IS NULL OR i.project_id = $2)
+               AND i.project_id = $2
+               AND i.organization_id = $3
              ORDER BY s.domain, s.id
              LIMIT 500`,
-            [investigationId, req.projectContext?.projectId ?? null]
+            [
+                investigationId,
+                req.projectContext.projectId,
+                req.projectContext.organizationId,
+            ]
         );
         res.json(result.rows);
     } catch (err) {
@@ -259,9 +265,12 @@ router.post('/:id/predictions/:predictionId/verify', async (req, res) => {
 // ─── POST /api/investigations ─────────────────────────────────────────────────
 // Body: { target, goal_type?, max_leads?, max_days?, concurrent_agents? }
 router.post('/', async (req, res) => {
-    const { target, goal_type, max_leads, max_days, concurrent_agents } = req.body;
+    const { target, objective, goal_type, max_leads, max_days, concurrent_agents } = req.body;
     if (!target || typeof target !== 'string' || !target.trim()) {
         return res.status(400).json({ error: 'target is required' });
+    }
+    if (typeof objective !== 'string' || !objective.trim()) {
+        return res.status(400).json({ error: 'objective is required' });
     }
     if (!requireSelectedProject(req, res)) return;
 
@@ -269,12 +278,13 @@ router.post('/', async (req, res) => {
     try {
         const result = await pgPool.query(
             `INSERT INTO investigations
-                 (target, goal_type, max_leads, max_days, concurrent_agents, status,
+                 (target, objective, goal_type, max_leads, max_days, concurrent_agents, status,
                   organization_id, project_id, created_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8)
-             RETURNING id, target, goal_type, status, created_at`,
+             VALUES ($1, $2, $3, $4, $5, $6, 'PAUSED', $7, $8, $9)
+             RETURNING id, target, objective, goal_type, status, created_at`,
             [
                 target.trim(),
+                objective.trim(),
                 goal_type             || 'PROFILING',
                 max_leads             || 500,
                 max_days              || 14,
@@ -298,7 +308,7 @@ router.get('/', async (req, res) => {
     const scope = projectId === null ? '' : 'WHERE i.project_id = $1';
     try {
         const result = await pgPool.query(
-            `SELECT i.id, i.target, i.goal_type, i.status,
+            `SELECT i.id, i.target, i.objective, i.goal_type, i.status,
                     i.leads_explored, i.novel_discoveries, i.max_leads,
                     i.created_at, i.completed_at,
                     COUNT(il.id) FILTER (WHERE il.status = 'PENDING')  AS pending_leads,

@@ -262,7 +262,7 @@ test('captured source endpoint can return the original transcript separately fro
   assert.equal(res.headers['X-Document-Text-Origin'], 'SPEECH_TO_TEXT');
 });
 
-test('project graph search reads only committed project and public source rows', async () => {
+test('project graph search reads only committed rows from the selected investigation', async () => {
   const route = graphRouter.stack.find(
     layer => layer.route?.path === '/search' && layer.route.methods.get
   );
@@ -271,6 +271,7 @@ test('project graph search reads only committed project and public source rows',
     query: { q: 'Horizon', type: 'claim' },
     user: { role: 'user' },
     projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    investigationContext: { investigationId: 55 },
     app: {
       locals: {
         pgPool: {
@@ -305,10 +306,39 @@ test('project graph search reads only committed project and public source rows',
 
   assert.equal(calls.length, 1);
   assert.match(calls[0].query, /ru\.project_id = \$1/);
-  assert.match(calls[0].query, /ru\.url NOT LIKE 'internal:\/\/%'/);
+  assert.match(calls[0].query, /ru\.organization_id = \$2/);
+  assert.match(calls[0].query, /ru\.investigation_id = \$4/);
+  assert.doesNotMatch(calls[0].query, /ru\.project_id IS NULL/);
   assert.match(calls[0].query, /ec\.status = 'GRAPH_COMMITTED'/);
-  assert.deepEqual(calls[0].params, [23, 4, '%Horizon%', 20]);
+  assert.deepEqual(calls[0].params, [23, 4, '%Horizon%', 55, 20]);
   assert.equal(res.body.claims[0].id, '91');
+});
+
+test('project graph search requires a selected investigation', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/search' && layer.route.methods.get
+  );
+  const req = {
+    query: { q: 'Horizon', type: 'claim' },
+    user: { role: 'user' },
+    projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    app: { locals: {} },
+  };
+  const res = {
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+    json(body) {
+      this.body = body;
+      return this;
+    },
+  };
+
+  await route.route.stack[route.route.stack.length - 1].handle(req, res);
+
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.error, /Select an investigation/);
 });
 
 test('project entity details scope claim rows and return the full visible mention count', async () => {
@@ -320,6 +350,7 @@ test('project entity details scope claim rows and return the full visible mentio
     params: { name: 'Horizon Grant' },
     user: { role: 'user' },
     projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    investigationContext: { investigationId: 55 },
     app: {
       locals: {
         pgPool: {
@@ -356,8 +387,8 @@ test('project entity details scope claim rows and return the full visible mentio
   await handler(req, res);
 
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[0].params, [23, 4, 'Horizon Grant', 200]);
-  assert.deepEqual(calls[1].params, [23, 4, 'Horizon Grant']);
+  assert.deepEqual(calls[0].params, [23, 4, 'Horizon Grant', 55, 200]);
+  assert.deepEqual(calls[1].params, [23, 4, 'Horizon Grant', 55]);
   assert.equal(res.body.mentions, 8);
 });
 
@@ -370,14 +401,16 @@ test('project neighborhood builds claim and evidence nodes without querying the 
     query: { show_all: 'true', limit: '60', scope: 'internal' },
     user: { role: 'user' },
     projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    investigationContext: { investigationId: 55 },
     app: {
       locals: {
         pgPool: {
           async query(query, params) {
-            if (params.length === 5) {
+            if (params.length === 6) {
               assert.match(query, /ru\.project_id = \$1/);
               assert.match(query, /ec\.status = 'GRAPH_COMMITTED'/);
-              assert.deepEqual(params, [23, 4, 'Horizon Grant', true, 60]);
+              assert.match(query, /ru\.investigation_id = \$5/);
+              assert.deepEqual(params, [23, 4, 'Horizon Grant', true, 55, 60]);
               return { rows: [{
                 id: 91,
                 subject: 'Horizon Grant',
@@ -392,7 +425,7 @@ test('project neighborhood builds claim and evidence nodes without querying the 
                 source_name: 'Example',
               }] };
             }
-            assert.deepEqual(params, [23, 4, ['Horizon Grant', 'Processing Fee']]);
+            assert.deepEqual(params, [23, 4, ['Horizon Grant', 'Processing Fee'], 55]);
             return { rows: [{ name: 'Horizon Grant', mentions: '4' }, { name: 'Processing Fee', mentions: '2' }] };
           },
         },
@@ -428,6 +461,7 @@ test('project claim detail returns source provenance without opening a global Ne
     params: { id: '91' },
     user: { role: 'user' },
     projectContext: { projectId: 23, organizationId: 4, systemAdmin: false },
+    investigationContext: { investigationId: 55 },
     app: {
       locals: {
         pgPool: {
@@ -484,7 +518,11 @@ test('project claim detail returns source provenance without opening a global Ne
   assert.equal(calls.length, 2);
   assert.match(calls[0].query, /ru\.project_id = \$1/);
   assert.match(calls[1].query, /matchedClaimId/);
-  assert.deepEqual(calls[0].params, [23, 4, '91']);
+  assert.doesNotMatch(calls[1].query, /project_id IS NULL|organization_id IS NULL/);
+  assert.deepEqual(calls[0].params, [23, 4, 55, '91']);
+  assert.deepEqual(calls[1].params, [23, 4, 55, '91']);
+  assert.match(calls[0].query, /ru\.investigation_id = \$3/);
+  assert.doesNotMatch(calls[1].query, /project_id IS NULL|organization_id IS NULL/);
   assert.equal(res.body.audit.sourceDocument.author, 'A. Writer');
   assert.equal(res.body.audit.sourcePassage.exactMatch, true);
   assert.equal(res.body.audit.sourcePassage.start, 18);

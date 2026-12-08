@@ -256,9 +256,11 @@ export default function DeveloperDashboard() {
 
     const handleIngestUrl = async () => {
         if (!ingestUrl.trim()) return showIngestFeedback('error', 'Please enter a URL.');
+        const investigationId = window.localStorage.getItem('selectedInvestigationId');
+        if (!investigationId) return showIngestFeedback('error', 'Select an investigation before adding evidence.');
         setIngestLoading(true);
         try {
-            const result = await api.ingestUrl(ingestUrl.trim(), ingestUrlLabel, ingestUrlPriority);
+            const result = await api.ingestUrl(investigationId, ingestUrl.trim(), ingestUrlLabel, ingestUrlPriority);
             showIngestFeedback('success', result.message);
             setIngestUrl('');
             setIngestUrlLabel('');
@@ -270,9 +272,11 @@ export default function DeveloperDashboard() {
     const handleIngestText = async () => {
         if (!ingestTitle.trim()) return showIngestFeedback('error', 'Please enter a title.');
         if (!ingestText.trim() || ingestText.trim().length < 50) return showIngestFeedback('error', 'Text must be at least 50 characters.');
+        const investigationId = window.localStorage.getItem('selectedInvestigationId');
+        if (!investigationId) return showIngestFeedback('error', 'Select an investigation before adding evidence.');
         setIngestLoading(true);
         try {
-            const result = await api.ingestText(ingestTitle.trim(), ingestText.trim(), ingestSourceLabel, ingestClassification);
+            const result = await api.ingestText(investigationId, ingestTitle.trim(), ingestText.trim(), ingestSourceLabel, ingestClassification);
             showIngestFeedback('success', result.message);
             setIngestTitle('');
             setIngestText('');
@@ -284,10 +288,12 @@ export default function DeveloperDashboard() {
 
     const handleIngestDocuments = async () => {
         if (!uploadedFiles.length) return showIngestFeedback('error', 'Please select at least one file.');
+        const investigationId = window.localStorage.getItem('selectedInvestigationId');
+        if (!investigationId) return showIngestFeedback('error', 'Select an investigation before adding evidence.');
         setIngestLoading(true);
         setUploadResults([]);
         try {
-            const result = await api.ingestDocuments(uploadedFiles);
+            const result = await api.ingestDocuments(investigationId, uploadedFiles);
             setUploadResults(result.results || []);
             showIngestFeedback(result.success ? 'success' : 'error', result.summary);
             if (result.success) setUploadedFiles([]);
@@ -315,9 +321,11 @@ export default function DeveloperDashboard() {
     };
 
     const fetchQueue = async () => {
+        const investigationId = window.localStorage.getItem('selectedInvestigationId');
+        if (!investigationId) return showIngestFeedback('error', 'Select an investigation to view its queue.');
         setQueueLoading(true);
         try {
-            const data = await api.getIngestQueue();
+            const data = await api.getIngestQueue(investigationId);
             setQueueData(data);
         } catch (e) {
             showIngestFeedback('error', 'Failed to fetch queue: ' + e.message);
@@ -326,8 +334,10 @@ export default function DeveloperDashboard() {
 
     const handleDeleteQueueItem = async (type, id) => {
         if (!window.confirm(`Remove this ${type} from the queue?`)) return;
+        const investigationId = window.localStorage.getItem('selectedInvestigationId');
+        if (!investigationId) return showIngestFeedback('error', 'Select an investigation to manage its queue.');
         try {
-            await api.deleteIngestItem(type, id);
+            await api.deleteIngestItem(type, id, investigationId);
             fetchQueue();
         } catch (e) {
             showIngestFeedback('error', e.message);

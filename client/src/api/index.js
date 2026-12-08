@@ -5,12 +5,18 @@ const getProjectHeaders = () => {
     return projectId ? { 'X-Project-Id': projectId } : {};
 };
 
+const getInvestigationHeaders = () => {
+    const investigationId = window.localStorage.getItem('selectedInvestigationId');
+    return investigationId ? { 'X-Investigation-Id': investigationId } : {};
+};
+
 export const getFetchOptions = (extraHeaders = {}) => {
     return {
         credentials: 'include',
         headers: {
             'Content-Type': 'application/json',
             ...getProjectHeaders(),
+            ...getInvestigationHeaders(),
             ...extraHeaders
         }
     };
@@ -120,9 +126,11 @@ export const api = {
     },
 
     // Get typed graph neighborhood (Entity+Claim+Evidence nodes + all edges)
-    getNeighborhood: async (name, showAll = false, limit = 60, scope = 'internal') => {
+    getNeighborhood: async (name, showAll = false, limit = 60, scope = 'internal', investigationId = '') => {
+        const headers = investigationId ? { 'X-Investigation-Id': String(investigationId) } : {};
         const r = await fetch(
-            `${apiBase}/graph/neighborhood/${encodeURIComponent(name)}?show_all=${showAll}&limit=${limit}&scope=${scope}`, getFetchOptions()
+            `${apiBase}/graph/neighborhood/${encodeURIComponent(name)}?show_all=${showAll}&limit=${limit}&scope=${scope}`,
+            getFetchOptions(headers)
         );
         if (!r.ok) throw new Error(`Neighborhood fetch failed: ${r.status}`);
         return r.json();
@@ -197,11 +205,11 @@ export const api = {
     },
 
     // ── Internal Data Ingestion ──
-    ingestUrl: async (url, label = '', priority = 'normal') => {
+    ingestUrl: async (investigationId, url, label = '', priority = 'normal') => {
         const r = await fetch(`${apiBase}/ingest/url`, {
             ...getFetchOptions(),
             method: 'POST',
-            body: JSON.stringify({ url, label, priority }),
+            body: JSON.stringify({ url, label, priority, investigation_id: investigationId }),
         });
         if (!r.ok) {
             const err = await r.json().catch(() => ({}));
@@ -210,11 +218,11 @@ export const api = {
         return r.json();
     },
 
-    ingestText: async (title, text, source_label = '', classification = 'INTERNAL') => {
+    ingestText: async (investigationId, title, text, source_label = '', classification = 'INTERNAL') => {
         const r = await fetch(`${apiBase}/ingest/text`, {
             ...getFetchOptions(),
             method: 'POST',
-            body: JSON.stringify({ title, text, source_label, classification }),
+            body: JSON.stringify({ investigation_id: investigationId, title, text, source_label, classification }),
         });
         if (!r.ok) {
             const err = await r.json().catch(() => ({}));
@@ -223,14 +231,15 @@ export const api = {
         return r.json();
     },
 
-    ingestDocuments: async (files) => {
+    ingestDocuments: async (investigationId, files) => {
         const formData = new FormData();
+        formData.append('investigation_id', investigationId);
         for (const file of files) {
             formData.append('files', file);
         }
         const r = await fetch(`${apiBase}/ingest/document`, {
             credentials: 'include', // No Content-Type header — let browser set multipart boundary
-            headers: getProjectHeaders(),
+            headers: { ...getProjectHeaders(), ...getInvestigationHeaders() },
             method: 'POST',
             body: formData,
         });
@@ -241,16 +250,18 @@ export const api = {
         return r.json();
     },
 
-    getIngestQueue: async (status = '', page = 1, limit = 20) => {
+    getIngestQueue: async (investigationId, status = '', page = 1, limit = 20) => {
         const params = new URLSearchParams({ page, limit });
+        params.set('investigation_id', investigationId);
         if (status) params.set('status', status);
         const r = await fetch(`${apiBase}/ingest/queue?${params}`, getFetchOptions());
         if (!r.ok) throw new Error('Failed to fetch ingestion queue');
         return r.json();
     },
 
-    deleteIngestItem: async (type, id) => {
-        const r = await fetch(`${apiBase}/ingest/${type}/${id}`, {
+    deleteIngestItem: async (type, id, investigationId) => {
+        const params = new URLSearchParams({ investigation_id: investigationId });
+        const r = await fetch(`${apiBase}/ingest/${type}/${id}?${params}`, {
             ...getFetchOptions(),
             method: 'DELETE',
         });

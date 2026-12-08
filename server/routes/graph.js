@@ -14,7 +14,35 @@ const { requireProjectAccess } = require('../middleware/projectAccess');
 const router = Router();
 router.use(authenticateAdmin, (req, res, next) => {
     const write = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
-    return requireProjectAccess({ write })(req, res, next);
+    return requireProjectAccess({ requireProject: true, write })(req, res, async () => {
+        const requestedId = req.get('x-investigation-id');
+        if (requestedId === undefined) return next();
+        if (!/^[1-9]\d*$/.test(String(requestedId)) || !Number.isSafeInteger(Number(requestedId))) {
+            return res.status(400).json({ error: 'X-Investigation-Id must be a positive integer' });
+        }
+
+        try {
+            const result = await pgPool(req).query(
+                `SELECT id
+                 FROM investigations
+                 WHERE id = $1 AND project_id = $2 AND organization_id = $3
+                   AND status <> 'QUARANTINED'`,
+                [
+                    Number(requestedId),
+                    req.projectContext.projectId,
+                    req.projectContext.organizationId,
+                ]
+            );
+            if (!result.rows.length) {
+                return res.status(404).json({ error: 'Investigation not found in the selected project' });
+            }
+            req.investigationContext = { investigationId: Number(requestedId) };
+            return next();
+        } catch (error) {
+            console.error('[Project Graph] Investigation lookup failed:', error);
+            return res.status(503).json({ error: 'Investigation authorization service unavailable' });
+        }
+    });
 });
 
 // ─── Rate Limiters ───────────────────────────────────────────────────────────
@@ -42,20 +70,17 @@ function requireSystemAdmin(req, res) {
     return false;
 }
 
+function requireInvestigationScope(req, res) {
+    if (isSystemAdmin(req) || req.investigationContext?.investigationId) return true;
+    res.status(400).json({ error: 'Select an investigation before exploring case evidence' });
+    return false;
+}
+
 const PROJECT_SOURCE_SCOPE = `(
-    (
-        ru.project_id = $1
-        AND ru.organization_id = $2
-        AND ru.status <> 'QUARANTINED'
-        AND ra.status <> 'QUARANTINED'
-    )
-    OR (
-        ru.project_id IS NULL
-        AND ru.organization_id IS NULL
-        AND ru.url NOT LIKE 'internal://%'
-        AND ru.status <> 'QUARANTINED'
-        AND ra.status <> 'QUARANTINED'
-    )
+    ru.project_id = $1
+    AND ru.organization_id = $2
+    AND ru.status <> 'QUARANTINED'
+    AND ra.status <> 'QUARANTINED'
 )`;
 
 const PROJECT_GRAPH_CLAIMS = `
@@ -112,14 +137,25 @@ function toProjectGraphClaim(row) {
 }
 
 async function queryProjectClaims(req, extraSql = '', extraParams = [], limit = 200) {
+    const investigationId = req.investigationContext?.investigationId;
+    const investigationSql = investigationId
+        ? `AND ru.investigation_id = $${3 + extraParams.length}`
+        : '';
+    const limitParameter = 3 + extraParams.length + (investigationId ? 1 : 0);
     const result = await pgPool(req).query(
         `${PROJECT_GRAPH_CLAIMS}
          WHERE ec.status = 'GRAPH_COMMITTED'
            AND ${PROJECT_SOURCE_SCOPE}
            ${extraSql}
+           ${investigationSql}
          ORDER BY ec.epistemic_score DESC NULLS LAST, ec.id
-         LIMIT $${3 + extraParams.length}`,
-        [...projectScopeParams(req), ...extraParams, limit]
+         LIMIT $${limitParameter}`,
+        [
+            ...projectScopeParams(req),
+            ...extraParams,
+            ...(investigationId ? [investigationId] : []),
+            limit,
+        ]
     );
     return result.rows;
 }
@@ -201,12 +237,14 @@ function buildProjectNeighborhood(name, rows, visibleMentionCounts = new Map()) 
 }
 
 async function getProjectClaimDetail(req, claimId) {
+    const investigationId = req.investigationContext?.investigationId ?? null;
     const result = await pgPool(req).query(
         `${PROJECT_GRAPH_CLAIMS}
-         WHERE ec.id::text = $3
+         WHERE ec.id::text = $4
            AND ec.status = 'GRAPH_COMMITTED'
-           AND ${PROJECT_SOURCE_SCOPE}`,
-        [...projectScopeParams(req), String(claimId)]
+           AND ${PROJECT_SOURCE_SCOPE}
+           AND ($3::integer IS NULL OR ru.investigation_id = $3)`,
+        [...projectScopeParams(req), investigationId, String(claimId)]
     );
     const row = result.rows[0];
     if (!row) return null;
@@ -219,16 +257,11 @@ async function getProjectClaimDetail(req, claimId) {
                JOIN raw_urls matched_ru ON matched_ru.id = matched_ra.url_id
                WHERE matched.id::text = cp.neo4j_matched_claim_id
                  AND matched.status = 'GRAPH_COMMITTED'
-                 AND (
-                   (matched_ru.project_id = $1 AND matched_ru.organization_id = $2)
-                   OR (
-                       matched_ru.project_id IS NULL
-                       AND matched_ru.organization_id IS NULL
-                       AND matched_ru.url NOT LIKE 'internal://%'
-                       AND matched_ru.status <> 'QUARANTINED'
-                       AND matched_ra.status <> 'QUARANTINED'
-                   )
-                 )
+                 AND matched_ru.project_id = $1
+                 AND matched_ru.organization_id = $2
+                 AND matched_ru.status <> 'QUARANTINED'
+                 AND matched_ra.status <> 'QUARANTINED'
+                 AND ($3::integer IS NULL OR matched_ru.investigation_id = $3)
            ) THEN cp.neo4j_matched_claim_id ELSE NULL END AS matched_claim_id,
            (
                SELECT jsonb_build_object(
@@ -252,16 +285,11 @@ async function getProjectClaimDetail(req, claimId) {
                JOIN sources matched_s ON matched_s.id = matched_ru.source_id
                WHERE matched.id::text = cp.neo4j_matched_claim_id
                  AND matched.status = 'GRAPH_COMMITTED'
-                 AND (
-                   (matched_ru.project_id = $1 AND matched_ru.organization_id = $2)
-                   OR (
-                       matched_ru.project_id IS NULL
-                       AND matched_ru.organization_id IS NULL
-                       AND matched_ru.url NOT LIKE 'internal://%'
-                       AND matched_ru.status <> 'QUARANTINED'
-                       AND matched_ra.status <> 'QUARANTINED'
-                   )
-                 )
+                 AND matched_ru.project_id = $1
+                 AND matched_ru.organization_id = $2
+                 AND matched_ru.status <> 'QUARANTINED'
+                 AND matched_ra.status <> 'QUARANTINED'
+                 AND ($3::integer IS NULL OR matched_ru.investigation_id = $3)
                LIMIT 1
            ) AS matched_passage,
             CASE
@@ -293,16 +321,11 @@ async function getProjectClaimDetail(req, claimId) {
                 LEFT JOIN sources corroboration_s
                     ON corroboration_s.id = COALESCE(cc.source_id, corroboration_ru.source_id)
                 WHERE cc.claim_id = ec.id
-                  AND (
-                    (corroboration_ru.project_id = $1 AND corroboration_ru.organization_id = $2)
-                    OR (
-                        corroboration_ru.project_id IS NULL
-                        AND corroboration_ru.organization_id IS NULL
-                        AND corroboration_ru.url NOT LIKE 'internal://%'
-                        AND corroboration_ru.status <> 'QUARANTINED'
-                        AND corroboration_ra.status <> 'QUARANTINED'
-                    )
-                  )
+                  AND corroboration_ru.project_id = $1
+                  AND corroboration_ru.organization_id = $2
+                  AND corroboration_ru.status <> 'QUARANTINED'
+                  AND corroboration_ra.status <> 'QUARANTINED'
+                  AND ($3::integer IS NULL OR corroboration_ru.investigation_id = $3)
             ), '[]'::jsonb) AS related_passages,
             COALESCE((
                 SELECT jsonb_agg(jsonb_build_object(
@@ -329,16 +352,11 @@ async function getProjectClaimDetail(req, claimId) {
                         JOIN raw_urls matched_ru ON matched_ru.id = matched_ra.url_id
                         WHERE matched.id::text = assessment.matched_claim_id
                           AND matched.status = 'GRAPH_COMMITTED'
-                          AND (
-                            (matched_ru.project_id = $1 AND matched_ru.organization_id = $2)
-                            OR (
-                                matched_ru.project_id IS NULL
-                                AND matched_ru.organization_id IS NULL
-                                AND matched_ru.url NOT LIKE 'internal://%'
-                                AND matched_ru.status <> 'QUARANTINED'
-                                AND matched_ra.status <> 'QUARANTINED'
-                            )
-                          )
+                          AND matched_ru.project_id = $1
+                          AND matched_ru.organization_id = $2
+                          AND matched_ru.status <> 'QUARANTINED'
+                          AND matched_ra.status <> 'QUARANTINED'
+                          AND ($3::integer IS NULL OR matched_ru.investigation_id = $3)
                     ) THEN assessment.matched_claim_id ELSE NULL END,
                     'similarity', assessment.similarity,
                     'method', assessment.assessment_method,
@@ -353,10 +371,11 @@ async function getProjectClaimDetail(req, claimId) {
          JOIN raw_articles ra ON ra.id = ec.article_id
          JOIN raw_urls ru ON ru.id = ra.url_id
          LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
-         WHERE ec.id::text = $3
+         WHERE ec.id::text = $4
            AND ec.status = 'GRAPH_COMMITTED'
-           AND ${PROJECT_SOURCE_SCOPE}`,
-        [...projectScopeParams(req), String(claimId)]
+           AND ${PROJECT_SOURCE_SCOPE}
+           AND ($3::integer IS NULL OR ru.investigation_id = $3)`,
+        [...projectScopeParams(req), investigationId, String(claimId)]
     );
     const auditFields = auditResult.rows[0];
     const claim = toProjectGraphClaim(row);
@@ -480,6 +499,7 @@ async function getSystemSettings(pool) {
 router.get('/search', searchLimiter, async (req, res) => {
     const { q, type = 'all' } = req.query;
     if (!q) return res.status(400).json({ error: 'q parameter required' });
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
     if (!isSystemAdmin(req)) {
         try {
@@ -494,18 +514,20 @@ router.get('/search', searchLimiter, async (req, res) => {
                          JOIN raw_articles ra ON ra.id = ec.article_id
                          JOIN raw_urls ru ON ru.id = ra.url_id
                          WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                           AND ru.investigation_id = $4
                          UNION ALL
                          SELECT ec.object_entity AS name
                          FROM extracted_claims ec
                          JOIN raw_articles ra ON ra.id = ec.article_id
                          JOIN raw_urls ru ON ru.id = ra.url_id
                          WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                           AND ru.investigation_id = $4
                      ) names
                      WHERE name ILIKE $3
                      GROUP BY name
                      ORDER BY COUNT(*) DESC, name
                      LIMIT 10`,
-                    [...projectScopeParams(req), queryText]
+                    [...projectScopeParams(req), queryText, req.investigationContext.investigationId]
                 );
                 results.entities = entities.rows;
             }
@@ -1076,6 +1098,7 @@ META-QUESTIONS ("what can I ask?"): yield_final_answer immediately with 2 exampl
 
 // ─── GET /api/entity/:name ────────────────────────────────────────────────────
 router.get('/entity/:name', async (req, res) => {
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
     if (!isSystemAdmin(req)) {
         try {
             const name = req.params.name;
@@ -1093,8 +1116,13 @@ router.get('/entity/:name', async (req, res) => {
                  JOIN raw_urls ru ON ru.id = ra.url_id
                  WHERE ec.status = 'GRAPH_COMMITTED'
                    AND ${PROJECT_SOURCE_SCOPE}
+                   AND ru.investigation_id = $4
                    AND (LOWER(ec.subject) = LOWER($3) OR LOWER(ec.object_entity) = LOWER($3))`,
-                [...projectScopeParams(req), name]
+                [
+                    ...projectScopeParams(req),
+                    name,
+                    req.investigationContext.investigationId,
+                ]
             );
             const claims = rows.map(toProjectGraphClaim);
             const resolvedName = rows.find(row => row.subject.toLowerCase() === name.toLowerCase())?.subject
@@ -1164,6 +1192,7 @@ router.get('/entity/:name', async (req, res) => {
 
 // ─── GET /api/claim/:id ───────────────────────────────────────────────────────
 router.get('/claim/:id', async (req, res) => {
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
     if (!isSystemAdmin(req)) {
         if (!/^[1-9]\d*$/.test(req.params.id)) {
             return res.status(400).json({ error: 'Invalid claim id' });
@@ -1441,13 +1470,16 @@ router.get('/claim/:id/source', async (req, res) => {
     if (!/^[1-9]\d*$/.test(id)) {
         return res.status(400).json({ error: 'Invalid claim id' });
     }
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
     const client = await pgPool(req).connect();
     try {
-        const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+        const scopeSql = isSystemAdmin(req)
+            ? ''
+            : `AND ${PROJECT_SOURCE_SCOPE} AND ru.investigation_id = $3`;
         const params = isSystemAdmin(req)
             ? [Number(id)]
-            : [...projectScopeParams(req), Number(id)];
+            : [...projectScopeParams(req), req.investigationContext.investigationId, Number(id)];
         const { rows } = await client.query(`
             SELECT ra.raw_text, ra.content_sha256, ra.snapshot_path,
                    ra.title, ra.author, ra.publish_date, ra.scraped_at,
@@ -1505,13 +1537,16 @@ router.get('/claim/:id/source-file', async (req, res) => {
     if (!/^[1-9]\d*$/.test(id)) {
         return res.status(400).json({ error: 'Invalid claim id' });
     }
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
     const client = await pgPool(req).connect();
     try {
-        const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+        const scopeSql = isSystemAdmin(req)
+            ? ''
+            : `AND ${PROJECT_SOURCE_SCOPE} AND ru.investigation_id = $3`;
         const params = isSystemAdmin(req)
             ? [Number(id)]
-            : [...projectScopeParams(req), Number(id)];
+            : [...projectScopeParams(req), req.investigationContext.investigationId, Number(id)];
         const { rows } = await client.query(`
             SELECT ra.snapshot_path
             FROM extracted_claims ec
@@ -1564,6 +1599,7 @@ router.get('/claim/:id/source-file', async (req, res) => {
 // ─── GET /api/timeline/:subject/:predicate ────────────────────────────────────
 router.get('/timeline/:subject/:predicate', async (req, res) => {
     const { subject, predicate } = req.params;
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
     if (!isSystemAdmin(req)) {
         try {
             const rows = await queryProjectClaims(
@@ -2036,11 +2072,17 @@ router.get('/entities', async (req, res) => {
     const skip = parseInt(req.query.skip || '0');
     const limit = parseInt(req.query.limit || '50');
     if (!isSystemAdmin(req)) {
+        if (!requireInvestigationScope(req, res)) return;
         if (!Number.isInteger(skip) || skip < 0 || !Number.isInteger(limit) || limit < 1 || limit > 200) {
             return res.status(400).json({ error: 'Invalid pagination' });
         }
         try {
-            const params = [...projectScopeParams(req), limit, skip];
+            const params = [
+                ...projectScopeParams(req),
+                skip,
+                limit,
+                req.investigationContext.investigationId,
+            ];
             const result = await pgPool(req).query(
                 `SELECT name, COUNT(*) AS mentions
                  FROM (
@@ -2049,12 +2091,14 @@ router.get('/entities', async (req, res) => {
                      JOIN raw_articles ra ON ra.id = ec.article_id
                      JOIN raw_urls ru ON ru.id = ra.url_id
                      WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                       AND ru.investigation_id = $5
                      UNION ALL
                      SELECT ec.object_entity AS name
                      FROM extracted_claims ec
                      JOIN raw_articles ra ON ra.id = ec.article_id
                      JOIN raw_urls ru ON ru.id = ra.url_id
                      WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                       AND ru.investigation_id = $5
                  ) names
                  GROUP BY name
                  ORDER BY COUNT(*) DESC, name
@@ -2279,6 +2323,7 @@ router.get('/graph/neighborhood/:name', async (req, res) => {
     const { name } = req.params;
     const showAll = req.query.show_all === 'true';
     const limit = Math.min(parseInt(req.query.limit || '60'), 200);
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
     if (!isSystemAdmin(req)) {
         if (!Number.isInteger(limit) || limit < 1) {
@@ -2310,10 +2355,11 @@ router.get('/graph/neighborhood/:name', async (req, res) => {
                      JOIN raw_articles ra ON ra.id = ec.article_id
                      JOIN raw_urls ru ON ru.id = ra.url_id
                      WHERE ec.status = 'GRAPH_COMMITTED' AND ${PROJECT_SOURCE_SCOPE}
+                       AND ru.investigation_id = $4
                  ) names
                  WHERE name = ANY($3::text[])
                  GROUP BY name`,
-                [...projectScopeParams(req), entityNames]
+                [...projectScopeParams(req), entityNames, req.investigationContext.investigationId]
             );
             const mentionCounts = new Map(mentionResult.rows.map(row => [row.name, Number(row.mentions)]));
             return res.json(buildProjectNeighborhood(name, rows, mentionCounts));

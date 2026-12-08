@@ -63,6 +63,13 @@ test('blocks writes by project viewers', async () => {
     assert.equal(result.nextCalled, false);
 });
 
+test('requires a selected project for system administrators on scoped routes', async () => {
+    const result = await authorize({ requireProject: true }, { role: 'admin' });
+
+    assert.equal(result.res.statusCode, 400);
+    assert.equal(result.nextCalled, false);
+});
+
 test('sets the authorized project context for a member', async () => {
     const result = await authorize({ requireProject: true, write: true }, {
         projectId: '21',

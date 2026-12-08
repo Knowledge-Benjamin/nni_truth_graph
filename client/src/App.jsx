@@ -1,10 +1,10 @@
-import React, { useState, useEffect } from 'react';
-import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
-import { Network, ShieldAlert, GitMerge, Search, Settings, LogIn, User, Menu, X } from 'lucide-react';
-import { api } from './api';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import {
+    BriefcaseBusiness, GitCompare, LogOut, Menu, Network,
+    Settings, ShieldCheck, UserRound, X,
+} from 'lucide-react';
 import { authApi } from './api/auth';
-
-// Page Components
 import ExplorerPane from './pages/ExplorerPane';
 import ContradictionsPanel from './pages/ContradictionsPanel';
 import HumanReviewQueue from './pages/HumanReviewQueue';
@@ -15,74 +15,63 @@ import ProtectedRoute from './components/ProtectedRoute';
 import Investigations from './pages/Investigations';
 
 function App() {
-    const formatSocialCount = (count) => {
-        if (!count) return '0';
-        if (count >= 1000000) return (count / 1000000).toFixed(1).replace(/\.0$/, '') + 'm';
-        if (count >= 1000) return (count / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
-        return count.toString();
-    };
-
     const navigate = useNavigate();
     const location = useLocation();
-
-    let activeTab = 'explore';
-    if (location.pathname.startsWith('/contradictions')) activeTab = 'contradictions';
-    else if (location.pathname.startsWith('/review')) activeTab = 'review';
-    else if (location.pathname.startsWith('/login')) activeTab = 'login';
-    else if (location.pathname.startsWith('/signup')) activeTab = 'signup';
-    else if (location.pathname.startsWith('/account')) activeTab = 'account';
-    else if (location.pathname.startsWith('/investigations')) activeTab = 'investigations';
-
-    const [stats, setStats] = useState(null);
     const [user, setUser] = useState(null);
     const [workspaces, setWorkspaces] = useState([]);
-    const [workspaceError, setWorkspaceError] = useState(false);
     const [selectedProject, setSelectedProject] = useState(() => window.localStorage.getItem('selectedProjectId') || '');
-    const [authChecked, setAuthChecked] = useState(false);
-    const [menuOpen, setMenuOpen] = useState(false);
-    const activeWorkspace = workspaces.find(project => String(project.project_id) === selectedProject);
-    const canWriteProject = Boolean(
-        selectedProject && (
-            user?.role === 'admin' ||
-            ['analyst', 'owner', 'admin'].includes(activeWorkspace?.role)
-        )
+    const [selectedInvestigationLabel, setSelectedInvestigationLabel] = useState(
+        () => window.localStorage.getItem('selectedInvestigationLabel') || ''
     );
+    const [authChecked, setAuthChecked] = useState(false);
+    const [workspaceError, setWorkspaceError] = useState('');
+    const [menuOpen, setMenuOpen] = useState(false);
+
+    const activeWorkspace = workspaces.find(project => String(project.project_id) === selectedProject);
+    const canWriteProject = Boolean(selectedProject && (
+        user?.role === 'admin' ||
+        ['analyst', 'owner', 'admin'].includes(activeWorkspace?.role)
+    ));
 
     useEffect(() => {
-        authApi.getMe()
-            .then(async u => {
-                setUser(u);
-                let available;
-                try {
-                    available = await authApi.getWorkspaces();
-                    setWorkspaceError(false);
-                } catch (error) {
-                    console.error('Failed to load workspaces:', error);
-                    setWorkspaces([]);
-                    setWorkspaceError(true);
-                    return;
-                }
+        if (location.pathname.startsWith('/login') || location.pathname.startsWith('/signup')) {
+            setAuthChecked(true);
+            return;
+        }
+        let cancelled = false;
+        const loadSession = async () => {
+            try {
+                const currentUser = await authApi.getMe();
+                if (cancelled) return;
+                setUser(currentUser);
+                const available = await authApi.getWorkspaces();
+                if (cancelled) return;
                 setWorkspaces(available);
                 const stored = window.localStorage.getItem('selectedProjectId');
-                const validStored = available.some(project => String(project.project_id) === stored);
-                const nextProject = validStored
+                const projectId = available.some(project => String(project.project_id) === stored)
                     ? stored
                     : available.length === 1 ? String(available[0].project_id) : '';
-                if (nextProject) window.localStorage.setItem('selectedProjectId', nextProject);
+                if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
                 else window.localStorage.removeItem('selectedProjectId');
-                setSelectedProject(nextProject);
-            })
-            .catch(error => {
+                setSelectedProject(projectId);
+                setWorkspaceError('');
+            } catch (error) {
+                if (cancelled) return;
                 if (error?.message !== 'Authentication required') {
-                    console.error('Failed to load authenticated user:', error);
+                    console.error('Failed to initialize workspace:', error);
+                    setWorkspaceError(error.message || 'Workspace could not be loaded.');
                 }
                 setUser(null);
                 setWorkspaces([]);
-                setWorkspaceError(false);
                 setSelectedProject('');
                 window.localStorage.removeItem('selectedProjectId');
-            })
-            .finally(() => setAuthChecked(true));
+                window.localStorage.removeItem('selectedInvestigationId');
+            } finally {
+                if (!cancelled) setAuthChecked(true);
+            }
+        };
+        loadSession();
+        return () => { cancelled = true; };
     }, [location.pathname]);
 
     useEffect(() => {
@@ -91,16 +80,16 @@ function App() {
                 const available = await authApi.getWorkspaces();
                 setWorkspaces(available);
                 const stored = window.localStorage.getItem('selectedProjectId');
-                const nextProject = available.some(project => String(project.project_id) === stored)
+                const projectId = available.some(project => String(project.project_id) === stored)
                     ? stored
                     : available.length === 1 ? String(available[0].project_id) : '';
-                if (nextProject) window.localStorage.setItem('selectedProjectId', nextProject);
+                if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
                 else window.localStorage.removeItem('selectedProjectId');
-                setSelectedProject(nextProject);
-                setWorkspaceError(false);
+                setSelectedProject(projectId);
+                setWorkspaceError('');
             } catch (error) {
                 console.error('Failed to refresh workspaces:', error);
-                setWorkspaceError(true);
+                setWorkspaceError(error.message || 'Workspace could not be refreshed.');
             }
         };
         window.addEventListener('truth:workspaces-changed', refreshWorkspaces);
@@ -108,263 +97,214 @@ function App() {
     }, []);
 
     useEffect(() => {
-        if (activeTab === 'login' || activeTab === 'signup') return;
-        api.getStats().then(setStats).catch(console.error);
-        const intv = setInterval(() => api.getStats().then(setStats).catch(() => {}), 15000);
-        return () => clearInterval(intv);
-    }, [activeTab]);
+        const refreshInvestigation = event => {
+            setSelectedInvestigationLabel(event.detail?.target || '');
+        };
+        window.addEventListener('truth:investigation-changed', refreshInvestigation);
+        return () => window.removeEventListener('truth:investigation-changed', refreshInvestigation);
+    }, []);
 
-    // Close menu on navigation
-    const go = (path) => { navigate(path); setMenuOpen(false); };
+    const activePage = useMemo(() => {
+        if (location.pathname.startsWith('/review')) return 'review';
+        if (location.pathname.startsWith('/contradictions')) return 'contradictions';
+        if (location.pathname.startsWith('/account')) return 'account';
+        if (location.pathname.startsWith('/graph') || location.pathname.startsWith('/entity') || location.pathname.startsWith('/claim')) return 'graph';
+        return 'investigations';
+    }, [location.pathname]);
 
-    if (activeTab === 'login') return <Login />;
-    if (activeTab === 'signup') return <Signup />;
+    const navigateTo = path => {
+        navigate(path);
+        setMenuOpen(false);
+    };
 
-    // All nav items compiled into one list for reuse in both desktop + mobile drawer
+    const handleProjectChange = event => {
+        const projectId = event.target.value;
+        window.localStorage.removeItem('selectedInvestigationId');
+        window.localStorage.removeItem('selectedInvestigationLabel');
+        if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
+        else window.localStorage.removeItem('selectedProjectId');
+        setSelectedProject(projectId);
+        window.location.assign('/investigations');
+    };
+
+    const signOut = async () => {
+        try {
+            await authApi.logout();
+        } catch (error) {
+            console.error('Failed to sign out:', error);
+        } finally {
+            window.localStorage.removeItem('selectedProjectId');
+            window.localStorage.removeItem('selectedInvestigationId');
+            window.localStorage.removeItem('selectedInvestigationLabel');
+            setUser(null);
+            navigate('/login', { replace: true });
+        }
+    };
+
+    if (location.pathname.startsWith('/login')) return <Login />;
+    if (location.pathname.startsWith('/signup')) return <Signup />;
+
+    if (!authChecked) {
+        return (
+            <div className="app-loading" role="status" aria-label="Loading workspace">
+                <span className="loading-mark"><Network size={20} /></span>
+            </div>
+        );
+    }
+
     const navItems = [
-        { id: 'explore',       icon: <Search size={16} />,     label: 'Graph Explorer',   path: '/',               show: !!user && (user.role === 'admin' || workspaces.length > 0) },
-        { id: 'contradictions',icon: <GitMerge size={16} />,   label: 'Controversies',    path: '/contradictions', show: !!user && workspaces.length > 0, badge: stats?.graph?.open_controversies },
-        { id: 'review',        icon: <ShieldAlert size={16} />,label: 'Human Review',     path: '/review',         show: !!user && workspaces.length > 0, badge: stats?.pipeline?.human_review_pending, danger: stats?.pipeline?.human_review_pending > 0 },
-        { id: 'investigations',icon: <Search size={16} />,     label: 'Investigations',   path: '/investigations', show: !!user },
-    ].filter(i => i.show);
+        { id: 'investigations', label: 'Investigations', icon: BriefcaseBusiness, path: '/investigations' },
+        { id: 'graph', label: 'Graph explorer', icon: Network, path: '/graph' },
+        { id: 'review', label: 'Review queue', icon: ShieldCheck, path: '/review' },
+        { id: 'contradictions', label: 'Conflicts', icon: GitCompare, path: '/contradictions' },
+    ];
+
+    const accountLabel = user?.name || user?.email?.split('@')[0] || 'Account';
 
     return (
-        <div className="app-layout">
-            {/* ── Header ── */}
-            <header className="app-header" style={{ position: 'relative' }}>
-                {/* Brand */}
-                <div className="app-brand">
-                    <div className="app-logo">
-                        <Network size={20} color="white" />
-                    </div>
+        <div className={`app-layout ${menuOpen ? 'menu-open' : ''}`}>
+            {menuOpen && <button className="mobile-backdrop" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
+            <aside className="workspace-sidebar">
+                <div className="sidebar-brand">
+                    <div className="app-logo"><Network size={18} /></div>
                     <div>
-                        <h1 className="app-title" style={{ backgroundImage: 'var(--grad-text-primary)', WebkitBackgroundClip: 'text', color: 'transparent' }}>
-                            Truth
-                        </h1>
-                        <div style={{ fontSize: '12px', color: '#94a3b8', fontStyle: 'italic', marginTop: '-4px', marginBottom: '4px', letterSpacing: '0.5px' }}>
-                            Truth it
-                        </div>
-                        <div className="app-stats">
-                            <span>{stats?.graph?.active_claims ? formatSocialCount(stats.graph.active_claims) : '--'} ACTIVE CLAIMS</span>
-                            <span style={{ display: 'none' }}>{stats?.pipeline?.human_review_pending ? formatSocialCount(stats.pipeline.human_review_pending) : '--'} PENDING REVIEW</span>
-                        </div>
+                        <div className="app-title">Truth Graph</div>
+                        <div className="brand-subtitle">Investigation workspace</div>
                     </div>
+                    <button className="sidebar-close icon-button" aria-label="Close menu" onClick={() => setMenuOpen(false)}>
+                        <X size={18} />
+                    </button>
                 </div>
 
-                {/* Desktop Nav — hidden on mobile */}
-                <nav className="app-nav desktop-nav">
-                    {navItems.map(item => (
-                        <NavButton
-                            key={item.id}
-                            active={activeTab === item.id}
-                            onClick={() => go(item.path)}
-                            icon={item.icon}
-                            label={item.label}
-                            badge={item.badge}
-                            danger={item.danger}
-                        />
-                    ))}
-                </nav>
-
-                {/* Right side: auth + hamburger */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
-                    {user && workspaces.length > 0 && (
-                        <select
-                            aria-label="Select project"
-                            value={selectedProject}
-                            onChange={event => {
-                                const projectId = event.target.value;
-                                if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
-                                else window.localStorage.removeItem('selectedProjectId');
-                                setSelectedProject(projectId);
-                                window.location.reload();
-                            }}
-                            style={{
-                                maxWidth: 220, padding: '8px 10px', borderRadius: 6,
-                                border: '1px solid rgba(255,255,255,0.12)',
-                                background: '#0f172a', color: '#e2e8f0',
-                            }}
-                        >
-                            <option value="" disabled>Select project</option>
+                <div className="workspace-switcher">
+                    <label htmlFor="project-switcher">Workspace</label>
+                    {workspaces.length > 0 ? (
+                        <select id="project-switcher" value={selectedProject} onChange={handleProjectChange}>
+                            <option value="" disabled>Select a project</option>
                             {workspaces.map(project => (
                                 <option key={project.project_id} value={String(project.project_id)}>
                                     {project.organization_name} / {project.project_name}
                                 </option>
                             ))}
                         </select>
+                    ) : (
+                        <div className="workspace-empty">{user ? 'No project access' : 'Sign in to continue'}</div>
                     )}
-                    {user && workspaceError && (
-                        <span role="alert" style={{ color: '#f87171', fontSize: 12 }}>
-                            Projects unavailable
-                        </span>
-                    )}
-                    {/* Auth buttons — desktop only */}
-                    <div className="desktop-auth">
-                        {authChecked && !user && (
-                            <>
-                                <button onClick={() => go('/login')} className="nav-btn" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                                    <LogIn size={16} /><span>Login</span>
-                                </button>
-                            </>
-                        )}
-                        {user && (
-                            <>
-                                <button onClick={() => go('/account')} className={`nav-btn ${activeTab === 'account' ? 'active' : ''}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }} title={user.email}>
-                                    <User size={16} />
-                                    <span style={{ fontSize: 13, maxWidth: 120, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                        {user.email?.split('@')[0]}
-                                    </span>
-                                </button>
-                                <button onClick={() => go('/account')} className={`nav-btn ${activeTab === 'account' ? 'active' : ''}`} title="Settings">
-                                    <Settings size={16} />
-                                </button>
-                            </>
-                        )}
-                    </div>
-
-                    {/* Hamburger button — mobile only */}
-                    <button
-                        className="hamburger-btn"
-                        onClick={() => setMenuOpen(o => !o)}
-                        aria-label="Toggle menu"
-                        style={{
-                            display: 'none', // shown via CSS media query
-                            alignItems: 'center', justifyContent: 'center',
-                            width: 38, height: 38,
-                            background: menuOpen ? 'rgba(255,255,255,0.1)' : 'transparent',
-                            border: '1px solid rgba(255,255,255,0.1)',
-                            borderRadius: 8, cursor: 'pointer', color: '#f8fafc',
-                            transition: 'background 0.2s'
-                        }}
-                    >
-                        {menuOpen ? <X size={20} /> : <Menu size={20} />}
-                    </button>
+                    {workspaceError && <p className="workspace-error" role="alert">{workspaceError}</p>}
                 </div>
-            </header>
 
-            {/* ── Mobile Drawer ── */}
-            {menuOpen && (
-                <>
-                    {/* Backdrop */}
-                    <div
-                        onClick={() => setMenuOpen(false)}
-                        style={{
-                            position: 'fixed', inset: 0, zIndex: 40,
-                            background: 'rgba(0,0,0,0.5)', backdropFilter: 'blur(2px)'
-                        }}
-                    />
-                    {/* Drawer panel */}
-                    <div style={{
-                        position: 'fixed', top: 0, right: 0, bottom: 0, zIndex: 50,
-                        width: 260, background: '#0a0f1e',
-                        borderLeft: '1px solid rgba(255,255,255,0.08)',
-                        display: 'flex', flexDirection: 'column',
-                        boxShadow: '-8px 0 32px rgba(0,0,0,0.4)',
-                        overflowY: 'auto'
-                    }}>
-                        {/* Drawer header */}
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '18px 20px', borderBottom: '1px solid rgba(255,255,255,0.08)' }}>
-                            <span style={{ fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>Menu</span>
-                            <button onClick={() => setMenuOpen(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>
-                                <X size={20} />
-                            </button>
-                        </div>
+                <div className="sidebar-section-label">Workspace</div>
+                <nav className="workspace-nav" aria-label="Primary navigation">
+                    {navItems.map(item => (
+                        <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => navigateTo(item.path)}
+                            className={`workspace-nav-item ${activePage === item.id ? 'active' : ''}`}
+                            aria-current={activePage === item.id ? 'page' : undefined}
+                        >
+                            <item.icon size={17} strokeWidth={1.8} />
+                            <span>{item.label}</span>
+                        </button>
+                    ))}
+                </nav>
 
-                        {/* Nav links */}
-                        <div style={{ flex: 1, padding: '12px 12px 0' }}>
-                            {navItems.map(item => (
-                                <button
-                                    key={item.id}
-                                    onClick={() => go(item.path)}
-                                    style={{
-                                        width: '100%', display: 'flex', alignItems: 'center', gap: 12,
-                                        padding: '13px 14px', borderRadius: 8, border: 'none', cursor: 'pointer',
-                                        textAlign: 'left', marginBottom: 4,
-                                        background: activeTab === item.id ? 'rgba(255,255,255,0.1)' : 'transparent',
-                                        color: activeTab === item.id ? '#f8fafc' : '#94a3b8',
-                                        fontWeight: activeTab === item.id ? 600 : 400,
-                                        fontSize: 15,
-                                        transition: 'all 0.15s'
-                                    }}
-                                >
-                                    {item.icon}
-                                    <span style={{ flex: 1 }}>{item.label}</span>
-                                    {item.badge > 0 && (
-                                        <span style={{
-                                            padding: '2px 7px', borderRadius: 12, fontSize: 11, fontWeight: 700,
-                                            background: item.danger ? 'rgba(239,68,68,0.2)' : 'rgba(59,130,246,0.2)',
-                                            color: item.danger ? '#f87171' : '#93c5fd'
-                                        }}>{item.badge}</span>
-                                    )}
-                                </button>
-                            ))}
+                <div className="sidebar-spacer" />
+                <div className="privacy-indicator"><ShieldCheck size={15} /> Private project data</div>
+                {user && (
+                    <div className="sidebar-account">
+                        <div className="account-avatar">{accountLabel.slice(0, 1).toUpperCase()}</div>
+                        <div className="account-copy">
+                            <strong>{accountLabel}</strong>
+                            <span>{user.email}</span>
                         </div>
-
-                        {/* Drawer footer auth */}
-                        <div style={{ padding: '16px 12px', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
-                            {authChecked && !user && (
-                                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                                    <button onClick={() => go('/login')} style={{
-                                        width: '100%', padding: '11px', borderRadius: 8,
-                                        border: '1px solid rgba(255,255,255,0.12)', background: 'transparent',
-                                        color: '#cbd5e1', cursor: 'pointer', fontSize: 14,
-                                        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
-                                    }}>
-                                        <LogIn size={15} /> Login
-                                    </button>
-                                </div>
-                            )}
-                            {user && (
-                                <button onClick={() => go('/account')} style={{
-                                    width: '100%', display: 'flex', alignItems: 'center', gap: 12,
-                                    padding: '12px 14px', borderRadius: 8, border: '1px solid rgba(255,255,255,0.08)',
-                                    background: 'rgba(255,255,255,0.04)', color: '#f8fafc', cursor: 'pointer', fontSize: 14
-                                }}>
-                                    <User size={16} color="#94a3b8" />
-                                    <div style={{ textAlign: 'left' }}>
-                                        <div style={{ fontWeight: 600, fontSize: 14 }}>{user.email?.split('@')[0]}</div>
-                                        <div style={{ fontSize: 11, color: '#64748b' }}>{user.email}</div>
-                                    </div>
-                                    <Settings size={14} color="#64748b" style={{ marginLeft: 'auto' }} />
-                                </button>
-                            )}
-                        </div>
+                        <button className="icon-button" aria-label="Open account settings" onClick={() => navigateTo('/account')}>
+                            <Settings size={16} />
+                        </button>
                     </div>
-                </>
-            )}
+                )}
+            </aside>
 
-            {/* Main Content */}
-            <main className="app-main">
-                <Routes>
-                    <Route path="/" element={<ProtectedRoute><ExplorerPane /></ProtectedRoute>} />
-                    <Route path="/entity/:slug" element={<ProtectedRoute><ExplorerPane /></ProtectedRoute>} />
-                    <Route path="/claim/:id" element={<ProtectedRoute><ExplorerPane /></ProtectedRoute>} />
-                    <Route path="/login" element={<Login />} />
-                    <Route path="/signup" element={<Signup />} />
-                    <Route path="/contradictions" element={<ProtectedRoute><ContradictionsPanel /></ProtectedRoute>} />
-                    <Route path="/review" element={<ProtectedRoute><HumanReviewQueue canResolve={canWriteProject} /></ProtectedRoute>} />
-                    <Route path="/investigations" element={<ProtectedRoute><Investigations canWrite={canWriteProject} /></ProtectedRoute>} />
-                    <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
-                    <Route path="/articles" element={<Navigate to="/investigations" replace />} />
-                    <Route path="/developer" element={<Navigate to="/investigations" replace />} />
-                    <Route path="/docs" element={<Navigate to="/investigations" replace />} />
-                    <Route path="/verify" element={<Navigate to="/investigations" replace />} />
-                    <Route path="/calibration" element={<Navigate to="/investigations" replace />} />
-                </Routes>
-            </main>
+            <div className="workspace-main">
+                <header className="workspace-topbar">
+                    <button className="mobile-menu-button icon-button" aria-label="Open navigation" onClick={() => setMenuOpen(true)}>
+                        <Menu size={19} />
+                    </button>
+                    <div className="topbar-context">
+                        <span className="context-label">{activeWorkspace?.organization_name || 'Workspace'}</span>
+                        <span className="context-divider">/</span>
+                        <strong>{activeWorkspace?.project_name || 'Select a project'}</strong>
+                        {selectedInvestigationLabel && (
+                            <>
+                                <span className="context-divider">/</span>
+                                <span className="case-context">{selectedInvestigationLabel}</span>
+                            </>
+                        )}
+                    </div>
+                    <div className="topbar-actions">
+                        <span className="secure-label"><ShieldCheck size={14} /> Private</span>
+                        {user ? (
+                            <button className="signout-button" onClick={signOut}><LogOut size={15} /> Sign out</button>
+                        ) : (
+                            <button className="signout-button" onClick={() => navigateTo('/login')}><UserRound size={15} /> Sign in</button>
+                        )}
+                    </div>
+                </header>
+
+                <main className="app-main">
+                    {user && workspaces.length > 1 && !selectedProject ? (
+                        <div className="workspace-gate">
+                            <div className="gate-icon"><BriefcaseBusiness size={22} /></div>
+                            <h1>Select a project</h1>
+                            <p>Choose the project that contains the investigations you’re working on.</p>
+                            <select aria-label="Select project" value="" onChange={handleProjectChange}>
+                                <option value="" disabled>Choose a project</option>
+                                {workspaces.map(project => (
+                                    <option key={project.project_id} value={String(project.project_id)}>
+                                        {project.organization_name} / {project.project_name}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                    ) : (
+                        <Routes>
+                            <Route path="/" element={<Navigate to="/investigations" replace />} />
+                            <Route path="/investigations" element={<ProtectedRoute><Investigations canWrite={canWriteProject} /></ProtectedRoute>} />
+                            <Route path="/graph" element={(
+                                <ProtectedRoute>
+                                    {window.localStorage.getItem('selectedInvestigationId')
+                                        ? <ExplorerPane />
+                                        : <Navigate to="/investigations" replace />}
+                                </ProtectedRoute>
+                            )} />
+                            <Route path="/entity/:slug" element={(
+                                <ProtectedRoute>
+                                    {window.localStorage.getItem('selectedInvestigationId')
+                                        ? <ExplorerPane />
+                                        : <Navigate to="/investigations" replace />}
+                                </ProtectedRoute>
+                            )} />
+                            <Route path="/claim/:id" element={(
+                                <ProtectedRoute>
+                                    {window.localStorage.getItem('selectedInvestigationId')
+                                        ? <ExplorerPane />
+                                        : <Navigate to="/investigations" replace />}
+                                </ProtectedRoute>
+                            )} />
+                            <Route path="/review" element={<ProtectedRoute><HumanReviewQueue canResolve={canWriteProject} /></ProtectedRoute>} />
+                            <Route path="/contradictions" element={<ProtectedRoute><ContradictionsPanel /></ProtectedRoute>} />
+                            <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
+                            <Route path="/articles" element={<Navigate to="/investigations" replace />} />
+                            <Route path="/developer" element={<Navigate to="/investigations" replace />} />
+                            <Route path="/docs" element={<Navigate to="/investigations" replace />} />
+                            <Route path="/verify" element={<Navigate to="/investigations" replace />} />
+                            <Route path="/calibration" element={<Navigate to="/investigations" replace />} />
+                            <Route path="*" element={<Navigate to="/investigations" replace />} />
+                        </Routes>
+                    )}
+                </main>
+            </div>
         </div>
-    );
-}
-
-function NavButton({ active, onClick, icon, label, badge, danger }) {
-    return (
-        <button onClick={onClick} className={`nav-btn ${active ? 'active' : ''}`}>
-            {icon}
-            {label}
-            {badge > 0 && (
-                <span className={`nav-badge ${danger ? 'danger' : ''}`}>{badge}</span>
-            )}
-        </button>
     );
 }
 

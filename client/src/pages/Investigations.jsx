@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
     Activity, Play, Pause, Trash2, Search, Crosshair, Target, Clock, AlertTriangle, 
-    ChevronRight, CheckCircle2, ChevronDown, List, FolderSearch, Plus, X, BookOpen, Network, Download
+    ChevronRight, CheckCircle2, ChevronDown, List, FolderSearch, Plus, X, BookOpen, Network, Download,
+    FileText, Link2, Upload, LoaderCircle, ShieldCheck
 } from 'lucide-react';
 import { api } from '../api';
 import ArticleRenderer from '../components/ArticleRenderer';
@@ -36,7 +37,10 @@ function Investigations({ canWrite = false }) {
     const [error, setError] = useState(null);
     const [showNewModal, setShowNewModal] = useState(false);
     
-    const [selectedInvId, setSelectedInvId] = useState(null);
+    const [selectedInvId, setSelectedInvId] = useState(() => {
+        const storedId = window.localStorage.getItem('selectedInvestigationId');
+        return storedId ? Number(storedId) : null;
+    });
     const [selectedInvestigation, setSelectedInvestigation] = useState(null);
     const [selectedInvestigationLoading, setSelectedInvestigationLoading] = useState(false);
     const [leads, setLeads] = useState([]);
@@ -50,8 +54,11 @@ function Investigations({ canWrite = false }) {
     const [graphError, setGraphError] = useState('');
     const [showDownloadOptions, setShowDownloadOptions] = useState(false);
     const cyRef = useRef(null);
+    const selectedInvIdRef = useRef(selectedInvId);
+    selectedInvIdRef.current = selectedInvId;
     const [evidenceLedger, setEvidenceLedger] = useState({ searches: [], predictions: [] });
     const [evidenceSources, setEvidenceSources] = useState([]);
+    const [ingestQueue, setIngestQueue] = useState({ articles: { items: [] }, pending_scrape: [] });
     const [evidenceError, setEvidenceError] = useState('');
     const [evidenceLoading, setEvidenceLoading] = useState(false);
     const [sourceDrafts, setSourceDrafts] = useState({});
@@ -59,18 +66,50 @@ function Investigations({ canWrite = false }) {
 
     // New investigation form state
     const [target, setTarget] = useState('');
+    const [objective, setObjective] = useState('');
     const [goalType, setGoalType] = useState('PROFILING');
     const [maxLeads, setMaxLeads] = useState(100);
+    const [showEvidenceModal, setShowEvidenceModal] = useState(false);
+    const [evidenceType, setEvidenceType] = useState('url');
+    const [evidenceUrl, setEvidenceUrl] = useState('');
+    const [evidenceTitle, setEvidenceTitle] = useState('');
+    const [evidenceText, setEvidenceText] = useState('');
+    const [evidenceFiles, setEvidenceFiles] = useState([]);
+    const [intakeSubmitting, setIntakeSubmitting] = useState(false);
+    const [intakeError, setIntakeError] = useState('');
+    const [intakeSuccess, setIntakeSuccess] = useState('');
+    const [createError, setCreateError] = useState('');
+    const [creating, setCreating] = useState(false);
+
+    const selectInvestigation = investigation => {
+        const id = Number(investigation.id);
+        window.localStorage.setItem('selectedInvestigationId', String(id));
+        if (investigation.target) window.localStorage.setItem('selectedInvestigationLabel', investigation.target);
+        window.dispatchEvent(new CustomEvent('truth:investigation-changed', {
+            detail: { target: investigation.target || '' },
+        }));
+        setSelectedInvestigation(investigation);
+        setSelectedInvId(id);
+    };
 
     const fetchInvestigations = async () => {
         try {
             const data = await api.listInvestigations();
             setInvestigations(data);
-            if (selectedInvId) {
-                const current = data.find(inv => inv.id === selectedInvId);
+            const activeInvestigationId = selectedInvIdRef.current;
+            if (activeInvestigationId) {
+                const current = data.find(inv => Number(inv.id) === Number(activeInvestigationId));
                 if (current) {
                     setSelectedInvestigation(current);
+                } else {
+                    window.localStorage.removeItem('selectedInvestigationId');
+                    setSelectedInvId(null);
+                    setSelectedInvestigation(null);
                 }
+            } else {
+                const storedId = window.localStorage.getItem('selectedInvestigationId');
+                const storedInvestigation = data.find(inv => String(inv.id) === storedId);
+                if (storedInvestigation) setSelectedInvId(Number(storedInvestigation.id));
             }
         } catch (err) {
             setError(err.message);
@@ -100,14 +139,25 @@ function Investigations({ canWrite = false }) {
 
     useEffect(() => {
         if (selectedInvId) {
+            window.localStorage.setItem('selectedInvestigationId', String(selectedInvId));
             fetchLeads(selectedInvId);
             fetchInvestigation(selectedInvId);
             setActiveTab('overview');
         } else {
+            window.localStorage.removeItem('selectedInvestigationId');
+            window.localStorage.removeItem('selectedInvestigationLabel');
+            window.dispatchEvent(new CustomEvent('truth:investigation-changed', { detail: { target: '' } }));
             setLeads([]);
             setSelectedInvestigation(null);
         }
     }, [selectedInvId]);
+
+    useEffect(() => {
+        const target = selectedInvestigation?.target || '';
+        if (target) window.localStorage.setItem('selectedInvestigationLabel', target);
+        else if (!selectedInvId) window.localStorage.removeItem('selectedInvestigationLabel');
+        window.dispatchEvent(new CustomEvent('truth:investigation-changed', { detail: { target } }));
+    }, [selectedInvestigation?.target, selectedInvId]);
 
     useEffect(() => {
         if (activeTab === 'graph' && selectedInvestigation?.target) {
@@ -129,12 +179,12 @@ function Investigations({ canWrite = false }) {
         try {
             let data;
             try {
-                data = await api.getNeighborhood(targetEntity, true, 60, 'internal');
+                data = await api.getNeighborhood(targetEntity, true, 60, 'internal', selectedInvId);
             } catch (firstErr) {
                 const searchRes = await api.search(targetEntity, 'entity');
                 const resolvedEntity = searchRes?.entities?.[0]?.name || targetEntity;
                 if (!resolvedEntity) throw firstErr;
-                data = await api.getNeighborhood(resolvedEntity, true, 60, 'internal');
+                data = await api.getNeighborhood(resolvedEntity, true, 60, 'internal', selectedInvId);
             }
             setGraphElements(buildGraphElements(data));
         } catch (err) {
@@ -161,12 +211,14 @@ function Investigations({ canWrite = false }) {
         setEvidenceLoading(true);
         setEvidenceError('');
         try {
-            const [ledger, sources] = await Promise.all([
+            const [ledger, sources, queue] = await Promise.all([
                 api.getInvestigationEvidenceLedger(id),
                 api.getInvestigationSources(id),
+                api.getIngestQueue(id),
             ]);
             setEvidenceLedger(ledger);
             setEvidenceSources(sources);
+            setIngestQueue(queue);
         } catch (err) {
             setEvidenceError(err.message || 'Unable to load evidence ledger');
         } finally {
@@ -213,6 +265,43 @@ function Investigations({ canWrite = false }) {
         anchor.download = `investigation-${selectedInvestigation.id}-summary.txt`;
         anchor.click();
         URL.revokeObjectURL(url);
+    };
+
+    const handleAddEvidence = async (event) => {
+        event.preventDefault();
+        if (!selectedInvId) return;
+        setIntakeSubmitting(true);
+        setIntakeError('');
+        setIntakeSuccess('');
+        try {
+            if (evidenceType === 'url') {
+                await api.ingestUrl(selectedInvId, evidenceUrl.trim(), evidenceTitle.trim());
+                setIntakeSuccess('Source added to this investigation.');
+            } else if (evidenceType === 'note') {
+                await api.ingestText(
+                    selectedInvId,
+                    evidenceTitle.trim(),
+                    evidenceText.trim(),
+                    'Investigator note'
+                );
+                setIntakeSuccess('Note added to this investigation.');
+            } else {
+                const result = await api.ingestDocuments(selectedInvId, evidenceFiles);
+                const failed = result.results?.filter(item => item.status === 'error') || [];
+                setIntakeSuccess(failed.length ? result.summary : 'Files added to this investigation.');
+            }
+            setShowEvidenceModal(false);
+            setEvidenceUrl('');
+            setEvidenceTitle('');
+            setEvidenceText('');
+            setEvidenceFiles([]);
+            setActiveTab('evidence');
+            await fetchEvidence(selectedInvId);
+        } catch (err) {
+            setIntakeError(err.message || 'Evidence could not be added.');
+        } finally {
+            setIntakeSubmitting(false);
+        }
     };
 
     const buildReportText = (report) => {
@@ -494,13 +583,23 @@ function Investigations({ canWrite = false }) {
 
     const handleStart = async (e) => {
         e.preventDefault();
+        setCreating(true);
+        setCreateError('');
         try {
-            await api.startInvestigation(target, { goal_type: goalType, max_leads: parseInt(maxLeads) });
+            const created = await api.startInvestigation(target, {
+                objective,
+                goal_type: goalType,
+                max_leads: parseInt(maxLeads, 10),
+            });
             setShowNewModal(false);
             setTarget('');
-            fetchInvestigations();
+            setObjective('');
+            selectInvestigation(created);
+            await fetchInvestigations();
         } catch (err) {
-            alert(err.message);
+            setCreateError(err.message || 'Investigation could not be created.');
+        } finally {
+            setCreating(false);
         }
     };
 
@@ -521,7 +620,10 @@ function Investigations({ canWrite = false }) {
         if (!confirm('Delete this investigation? This cannot be undone.')) return;
         try {
             await api.deleteInvestigation(id);
-            if (selectedInvId === id) setSelectedInvId(null);
+            if (Number(selectedInvId) === Number(id)) {
+                setSelectedInvId(null);
+                setSelectedInvestigation(null);
+            }
             fetchInvestigations();
         } catch (err) {
             console.error(err);
@@ -539,37 +641,47 @@ function Investigations({ canWrite = false }) {
     };
 
     return (
-        <div style={{ padding: '24px', maxWidth: '1400px', margin: '0 auto', display: 'flex', gap: '24px', height: '100%', minHeight: 0 }}>
+        <div className="investigation-workspace" style={{ padding: '24px', maxWidth: '1400px', margin: '0 auto', display: 'flex', gap: '24px', height: '100%', minHeight: 0 }}>
             
             {/* Left Panel: Investigations List */}
-            <div style={{ flex: '1', display: 'flex', flexDirection: 'column', gap: '16px', minWidth: '400px', minHeight: 0 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="case-list-panel" style={{ flex: '1', display: 'flex', flexDirection: 'column', gap: '16px', minWidth: '400px', minHeight: 0 }}>
+                <div className="case-list-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <h2 style={{ fontSize: '24px', fontWeight: 'bold', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <FolderSearch size={24} color="#3b82f6" /> OSINT Investigations
+                        <FolderSearch size={22} /> Investigations
                     </h2>
                     {canWrite && <button 
                         onClick={() => setShowNewModal(true)}
-                        style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '8px 16px', background: 'var(--color-blue)', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: '600' }}
+                        className="btn btn-primary"
                     >
-                        <Plus size={16} /> New Investigation
+                        <Plus size={16} /> New case
                     </button>}
                 </div>
+                <p className="workspace-caption">Private to this project. Add evidence to a case before it enters analysis.</p>
 
-                {error && <div style={{ padding: '12px', background: 'var(--color-red-alpha)', color: 'var(--color-red-light)', borderRadius: '8px' }}>{error}</div>}
+                {error && <div role="alert" className="notice notice-error">{error}</div>}
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', overflowY: 'auto' }}>
+                <div className="case-list" style={{ display: 'flex', flexDirection: 'column', gap: '12px', overflowY: 'auto' }}>
                     {loading ? (
-                        <div style={{ color: '#94a3b8', padding: '20px' }}>Loading...</div>
+                        <div className="empty-panel">Loading investigations…</div>
                     ) : investigations.length === 0 ? (
-                        <div style={{ padding: '40px', textAlign: 'center', color: '#64748b', background: '#0f172a', borderRadius: '12px', border: '1px solid #1e293b' }}>
-                            <Crosshair size={48} style={{ margin: '0 auto 12px', opacity: 0.5 }} />
-                            <h3>No active investigations</h3>
-                            <p style={{ marginTop: '8px', fontSize: '14px' }}>Start a new OSINT investigation to begin collecting leads.</p>
+                        <div className="empty-panel">
+                            <Crosshair size={30} />
+                            <h3>No investigations yet</h3>
+                            <p>Create a case, record its objective, then add sources and working notes.</p>
                         </div>
                     ) : investigations.map(inv => (
                         <div 
                             key={inv.id} 
-                            onClick={() => setSelectedInvId(inv.id)}
+                            onClick={() => selectInvestigation(inv)}
+                            className={`case-card ${Number(selectedInvId) === Number(inv.id) ? 'selected' : ''}`}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={event => {
+                                if (event.key === 'Enter' || event.key === ' ') {
+                                    event.preventDefault();
+                                    selectInvestigation(inv);
+                                }
+                            }}
                             style={{ 
                                 padding: '16px', background: selectedInvId === inv.id ? '#1e293b' : '#0f172a', 
                                 borderRadius: '12px', border: `1px solid ${selectedInvId === inv.id ? '#3b82f6' : '#1e293b'}`,
@@ -579,7 +691,7 @@ function Investigations({ canWrite = false }) {
                             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px' }}>
                                 <div>
                                     <div>
-                                        <div style={{ fontWeight: 'bold', fontSize: '16px', color: '#f8fafc' }}>{inv.target}</div>
+                                        <div className="case-card-title" style={{ fontWeight: 'bold', fontSize: '16px', color: '#f8fafc' }}>{inv.target}</div>
                                         <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '4px', display: 'flex', alignItems: 'center', gap: '4px' }}>
                                             <Target size={12} /> {inv.goal_type}
                                         </div>
@@ -591,7 +703,7 @@ function Investigations({ canWrite = false }) {
                                     </div>
                                 </div>
                                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                                    <span className={`px-2 py-1 text-xs rounded-full border ${getStatusColor(inv.status)}`} style={{ padding: '4px 8px', borderRadius: '9999px', fontSize: '11px', fontWeight: 'bold' }}>
+                                    <span className={`case-status ${getStatusColor(inv.status)}`} style={{ padding: '4px 8px', borderRadius: '9999px', fontSize: '11px', fontWeight: 'bold' }}>
                                         {inv.status}
                                     </span>
                                 </div>
@@ -628,12 +740,19 @@ function Investigations({ canWrite = false }) {
             </div>
 
             {/* Right Panel: Investigation Details & Leads */}
-            <div style={{ flex: '2', background: '#0f172a', borderRadius: '12px', border: '1px solid #1e293b', display: 'flex', flexDirection: 'column', overflow: 'hidden', minHeight: 0 }}>
+            <div className="case-detail-panel" style={{ flex: '2', background: '#0f172a', borderRadius: '12px', border: '1px solid #1e293b', display: 'flex', flexDirection: 'column', overflow: 'hidden', minHeight: 0 }}>
                 {selectedInvId ? (
                     <div style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1, overflow: 'hidden' }}>
-                        <div style={{ padding: '20px', borderBottom: '1px solid #1e293b', background: '#1e293b' }}>
-                            <h3 style={{ fontSize: '18px', fontWeight: 'bold' }}>Investigation Details</h3>
-                            <p style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>Live status, summary, and lead queue for the selected investigation.</p>
+                        <div className="case-detail-heading" style={{ padding: '20px', borderBottom: '1px solid #1e293b', background: '#1e293b' }}>
+                            <div>
+                                <h3 style={{ fontSize: '18px', fontWeight: 'bold' }}>Case workspace</h3>
+                                <p style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>Evidence, leads, reports, and graph stay with this investigation.</p>
+                            </div>
+                            {canWrite && (
+                                <button type="button" className="btn btn-primary" onClick={() => { setIntakeError(''); setShowEvidenceModal(true); }}>
+                                    <Plus size={16} /> Add evidence
+                                </button>
+                            )}
                         </div>
                         <div style={{ flex: '1', display: 'flex', flexDirection: 'column', minHeight: 0, overflowY: 'auto', padding: '20px', gap: '16px' }}>
                             <div style={{ background: '#111827', border: '1px solid #1e293b', borderRadius: '12px', padding: '16px' }}>
@@ -642,6 +761,9 @@ function Investigations({ canWrite = false }) {
                                         <div style={{ fontSize: '18px', fontWeight: '700', color: '#f8fafc' }}>
                                             {selectedInvestigation?.target || 'Investigation'}
                                         </div>
+                                        {selectedInvestigation?.objective && (
+                                            <div className="case-objective">{selectedInvestigation.objective}</div>
+                                        )}
                                         <div style={{ marginTop: '8px', color: '#94a3b8', fontSize: '13px' }}>
                                             {selectedInvestigation?.goal_type} · {selectedInvestigation?.status}
                                             {selectedInvestigation?.goal_achieved === 'true' && ' · Goal Achieved'}
@@ -795,6 +917,69 @@ function Investigations({ canWrite = false }) {
                                         <div style={{ color: '#94a3b8' }}>Loading evidence ledger...</div>
                                     ) : (
                                         <>
+                                            <section className="case-material-section">
+                                                <div className="case-section-heading">
+                                                    <div>
+                                                        <h3>Case material</h3>
+                                                        <p>Sources and files collected for this investigation.</p>
+                                                    </div>
+                                                    {canWrite && (
+                                                        <button type="button" className="btn btn-secondary" onClick={() => setShowEvidenceModal(true)}>
+                                                            <Plus size={15} /> Add evidence
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                {intakeSuccess && <div role="status" className="notice notice-success">{intakeSuccess}</div>}
+                                                {[
+                                                    ...(ingestQueue.pending_scrape || []).map(item => ({
+                                                        id: `url-${item.id}`,
+                                                        title: item.metadata?.label || item.url,
+                                                        url: item.url,
+                                                        status: 'QUEUED',
+                                                        date: item.ingested_at,
+                                                    })),
+                                                    ...((ingestQueue.articles?.items || []).map(item => ({
+                                                        id: `article-${item.id}`,
+                                                        title: item.title || item.url,
+                                                        url: item.url,
+                                                        status: item.status,
+                                                        date: item.scraped_at,
+                                                    }))),
+                                                ].length ? (
+                                                    <div className="case-material-list">
+                                                        {[
+                                                            ...(ingestQueue.pending_scrape || []).map(item => ({
+                                                                id: `url-${item.id}`,
+                                                                title: item.metadata?.label || item.url,
+                                                                url: item.url,
+                                                                status: 'QUEUED',
+                                                                date: item.ingested_at,
+                                                            })),
+                                                            ...((ingestQueue.articles?.items || []).map(item => ({
+                                                                id: `article-${item.id}`,
+                                                                title: item.title || item.url,
+                                                                url: item.url,
+                                                                status: item.status,
+                                                                date: item.scraped_at,
+                                                            }))),
+                                                        ].map(item => (
+                                                            <div key={item.id} className="case-material-row">
+                                                                <FileText size={17} />
+                                                                <div className="case-material-copy">
+                                                                    <strong>{item.title}</strong>
+                                                                    <span>{item.url}</span>
+                                                                </div>
+                                                                <span className="material-status">{String(item.status).replace(/_/g, ' ')}</span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                ) : (
+                                                    <div className="empty-panel compact">
+                                                        <p>No source material yet. Add a URL, note, or document to begin.</p>
+                                                    </div>
+                                                )}
+                                            </section>
+
                                             <section style={{ padding: '16px', border: '1px solid #334155', borderRadius: '10px', background: '#0f172a' }}>
                                                 <h3 style={{ margin: '0 0 6px', color: '#f8fafc' }}>Anchor-path assessment</h3>
                                                 <div style={{ fontSize: '12px', color: '#fbbf24', marginBottom: '12px' }}>
@@ -959,6 +1144,90 @@ function Investigations({ canWrite = false }) {
                 )}
             </div>
 
+            {showEvidenceModal && selectedInvId && (
+                <div className="modal-backdrop" onMouseDown={event => {
+                    if (event.target === event.currentTarget && !intakeSubmitting) setShowEvidenceModal(false);
+                }}>
+                    <section className="workspace-modal" role="dialog" aria-modal="true" aria-labelledby="evidence-modal-title">
+                        <div className="modal-heading">
+                            <div>
+                                <span className="eyebrow">Investigation evidence</span>
+                                <h2 id="evidence-modal-title">Add material</h2>
+                            </div>
+                            <button type="button" className="icon-button" aria-label="Close" onClick={() => setShowEvidenceModal(false)} disabled={intakeSubmitting}>
+                                <X size={18} />
+                            </button>
+                        </div>
+                        <div className="intake-tabs" role="tablist" aria-label="Evidence type">
+                            {[
+                                { id: 'url', label: 'Web source', icon: <Link2 size={15} /> },
+                                { id: 'note', label: 'Analyst note', icon: <FileText size={15} /> },
+                                { id: 'files', label: 'Documents', icon: <Upload size={15} /> },
+                            ].map(option => (
+                                <button
+                                    key={option.id}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={evidenceType === option.id}
+                                    className={`intake-tab ${evidenceType === option.id ? 'active' : ''}`}
+                                    onClick={() => { setEvidenceType(option.id); setIntakeError(''); }}
+                                >
+                                    {option.icon}{option.label}
+                                </button>
+                            ))}
+                        </div>
+                        <form onSubmit={handleAddEvidence} className="workspace-form">
+                            {evidenceType === 'url' && (
+                                <>
+                                    <label>
+                                        Source URL
+                                        <input type="url" required value={evidenceUrl} onChange={event => setEvidenceUrl(event.target.value)} placeholder="https://…" autoFocus />
+                                    </label>
+                                    <label>
+                                        Label <span className="field-optional">Optional</span>
+                                        <input value={evidenceTitle} onChange={event => setEvidenceTitle(event.target.value)} placeholder="Why this source matters" />
+                                    </label>
+                                </>
+                            )}
+                            {evidenceType === 'note' && (
+                                <>
+                                    <label>
+                                        Note title
+                                        <input required value={evidenceTitle} onChange={event => setEvidenceTitle(event.target.value)} placeholder="Interview notes, lead, or observation" autoFocus />
+                                    </label>
+                                    <label>
+                                        Note
+                                        <textarea required minLength={50} rows={7} value={evidenceText} onChange={event => setEvidenceText(event.target.value)} placeholder="Record the information and its context. Minimum 50 characters." />
+                                    </label>
+                                    <span className="field-hint">Only members of this project can access case material.</span>
+                                </>
+                            )}
+                            {evidenceType === 'files' && (
+                                <label>
+                                    Documents
+                                    <input
+                                        type="file"
+                                        accept=".pdf,.txt,.csv,.doc,.docx,.md,.json"
+                                        multiple
+                                        required
+                                        onChange={event => setEvidenceFiles(Array.from(event.target.files || []))}
+                                    />
+                                    <span className="field-hint">PDF, TXT, CSV, DOC, DOCX, Markdown, or JSON. Up to 10 files, 50 MB each.</span>
+                                </label>
+                            )}
+                            {intakeError && <div role="alert" className="notice notice-error">{intakeError}</div>}
+                            <div className="modal-actions">
+                                <button type="button" className="btn btn-secondary" onClick={() => setShowEvidenceModal(false)} disabled={intakeSubmitting}>Cancel</button>
+                                <button type="submit" className="btn btn-primary" disabled={intakeSubmitting || (evidenceType === 'files' && evidenceFiles.length > 10)}>
+                                    {intakeSubmitting ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />}
+                                    {intakeSubmitting ? 'Adding…' : 'Add to case'}
+                                </button>
+                            </div>
+                        </form>
+                    </section>
+                </div>
+            )}
+
             {/* New Investigation Modal */}
             {showDownloadOptions && (
                 <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.72)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 120 }}>
@@ -995,49 +1264,46 @@ function Investigations({ canWrite = false }) {
             )}
 
             {canWrite && showNewModal && (
-                <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-                    <div style={{ background: '#0f172a', padding: '24px', borderRadius: '12px', width: '400px', border: '1px solid #1e293b' }}>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-                            <h3 style={{ fontSize: '18px', fontWeight: 'bold' }}>New Investigation</h3>
-                            <button onClick={() => setShowNewModal(false)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer' }}><X size={20}/></button>
-                        </div>
-                        <form onSubmit={handleStart} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+                <div className="modal-backdrop">
+                    <div className="workspace-modal" role="dialog" aria-modal="true" aria-labelledby="new-investigation-title">
+                        <div className="modal-heading">
                             <div>
-                                <label style={{ display: 'block', fontSize: '13px', color: '#94a3b8', marginBottom: '6px' }}>Target (Name, Organization, IP)</label>
-                                <input 
-                                    type="text" 
-                                    value={target} 
-                                    onChange={e => setTarget(e.target.value)} 
-                                    placeholder="e.g. Acme Corp" 
-                                    style={{ width: '100%', padding: '10px', background: '#1e293b', border: '1px solid #334155', borderRadius: '6px', color: 'white' }} 
-                                    required 
-                                />
+                                <span className="eyebrow">New case</span>
+                                <h2 id="new-investigation-title">Define the investigation</h2>
                             </div>
-                            <div>
-                                <label style={{ display: 'block', fontSize: '13px', color: '#94a3b8', marginBottom: '6px' }}>Goal Type</label>
-                                <select 
-                                    value={goalType} 
-                                    onChange={e => setGoalType(e.target.value)}
-                                    style={{ width: '100%', padding: '10px', background: '#1e293b', border: '1px solid #334155', borderRadius: '6px', color: 'white' }}
-                                >
+                            <button type="button" className="icon-button" aria-label="Close" onClick={() => setShowNewModal(false)}><X size={18}/></button>
+                        </div>
+                        <form onSubmit={handleStart} className="workspace-form">
+                            <label>
+                                Subject
+                                <input type="text" value={target} onChange={e => setTarget(e.target.value)} placeholder="Person, organization, event, or claim" required autoFocus />
+                            </label>
+                            <label>
+                                Objective
+                                <textarea value={objective} onChange={e => setObjective(e.target.value)} placeholder="What are you trying to establish?" rows={3} required />
+                            </label>
+                            <label>
+                                Investigation type
+                                <select value={goalType} onChange={e => setGoalType(e.target.value)}>
                                     <option value="PROFILING">General Profiling</option>
                                     <option value="EXHAUSTIVE_COLLECTION">Exhaustive Collection</option>
                                     <option value="INFRASTRUCTURE">Cyber Infrastructure</option>
                                     <option value="FINANCIAL">Financial Tracing</option>
                                 </select>
+                            </label>
+                            <label>
+                                Maximum leads <span className="field-optional">Optional</span>
+                                <input type="number" min="1" max="5000" value={maxLeads} onChange={e => setMaxLeads(e.target.value)} />
+                            </label>
+                            <div className="case-paused-note"><ShieldCheck size={16} /> New cases are private and paused. Nothing is collected until you add material or start lead discovery.</div>
+                            {createError && <div role="alert" className="notice notice-error">{createError}</div>}
+                            <div className="modal-actions">
+                                <button type="button" className="btn btn-secondary" onClick={() => setShowNewModal(false)} disabled={creating}>Cancel</button>
+                                <button type="submit" className="btn btn-primary" disabled={creating}>
+                                    {creating ? <LoaderCircle size={16} className="spin" /> : <Plus size={16} />}
+                                    {creating ? 'Creating…' : 'Create investigation'}
+                                </button>
                             </div>
-                            <div>
-                                <label style={{ display: 'block', fontSize: '13px', color: '#94a3b8', marginBottom: '6px' }}>Max Leads to Explore</label>
-                                <input 
-                                    type="number" 
-                                    value={maxLeads} 
-                                    onChange={e => setMaxLeads(e.target.value)} 
-                                    style={{ width: '100%', padding: '10px', background: '#1e293b', border: '1px solid #334155', borderRadius: '6px', color: 'white' }} 
-                                />
-                            </div>
-                            <button type="submit" style={{ padding: '12px', background: 'var(--color-blue)', color: 'white', border: 'none', borderRadius: '8px', cursor: 'pointer', fontWeight: 'bold', marginTop: '8px' }}>
-                                Deploy Agents
-                            </button>
                         </form>
                     </div>
                 </div>

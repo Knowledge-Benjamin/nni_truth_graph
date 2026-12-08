@@ -41,6 +41,9 @@ S1_INTERVAL  = 1
 S9_INTERVAL  = 1
 S10_INTERVAL = 1
 S11_INTERVAL = 1
+ENABLE_AUTOMATED_PUBLIC_INGESTION = os.getenv(
+    "ENABLE_AUTOMATED_PUBLIC_INGESTION", "false"
+).strip().lower() in {"1", "true", "yes"}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # QUEUE-DEPTH QUERIES — one per stage
@@ -266,7 +269,7 @@ class StageScheduler:
 
         # ── Global Investigation Check ───────────────────────────────────────
         active_inv = pressures.get("active_investigations", (0, 0))[0]
-        strict_lock = active_inv > 0
+        strict_lock = active_inv > 0 or not ENABLE_AUTOMATED_PUBLIC_INGESTION
 
         # ── Downstream pressure lookup ───────────────────────────────────────
         def downstream_pressure(script):
@@ -411,7 +414,9 @@ class StageScheduler:
                 blocking_stage = self.STAGE_LABELS.get(script, script).strip()
 
         # ── Stage 1 — Ingest ─
-        if strict_lock:
+        if not ENABLE_AUTOMATED_PUBLIC_INGESTION:
+            self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISABLED: CASE-LED ONLY]"
+        elif strict_lock:
             self._actions["1_ingest.py"] = f"  --  {'':16s}  [LOCKED]"
         else:
             s2_pres = pressures.get("2_scrape.py", (0, 0))[0]
@@ -628,7 +633,7 @@ def main():
 
             # 4. Tier-3 ingestion on its own 15-min timer
             now = time.time()
-            if now - last_tier3 > 900:
+            if ENABLE_AUTOMATED_PUBLIC_INGESTION and now - last_tier3 > 900:
                 try:
                     run_tier3_ingestion.delay()
                     last_tier3 = now
