@@ -1,0 +1,15 @@
+{
+  "version": "0001_core",
+  "statements": [
+    "CREATE CONSTRAINT entity_id IF NOT EXISTS FOR (e:Entity) REQUIRE e.id IS UNIQUE",
+    "CREATE CONSTRAINT claim_id IF NOT EXISTS FOR (c:Claim) REQUIRE c.id IS UNIQUE",
+    "CREATE CONSTRAINT source_url IF NOT EXISTS FOR (s:Source) REQUIRE s.url IS UNIQUE",
+    "CREATE INDEX entity_name_idx IF NOT EXISTS FOR (e:Entity) ON (e.name)",
+    "CREATE INDEX claim_epistemic_idx IF NOT EXISTS FOR (c:Claim) ON (c.epistemic_score)",
+    "CREATE INDEX claim_verdict_idx IF NOT EXISTS FOR (c:Claim) ON (c.verdict)",
+    "CREATE INDEX controversy_subject_predicate_idx IF NOT EXISTS FOR (cv:Controversy) ON (cv.subject, cv.predicate)",
+    "CREATE INDEX controversy_open_idx IF NOT EXISTS FOR (cv:Controversy) ON (cv.open)",
+    "CREATE INDEX controversy_resolved_idx IF NOT EXISTS FOR (cv:Controversy) ON (cv.resolved)",
+    "CREATE VECTOR INDEX claim_embedding_idx IF NOT EXISTS FOR (c:Claim) ON (c.embedding) OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}"
+  ]
+}

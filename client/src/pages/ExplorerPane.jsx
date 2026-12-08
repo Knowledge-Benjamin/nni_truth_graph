@@ -3,11 +3,8 @@ import { useParams, useNavigate } from 'react-router-dom';
 import CytoscapeComponent from 'react-cytoscapejs';
 import cytoscape from 'cytoscape';
 import fcose from 'cytoscape-fcose';
-import { Search, Loader2, Eye, EyeOff, Sparkles, Link as LinkIcon, BookOpen, FileText, Clock, Bot, Zap, Globe, ChevronDown, ChevronLeft, ExternalLink, ArrowRight } from 'lucide-react';
-import DOMPurify from 'dompurify';
+import { Search, Loader2, Eye, EyeOff, Sparkles, Link as LinkIcon, FileText, Clock, ChevronLeft, ExternalLink } from 'lucide-react';
 import { api, apiBase } from '../api';
-import { authApi } from '../api/auth';
-import ArticleRenderer from '../components/ArticleRenderer';
 
 cytoscape.use(fcose);
 
@@ -345,57 +342,6 @@ function useIsMobile() {
     return mobile;
 }
 
-// ── Sources Dropdown (citation panel below AI messages) ─────────────────────
-function SourcesDropdown({ refs, focalEntity, onOpenArticle }) {
-    const [open, setOpen] = React.useState(false);
-    return (
-        <div style={{ marginTop: 6, maxWidth: '92%' }}>
-            <button
-                onClick={() => setOpen(o => !o)}
-                style={{
-                    background: 'rgba(100,116,139,0.12)', border: '1px solid rgba(100,116,139,0.2)',
-                    color: '#94a3b8', borderRadius: 8, padding: '3px 10px', fontSize: 11,
-                    cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 5
-                }}>
-                <ExternalLink size={10} />
-                {refs.length} Source{refs.length !== 1 ? 's' : ''}
-                <ChevronDown size={10} style={{ transform: open ? 'rotate(180deg)' : 'none', transition: 'transform 0.2s' }} />
-            </button>
-            {open && (
-                <div style={{
-                    marginTop: 6, padding: '8px 10px',
-                    background: 'rgba(0,0,0,0.3)', borderRadius: 8,
-                    border: '1px solid rgba(255,255,255,0.06)'
-                }}>
-                    {refs.map((ref, i) => (
-                        <div key={i} style={{ marginBottom: i < refs.length - 1 ? 8 : 0 }}>
-                            <div style={{ fontSize: 11, color: '#64748b', marginBottom: 2 }}>
-                                [{i + 1}] {ref.source || ref.article_title || 'Source'}
-                            </div>
-                            {ref.url ? (
-                                <a href={ref.url} target="_blank" rel="noopener noreferrer"
-                                    style={{ fontSize: 11, color: '#60a5fa', textDecoration: 'none', wordBreak: 'break-all' }}>
-                                    {ref.url}
-                                </a>
-                            ) : (
-                                <span style={{ fontSize: 11, color: '#475569' }}>{ref.title || 'No URL available'}</span>
-                            )}
-                        </div>
-                    ))}
-                    {focalEntity && (
-                        <button onClick={onOpenArticle} style={{
-                            marginTop: 8, background: 'none', border: 'none', color: '#8b5cf6',
-                            cursor: 'pointer', fontSize: 11, padding: 0, display: 'flex', alignItems: 'center', gap: 4
-                        }}>
-                            <BookOpen size={10} /> Open full article →
-                        </button>
-                    )}
-                </div>
-            )}
-        </div>
-    );
-}
-
 // ── Main Component ────────────────────────────────────────────────────────────
 export default function ExplorerPane() {
     const { slug, id } = useParams();
@@ -407,56 +353,26 @@ export default function ExplorerPane() {
     const [selectedNode, setSelectedNode] = useState(null);
     const [hoveredNode, setHoveredNode] = useState(null);
     const [showAll, setShowAll] = useState(false);
-    const [scope, setScope] = useState('internal'); // 'internal', 'external', 'both'
 
-    // Agentic Chat State
     const [hasStarted, setHasStarted] = useState(false);
-    const [messages, setMessages] = useState([]);
     const [isAsking, setIsAsking] = useState(false);
     const [layoutName, setLayoutName] = useState('cose'); // fcose, grid, circle, concentric
 
-    // Agent Mode: 'search' | 'agent'
-    const [agentMode, setAgentMode] = useState(() => {
-        try { return localStorage.getItem('tg_agent_mode') || 'search'; } catch { return 'search'; }
-    });
-    const [isSystemAdmin, setIsSystemAdmin] = useState(false);
-    const setAndPersistMode = (mode) => {
-        setAgentMode(mode);
-        try { localStorage.setItem('tg_agent_mode', mode); } catch { /* ignore */ }
-    };
-
-    React.useEffect(() => {
-        authApi.getMe()
-            .then(user => setIsSystemAdmin(user.role === 'admin'))
-            .catch(error => console.error('Failed to load graph permissions:', error));
-    }, []);
-
-    React.useEffect(() => {
-        if (!isSystemAdmin && agentMode !== 'search') setAndPersistMode('search');
-    }, [isSystemAdmin, agentMode]);
 
     // Mobile
     const isMobile = useIsMobile();
     const [mobileResult, setMobileResult] = useState(null); // { type: 'article'|'snippets'|'answer'|'empty', data: {} }
-    const [mobileArticleExpanded, setMobileArticleExpanded] = useState(false);
     const [showMobileGraph, setShowMobileGraph] = useState(false);
 
     // Living Article State
-    const [entityArticle, setEntityArticle] = useState(null);
-    const [inspectorTab, setInspectorTab] = useState('article'); // 'article', 'facts', 'timeline'
+    const [inspectorTab, setInspectorTab] = useState('facts');
 
     // Raw Facts & Timeline data
     const [entityFacts, setEntityFacts] = useState(null);
     const [factsLoading, setFactsLoading] = useState(false);
 
     const cyRef = useRef(null);
-    const chatEndRef = useRef(null);
     const searchInputRef = useRef(null);
-
-    // Auto-scroll chat to bottom
-    React.useEffect(() => {
-        chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }, [messages, isAsking]);
 
     // Re-run the layout explicitly when elements change
     React.useEffect(() => {
@@ -501,7 +417,7 @@ export default function ExplorerPane() {
     }, [slug, id /* loadNeighborhood omitted safely */]);
 
     // ── Load a neighborhood ───────────────────────────────────────────────────
-    const loadNeighborhood = useCallback(async (entityName, forceShowAll = showAll, currentScope = scope) => {
+    const loadNeighborhood = useCallback(async (entityName, forceShowAll = showAll) => {
         if (!entityName || !entityName.trim()) return;
         setLoading(true);
         setSelectedNode(null);
@@ -510,11 +426,11 @@ export default function ExplorerPane() {
         try {
             let data;
             try {
-                data = await api.getNeighborhood(entityName, forceShowAll, 60, currentScope);
+                data = await api.getNeighborhood(entityName, forceShowAll, 60);
             } catch {
                 const searchRes = await api.search(entityName, 'entity');
                 if (!searchRes.entities?.length) throw new Error(`No entity matching "${entityName}"`);
-                data = await api.getNeighborhood(searchRes.entities[0].name, forceShowAll, 60, currentScope);
+                data = await api.getNeighborhood(searchRes.entities[0].name, forceShowAll, 60);
             }
             setElements(buildElements(data));
         } catch (err) {
@@ -522,19 +438,7 @@ export default function ExplorerPane() {
         } finally {
             setLoading(false);
         }
-    }, [showAll, scope]);
-
-    // ── Handle Article Fetching ───────────────────────────────────────────────
-    
-    // Automatically fetch the article when an Entity is selected in the inspector
-    React.useEffect(() => {
-        if (selectedNode && selectedNode.type === 'Entity' && selectedNode.label) {
-            fetchEntityArticle(selectedNode.label);
-        } else {
-            setEntityArticle(null);
-            setEntityFacts(null);
-        }
-    }, [selectedNode?.label, selectedNode?.type, isSystemAdmin]);
+    }, [showAll]);
 
     // Fetch raw facts when user switches to facts or timeline tab
     React.useEffect(() => {
@@ -548,182 +452,34 @@ export default function ExplorerPane() {
             .finally(() => setFactsLoading(false));
     }, [inspectorTab, selectedNode?.label]);
 
-    const fetchEntityArticle = async (entityName) => {
-        if (!isSystemAdmin) {
-            setEntityArticle(null);
-            setInspectorTab('facts');
-            return;
-        }
-        try {
-            setEntityArticle({ status: 'generating' }); // Show loading skeleton
-            const response = await fetch(`${apiBase}/entity/${encodeURIComponent(entityName)}/article`);
-            if (response.ok) {
-                const data = await response.json();
-                setEntityArticle(data);
-            } else if (response.status === 202) {
-                setEntityArticle({ status: 'generating' });
-            } else {
-                setEntityArticle(null);
-            }
-        } catch (error) {
-            console.error('Failed to fetch article:', error);
-            setEntityArticle(null);
-        }
-    };
-
-    // ── Mobile fast-path: article → snippets → AI ─────────────────────────────
     const loadMobileResult = async (text) => {
         setMobileResult(null);
-        setMobileArticleExpanded(false);
         setIsAsking(true);
-
-        // Always pre-load the graph in parallel so "Explore Graph" works immediately
-        loadNeighborhood(text);
-
         try {
-            if (!isSystemAdmin) {
-                const searchRes = await api.search(text, 'entity');
-                const entityName = searchRes.entities?.[0]?.name;
-                if (!entityName) {
-                    setMobileResult({ type: 'empty', data: { query: text } });
-                    return;
-                }
-                const entity = await api.getEntity(entityName);
-                setMobileResult({ type: 'snippets', data: { entityName, claims: entity.claims || [] } });
+            const searchResult = await api.search(text, 'entity');
+            const entityName = searchResult.entities?.[0]?.name;
+            if (!entityName) {
+                setMobileResult({ type: 'empty', data: { query: text } });
                 return;
             }
-
-            // 1. Try article fast-path (no LLM needed)
-            const artRes = await fetch(`${apiBase}/entity/${encodeURIComponent(text)}/article`, {
-                headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` }
-            });
-            if (artRes.ok) {
-                const art = await artRes.json();
-                if (art.article) {
-                    setMobileResult({ type: 'article', data: { ...art, entityName: text } });
-                    return;
-                }
-                // Entity exists but no article yet → show snippet cards
-                const entRes = await fetch(`${apiBase}/entity/${encodeURIComponent(text)}`, {
-                    headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` }
-                });
-                if (entRes.ok) {
-                    const ent = await entRes.json();
-                    setMobileResult({ type: 'snippets', data: { entityName: text, claims: ent.claims || [] } });
-                    return;
-                }
-            }
-
-            // 2. NLP fallback — use AI ReAct loop
-            const nlpMessages = [{ role: 'user', content: text }];
-            const res = await api.sendChat(nlpMessages, { current_entity: null, viewport_entities: [] });
-            if (res.focal_entity && res.focal_entity !== text) {
-                // AI resolved to a different entity — update graph with the correct one
-                loadNeighborhood(res.focal_entity);
-            }
-            setMobileResult({
-                type: 'answer',
-                data: {
-                    answer: res.answer,
-                    focal_entity: res.focal_entity,
-                    references: res.references || []
-                }
-            });
-        } catch (err) {
-            console.error('[Mobile] loadMobileResult error:', err);
+            const entity = await api.getEntity(entityName);
+            setMobileResult({ type: 'snippets', data: { entityName, claims: entity.claims || [] } });
+            await loadNeighborhood(entityName);
+        } catch (error) {
+            console.error('[Mobile] Graph search failed:', error);
             setMobileResult({ type: 'empty', data: { query: text } });
         } finally {
             setIsAsking(false);
         }
     };
 
-
-    // ── Slash Command Preprocessor ──────────────────────────────────────────
-    // Returns true if the command was handled locally (skip API call)
-    const handleSlashCommand = async (text) => {
-        const lower = text.toLowerCase().trim();
-
-        const match = (prefix) => {
-            if (lower.startsWith(prefix)) return text.slice(prefix.length).trim();
-            return null;
-        };
-
-        let entity;
-        if ((entity = match('/explore ')) !== null) {
-            await loadNeighborhood(entity);
-            setMessages(prev => [...prev,
-                { role: 'user', content: text },
-                { role: 'assistant', content: `Loaded the graph for <strong>${entity}</strong>.` }
-            ]);
-            return true;
-        }
-        if ((entity = match('/article ')) !== null) {
-            await loadNeighborhood(entity);
-            setInspectorTab('article');
-            setMessages(prev => [...prev,
-                { role: 'user', content: text },
-                { role: 'assistant', content: `Opening the article for <strong>${entity}</strong>.` }
-            ]);
-            return true;
-        }
-        if ((entity = match('/facts ')) !== null) {
-            await loadNeighborhood(entity);
-            setInspectorTab('facts');
-            setMessages(prev => [...prev,
-                { role: 'user', content: text },
-                { role: 'assistant', content: `Showing raw claims for <strong>${entity}</strong>.` }
-            ]);
-            return true;
-        }
-        if (lower === '/close') {
-            setSelectedNode(null);
-            setMessages(prev => [...prev,
-                { role: 'user', content: text },
-                { role: 'assistant', content: 'Inspector panel closed.' }
-            ]);
-            return true;
-        }
-        if ((entity = match('/search ')) !== null) {
-            await loadNeighborhood(entity);
-            setMessages(prev => [...prev,
-                { role: 'user', content: text },
-                { role: 'assistant', content: `Searching for <strong>${entity}</strong> in the graph.` }
-            ]);
-            return true;
-        }
-        // Not a slash command
-        return false;
-    };
-
-    // ── Action Executor (runs AI-returned actions against the UI) ─────────
-    const executeActions = useCallback(async (actions) => {
-        if (!Array.isArray(actions)) return;
-        for (const action of actions) {
-            if (action.type === 'LOAD_ENTITY' && action.entity) {
-                await loadNeighborhood(action.entity);
-            } else if (action.type === 'OPEN_INSPECTOR' && action.entity) {
-                // Find the matching node from current elements and open inspector
-                setSelectedNode({ type: 'Entity', role: 'focal', label: action.entity });
-                if (action.tab) setInspectorTab(action.tab);
-            } else if (action.type === 'SET_TAB' && action.tab) {
-                setInspectorTab(action.tab);
-            } else if (action.type === 'CLOSE_INSPECTOR') {
-                setSelectedNode(null);
-            }
-        }
-    }, [loadNeighborhood]);
-
-    // ── Main Chat / Command Submit Handler ─────────────────────────────
-    // optionalText: bypass the query state (used by I'm Feeling Curious to avoid render race)
-    const handleChatSubmit = async (e, optionalText) => {
-        if (e) e.preventDefault();
-        const rawText = (optionalText ?? query).trim();
-        const text = DOMPurify.sanitize(rawText);
+    const handleSearchSubmit = async (event, optionalText) => {
+        if (event) event.preventDefault();
+        const text = (optionalText ?? query).trim();
         if (!text || isAsking) return;
 
         setQuery('');
         setHasStarted(true);
-
         if (isMobile) {
             setShowMobileGraph(false);
             await loadMobileResult(text);
@@ -731,95 +487,20 @@ export default function ExplorerPane() {
         }
 
         setIsAsking(true);
-
-        // ─ 1. Check for slash commands first (client-side only, no API call) ─
-        if (text.startsWith('/')) {
-            const handled = await handleSlashCommand(text);
-            if (handled) { setIsAsking(false); return; }
-        }
-
-        // ─ 2. Search mode: direct graph search, no AI ─
-        if (agentMode === 'search') {
-            setMessages(prev => [...prev, { role: 'user', content: text }]);
-            try {
-                await loadNeighborhood(text);
-                setMessages(prev => [...prev, {
-                    role: 'assistant',
-                    content: `Loaded graph results for <strong>${text}</strong>. Click any node to explore.`
-                }]);
-            } catch {
-                setMessages(prev => [...prev, { role: 'assistant', content: `No results found for "${text}".` }]);
-            }
-            setIsAsking(false);
-            return;
-        }
-
-        // ─ 3. Agent mode: send to AI ReAct loop with session context ─
-        const newMessages = [...messages, { role: 'user', content: text }];
-        setMessages(newMessages);
-
-        // Build session context from current graph state
-        const focalNodes = elements.filter(el => el.data?.role === 'focal');
-        const context = {
-            current_entity: focalNodes[0]?.data?.label || null,
-            viewport_entities: elements
-                .filter(el => el.data?.type === 'Entity')
-                .map(el => el.data?.label)
-                .filter(Boolean)
-                .slice(0, 10)
-        };
-
         try {
-            const res = await api.sendChat(newMessages, context);
-
-            // Append AI message with references attached
-            setMessages(prev => [...prev, {
-                role: 'assistant',
-                content: res.answer,
-                references: res.references || [],
-                focal_entity: res.focal_entity
-            }]);
-
-            // Execute UI actions returned by the agent
-            if (res.actions && res.actions.length > 0) {
-                await executeActions(res.actions);
-            } else if (res.focal_entity) {
-                // Fallback: at minimum load the focal entity
-                await loadNeighborhood(res.focal_entity);
-            }
-        } catch (err) {
-            console.error('Chat API failed:', err);
-            setMessages(prev => [...prev, { role: 'assistant', content: "Sorry, I couldn't reach the AI engine right now. Please try again." }]);
+            await loadNeighborhood(text);
         } finally {
             setIsAsking(false);
         }
     };
 
-    // Reload with toggled show_all
     const handleToggleShowAll = async () => {
-        // Find current top focal node
-        const focalNodes = elements.filter(el => el.data.role === 'focal');
-        const focalName = focalNodes.length > 0 ? focalNodes[0].data.id : null;
-
+        const focalNode = elements.find(element => element.data.role === 'focal');
         const next = !showAll;
         setShowAll(next);
-
-        if (focalName) {
-            const actualName = focalName.startsWith('e:') ? focalName.substring(2) : focalName;
-            await loadNeighborhood(actualName, next, scope);
-        }
-    };
-
-    const handleCycleScope = async () => {
-        const focalNodes = elements.filter(el => el.data.role === 'focal');
-        const focalName = focalNodes.length > 0 ? focalNodes[0].data.id : null;
-
-        const nextScope = scope === 'internal' ? 'external' : scope === 'external' ? 'both' : 'internal';
-        setScope(nextScope);
-
-        if (focalName) {
-            const actualName = focalName.startsWith('e:') ? focalName.substring(2) : focalName;
-            await loadNeighborhood(actualName, showAll, nextScope);
+        if (focalNode) {
+            const focalName = focalNode.data.id.replace(/^e:/, '');
+            await loadNeighborhood(focalName, next);
         }
     };
 
@@ -879,12 +560,6 @@ export default function ExplorerPane() {
                 height: '100%', width: '100%', display: 'flex', flexDirection: 'column',
                 background: COLORS.bg
             }}>
-                {/* Navbar area */}
-                <div style={{ padding: '20px 30px', display: 'flex', justifyContent: 'flex-end', gap: 16 }}>
-                    <a href="#" style={{ color: '#e2e8f0', textDecoration: 'none', fontSize: 14 }}>About</a>
-                    <a href="#" style={{ color: '#e2e8f0', textDecoration: 'none', fontSize: 14 }}>Docs</a>
-                </div>
-
                 <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', paddingBottom: '10vh' }}>
 
                     {/* Branding Logo Area */}
@@ -907,7 +582,7 @@ export default function ExplorerPane() {
                     </div>
 
                     {/* Search Bar Container */}
-                    <form onSubmit={handleChatSubmit} style={{ width: '100%', maxWidth: 640, position: 'relative', marginBottom: 32 }}>
+                    <form onSubmit={handleSearchSubmit} style={{ width: '100%', maxWidth: 640, position: 'relative', marginBottom: 32 }}>
                         <div className="glass-panel" style={{
                             display: 'flex', alignItems: 'center', padding: '12px 20px',
                             borderRadius: 30, background: 'rgba(255,255,255,0.03)',
@@ -942,7 +617,7 @@ export default function ExplorerPane() {
                                 type="text"
                                 value={query}
                                 onChange={e => setQuery(e.target.value)}
-                                placeholder="Search the graph or ask a question..."
+                                placeholder="Search people, organizations, claims, or sources..."
                                 style={{
                                     flex: 1, background: 'transparent', border: 'none', color: '#fff',
                                     padding: query ? '6px 12px 6px 0' : '6px 0 6px 16px', fontSize: 17, outline: 'none'
@@ -971,7 +646,7 @@ export default function ExplorerPane() {
                     {/* Action Buttons */}
                     <div style={{ display: 'flex', gap: 12 }}>
                         <button
-                            onClick={handleChatSubmit}
+                            onClick={handleSearchSubmit}
                             disabled={!query.trim()}
                             style={{
                                 background: 'rgba(255,255,255,0.05)', color: '#e2e8f0', border: '1px solid transparent',
@@ -991,134 +666,25 @@ export default function ExplorerPane() {
                         >
                             Graph Search
                         </button>
-                        <button
-                            type="button"
-                            onClick={() => {
-                                const curious = "Show me a random disputed claim.";
-                                setQuery(curious);
-                                // Pass text directly — avoids the React state render race
-                                handleChatSubmit(null, curious);
-                            }}
-                            style={{
-                                background: 'rgba(255,255,255,0.05)', color: '#e2e8f0', border: '1px solid transparent',
-                                padding: '10px 24px', borderRadius: 4, fontSize: 14, cursor: 'pointer',
-                                transition: 'all 0.2s', fontFamily: 'Inter, system-ui, sans-serif'
-                            }}
-                            onMouseEnter={(e) => {
-                                e.currentTarget.style.background = 'rgba(255,255,255,0.1)';
-                                e.currentTarget.style.border = '1px solid rgba(255,255,255,0.1)';
-                            }}
-                            onMouseLeave={(e) => {
-                                e.currentTarget.style.background = 'rgba(255,255,255,0.05)';
-                                e.currentTarget.style.border = '1px solid transparent';
-                            }}
-                        >
-                            I'm Feeling Curious
-                        </button>
                     </div>
-
-                    <p style={{ marginTop: 28, fontSize: 13, color: '#64748b' }}>
-                        Graph AI offered in: <a href="#" style={{ color: '#8b5cf6', textDecoration: 'none' }}>English</a>
-                    </p>
                 </div>
             </div>
         );
     }
 
-    // ── Mobile Article Text Renderer ──────────────────────────────────────────
-    const renderMobileArticle = (rawArticle, maxLength = 0) => {
-        if (!rawArticle) return null;
-
-        // Parse JSON if the new sectioned format is stored as a string
-        let article = rawArticle;
-        if (typeof rawArticle === 'string') {
-            try {
-                const parsed = JSON.parse(rawArticle);
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                    article = parsed;
-                }
-            } catch { /* stay as string */ }
-        }
-
-        // ── NEW FORMAT: sectioned object ──────────────────────────────────────
-        if (typeof article === 'object' && !Array.isArray(article)) {
-            const sections = Object.entries(article).filter(([k]) => k !== '_references');
-            // For collapsed view, only show first section
-            const visibleSections = maxLength > 0 ? sections.slice(0, 1) : sections;
-            return visibleSections.map(([title, section], idx) => (
-                <div key={idx} style={{ marginBottom: 20 }}>
-                    <h3 style={{
-                        fontSize: 15, fontWeight: 600, color: '#f1f5f9',
-                        margin: '0 0 8px 0', paddingBottom: 6,
-                        borderBottom: '1px solid rgba(255,255,255,0.06)'
-                    }}>{title}</h3>
-                    {renderMobileParagraph(section.content)}
-                </div>
-            ));
-        }
-
-        // ── LEGACY FORMAT: plain markdown string ───────────────────────────────
-        let content = article;
-        if (maxLength > 0 && content.length > maxLength) {
-            content = content.slice(0, maxLength) + '...';
-        }
-        const paragraphs = content.split('\n');
-        return paragraphs.map((para, pIdx) => {
-            const pText = para.trim();
-            if (!pText) return null;
-            if (pText.startsWith('## ')) {
-                return <h3 key={pIdx} style={{ fontSize: 15, marginTop: 16, marginBottom: 8, color: '#f1f5f9' }}>{pText.replace('## ', '').trim()}</h3>;
-            }
-            return <p key={pIdx} style={{ marginBottom: 12, lineHeight: 1.6 }}>{renderMobileParagraph(pText)}</p>;
-        });
-    };
-
-    // Inline entity link + [REF:] renderer for mobile paragraphs
-    const renderMobileParagraph = (text) => {
-        if (!text) return null;
-        const parts = text.split(/(\[\[.*?\]\]|\[REF:[a-zA-Z0-9\-]+\])/g);
-        return parts.map((part, i) => {
-            if (part.startsWith('[[') && part.endsWith(']]')) {
-                const entityName = part.slice(2, -2);
-                return (
-                    <button key={i} onClick={() => navigate(`/entity/${encodeURIComponent(entityName)}`)} style={{
-                        color: '#60a5fa', fontWeight: 500, textDecoration: 'underline',
-                        textDecorationStyle: 'dashed', textDecorationColor: 'rgba(59,130,246,0.3)',
-                        textUnderlineOffset: 4, background: 'transparent', border: 'none', cursor: 'pointer', padding: 0, fontSize: 'inherit'
-                    }}>{entityName}</button>
-                );
-            }
-            if (part.startsWith('[REF:') && part.endsWith(']')) {
-                return <sup key={i} style={{ color: '#94a3b8', fontSize: 10, marginLeft: 2 }}>[ref]</sup>;
-            }
-            return <span key={i}>{part}</span>;
-        });
-    };
-
-    // ── Mobile Rendering Path ─────────────────────────────────────────────────
     if (isMobile && !showMobileGraph) {
         return (
             <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', overflow: 'hidden', background: COLORS.bg }}>
-                {/* Mobile Sticky Header */}
-                <div style={{ padding: '16px', borderBottom: '1px solid rgba(255,255,255,0.05)', background: 'rgba(15, 23, 42, 0.8)', backdropFilter: 'blur(10px)', zIndex: 10 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>
-                            <div style={{ width: 10, height: 10, borderRadius: '50%', background: '#10b981', boxShadow: '0 0 8px #10b981' }} />
-                            Truth
-                        </div>
-                    </div>
-                    {/* Mobile Search Input */}
-                    <form onSubmit={handleChatSubmit} style={{ margin: 0 }}>
-                        <div style={{
-                            display: 'flex', alignItems: 'center', padding: '8px 12px',
-                            borderRadius: 24, background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.1)'
-                        }}>
+                <div style={{ padding: 16, borderBottom: '1px solid rgba(255,255,255,0.05)', background: 'rgba(15, 23, 42, 0.8)' }}>
+                    <div style={{ marginBottom: 14, fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>Truth Investigations</div>
+                    <form onSubmit={handleSearchSubmit} style={{ margin: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', padding: '8px 12px', borderRadius: 24, background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.1)' }}>
                             <Search size={16} color="#64748b" style={{ marginRight: 8 }} />
                             <input
-                                type="text"
+                                type="search"
                                 value={query}
-                                onChange={e => setQuery(e.target.value)}
-                                placeholder="Search entity or ask a question..."
+                                onChange={event => setQuery(event.target.value)}
+                                placeholder="Search people, claims, or sources..."
                                 disabled={isAsking}
                                 style={{ flex: 1, background: 'transparent', border: 'none', color: '#fff', fontSize: 14, outline: 'none' }}
                             />
@@ -1126,266 +692,73 @@ export default function ExplorerPane() {
                         </div>
                     </form>
                 </div>
-
-                {/* Mobile Scrollable Results */}
                 <div style={{ flex: 1, overflowY: 'auto', padding: '20px 16px' }}>
-                    {!hasStarted ? (
-                        <div style={{ textAlign: 'center', marginTop: 40, color: '#64748b' }}>
-                            <Search size={40} style={{ opacity: 0.5, marginBottom: 16 }} />
-                            <p style={{ fontSize: 14, lineHeight: 1.6 }}>Search Truth to explore entities, read verified articles, and discover connections.</p>
-                        </div>
-                    ) : mobileResult ? (
+                    {!hasStarted && <p style={{ color: '#94a3b8', fontSize: 14, lineHeight: 1.6 }}>Search an entity to inspect the claims and sources already linked in this workspace.</p>}
+                    {mobileResult?.type === 'snippets' && (
                         <div className="glass-panel" style={{ padding: 20, borderRadius: 16, background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.05)' }}>
-                            {mobileResult.type === 'article' && (
-                                <>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                                        <div style={{ width: 8, height: 8, borderRadius: '50%', background: '#3b82f6' }} />
-                                        <h2 style={{ margin: 0, fontSize: 18, color: '#f8fafc' }}>{mobileResult.data.entityName}</h2>
-                                        <span style={{ fontSize: 10, padding: '2px 6px', background: 'rgba(59,130,246,0.1)', color: '#60a5fa', borderRadius: 4, textTransform: 'uppercase', letterSpacing: 0.5 }}>Entity</span>
-                                    </div>
-                                    <div style={{ fontSize: 14, color: '#e2e8f0', lineHeight: 1.6, marginBottom: 16 }}>
-                                        {mobileArticleExpanded 
-                                            ? renderMobileArticle(mobileResult.data.article)
-                                            : renderMobileArticle(mobileResult.data.article, 300)
-                                        }
-                                    </div>
-                                    {!mobileArticleExpanded && (() => {
-                                        const art = mobileResult.data.article;
-                                        const isLong = typeof art === 'string' ? art.length > 300 : Object.keys(art).filter(k => k !== '_references').length > 1;
-                                        return isLong ? (
-                                            <button onClick={() => setMobileArticleExpanded(true)} style={{ background: 'none', border: 'none', color: '#8b5cf6', fontSize: 13, cursor: 'pointer', padding: 0, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 4 }}>
-                                                Read More <ChevronDown size={14} />
-                                            </button>
-                                        ) : null;
-                                    })()}
-                                    {mobileArticleExpanded && (() => {
-                                        const art = mobileResult.data.article;
-                                        const isLong = typeof art === 'string' ? art.length > 300 : Object.keys(art).filter(k => k !== '_references').length > 1;
-                                        return isLong ? (
-                                            <button onClick={() => setMobileArticleExpanded(false)} style={{ background: 'none', border: 'none', color: '#8b5cf6', fontSize: 13, cursor: 'pointer', padding: 0, marginBottom: 16, display: 'flex', alignItems: 'center', gap: 4 }}>
-                                                Show Less <ChevronDown size={14} style={{ transform: 'rotate(180deg)' }} />
-                                            </button>
-                                        ) : null;
-                                    })()}
-                                    <div style={{ borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: 16, display: 'flex', gap: 10 }}>
-                                        <button onClick={() => { setShowMobileGraph(true); navigate(`/entity/${encodeURIComponent(mobileResult.data.entityName)}`); }} style={{ flex: 1, padding: '10px', background: '#3b82f6', color: '#fff', border: 'none', borderRadius: 8, fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                                            Explore Graph <ArrowRight size={14} />
-                                        </button>
-                                    </div>
-                                </>
-                            )}
-                            
-                            {mobileResult.type === 'snippets' && (
-                                <>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 16 }}>
-                                        <div style={{ width: 8, height: 8, borderRadius: '50%', background: '#f59e0b' }} />
-                                        <h2 style={{ margin: 0, fontSize: 18, color: '#f8fafc' }}>{mobileResult.data.entityName}</h2>
-                                        <span style={{ fontSize: 10, padding: '2px 6px', background: 'rgba(245,158,11,0.1)', color: '#fbbf24', borderRadius: 4, textTransform: 'uppercase', letterSpacing: 0.5 }}>Generating</span>
-                                    </div>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-                                        {mobileResult.data.claims.slice(0, 5).map((claim, i) => (
-                                            <div key={i} style={{ padding: 12, background: 'rgba(0,0,0,0.2)', borderRadius: 8, border: '1px solid rgba(255,255,255,0.04)' }}>
-                                                <div style={{ fontSize: 13, color: '#e2e8f0' }}>👉 {mobileResult.data.entityName} <strong style={{ color: '#94a3b8' }}>{claim.predicate}</strong> {claim.object || claim.target_entity}</div>
-                                            </div>
-                                        ))}
-                                    </div>
-                                    <button onClick={() => { setShowMobileGraph(true); navigate(`/entity/${encodeURIComponent(mobileResult.data.entityName)}`); }} style={{ width: '100%', padding: '10px', background: 'rgba(59,130,246,0.1)', color: '#60a5fa', border: '1px solid rgba(59,130,246,0.2)', borderRadius: 8, fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                                        Explore Graph <ArrowRight size={14} />
-                                    </button>
-                                </>
-                            )}
-
-                            {mobileResult.type === 'answer' && (
-                                <>
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                                        <Zap size={16} color="#8b5cf6" />
-                                        <h2 style={{ margin: 0, fontSize: 15, color: '#a78bfa', textTransform: 'uppercase', letterSpacing: 0.5 }}>Verified Answer</h2>
-                                    </div>
-                                    <div style={{ fontSize: 14, color: '#f1f5f9', lineHeight: 1.6, marginBottom: 12 }} dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(mobileResult.data.answer) }} />
-                                    {mobileResult.data.references && mobileResult.data.references.length > 0 && (
-                                        <SourcesDropdown refs={mobileResult.data.references} />
-                                    )}
-                                    {mobileResult.data.focal_entity && (
-                                        <div style={{ borderTop: '1px solid rgba(255,255,255,0.05)', paddingTop: 16, marginTop: 16 }}>
-                                            <button onClick={() => { setShowMobileGraph(true); navigate(`/entity/${encodeURIComponent(mobileResult.data.focal_entity)}`); }} style={{ width: '100%', padding: '10px', background: 'rgba(139,92,246,0.1)', color: '#a78bfa', border: '1px solid rgba(139,92,246,0.2)', borderRadius: 8, fontSize: 13, fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-                                                Explore {mobileResult.data.focal_entity} <ArrowRight size={14} />
-                                            </button>
+                            <h2 style={{ margin: '0 0 14px', fontSize: 18, color: '#f8fafc' }}>{mobileResult.data.entityName}</h2>
+                            <p style={{ color: '#94a3b8', fontSize: 12, margin: '0 0 12px' }}>Claims in this workspace</p>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
+                                {mobileResult.data.claims.slice(0, 5).map((claim, index) => (
+                                    <div key={claim.id || index} style={{ padding: 12, background: 'rgba(0,0,0,0.2)', borderRadius: 8, border: '1px solid rgba(255,255,255,0.04)' }}>
+                                        <div style={{ fontSize: 13, color: '#e2e8f0' }}>
+                                            <strong>{claim.subject || mobileResult.data.entityName}</strong>{' '}
+                                            <span style={{ color: '#94a3b8' }}>{claim.predicate}</span>{' '}
+                                            <strong>{claim.object || claim.target_entity}</strong>
                                         </div>
-                                    )}
-                                </>
-                            )}
-
-                            {mobileResult.type === 'empty' && (
-                                <div style={{ textAlign: 'center', padding: '20px 0', color: '#64748b' }}>
-                                    <p style={{ fontSize: 14 }}>Nothing found in Truth for "{mobileResult.data.query}".</p>
-                                </div>
-                            )}
+                                        {claim.source_name && <div style={{ marginTop: 6, color: '#64748b', fontSize: 11 }}>{claim.source_name}</div>}
+                                    </div>
+                                ))}
+                                {mobileResult.data.claims.length === 0 && <p style={{ color: '#64748b', fontSize: 13 }}>No claims are linked to this entity yet.</p>}
+                            </div>
+                            <button onClick={() => { setShowMobileGraph(true); navigate(`/entity/${encodeURIComponent(mobileResult.data.entityName)}`); }} style={{ width: '100%', padding: 10, background: 'rgba(59,130,246,0.1)', color: '#60a5fa', border: '1px solid rgba(59,130,246,0.2)', borderRadius: 8, fontSize: 13, fontWeight: 600 }}>
+                                Explore graph
+                            </button>
                         </div>
-                    ) : null}
+                    )}
+                    {mobileResult?.type === 'empty' && <p style={{ color: '#64748b', fontSize: 14 }}>No matching entity found for "{mobileResult.data.query}".</p>}
                 </div>
             </div>
         );
     }
 
-    // ── 3-Column Agentic Layout (Desktop or Mobile Canvas Mode)
+    // ── Investigation graph layout
     return (
         <div style={{ display: 'flex', height: '100%', width: '100%', overflow: 'hidden', background: COLORS.bg }}>
 
-            {/* ── Left Column: Chat / Command Panel ────────────────────── */}
+            {/* Search panel */}
             {!isMobile && (
                 <div className="glass-panel" style={{
-                    width: 380, height: '100%', display: 'flex', flexDirection: 'column',
-                    borderRight: '1px solid rgba(255,255,255,0.05)', backgroundColor: 'rgba(15, 23, 42, 0.6)'
+                    width: 340, height: '100%', display: 'flex', flexDirection: 'column',
+                    borderRight: '1px solid rgba(255,255,255,0.05)', backgroundColor: 'rgba(15, 23, 42, 0.6)',
+                    padding: 20
                 }}>
-                {/* Header with Mode Toggle */}
-                <div style={{ padding: '16px 16px 12px', borderBottom: '1px solid rgba(255,255,255,0.05)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <div style={{ width: 8, height: 8, borderRadius: '50%', background: agentMode === 'agent' ? '#8b5cf6' : '#10b981', boxShadow: `0 0 8px ${agentMode === 'agent' ? '#8b5cf6' : '#10b981'}` }} />
-                        <span style={{ fontWeight: 600, fontSize: 14, color: '#e2e8f0' }}>
-                            {agentMode === 'agent' ? 'AI Agent' : 'Graph Search'}
-                        </span>
-                    </div>
-                    {/* Mode Toggle Pill */}
-                    <div style={{
-                        display: 'flex', background: 'rgba(0,0,0,0.3)', borderRadius: 20,
-                        padding: 3, border: '1px solid rgba(255,255,255,0.08)'
-                    }}>
-                        <button
-                            onClick={() => setAndPersistMode('search')}
-                            style={{
-                                padding: '4px 12px', borderRadius: 16, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
-                                background: agentMode === 'search' ? '#10b981' : 'transparent',
-                                color: agentMode === 'search' ? 'white' : '#64748b',
-                                transition: 'all 0.2s', display: 'flex', alignItems: 'center', gap: 4
-                            }}>
-                            <Search size={11} /> Search
-                        </button>
-                        {isSystemAdmin && (
-                            <button
-                                onClick={() => setAndPersistMode('agent')}
-                                style={{
-                                    padding: '4px 12px', borderRadius: 16, border: 'none', cursor: 'pointer', fontSize: 12, fontWeight: 600,
-                                    background: agentMode === 'agent' ? '#8b5cf6' : 'transparent',
-                                    color: agentMode === 'agent' ? 'white' : '#64748b',
-                                    transition: 'all 0.2s', display: 'flex', alignItems: 'center', gap: 4
-                                }}>
-                                <Bot size={11} /> AI Agent
-                            </button>
-                        )}
-                    </div>
-                </div>
-
-                {/* Slash command hint when in agent mode */}
-                {agentMode === 'agent' && messages.length === 0 && (
-                    <div style={{ padding: '10px 16px', background: 'rgba(139,92,246,0.05)', borderBottom: '1px solid rgba(139,92,246,0.1)' }}>
-                        <div style={{ fontSize: 11, color: '#7c3aed', fontWeight: 600, marginBottom: 4 }}>QUICK COMMANDS</div>
-                        <div style={{ fontSize: 11, color: '#64748b', lineHeight: 1.8 }}>
-                            <code style={{ color: '#a78bfa' }}>/explore NASA</code> · <code style={{ color: '#a78bfa' }}>/article SpaceX</code> · <code style={{ color: '#a78bfa' }}>/facts Einstein</code> · <code style={{ color: '#a78bfa' }}>/close</code>
-                        </div>
-                    </div>
-                )}
-
-                {/* Chat History */}
-                <div style={{ flex: 1, overflowY: 'auto', padding: 16 }}>
-                    {messages.length === 0 && (
-                        <div style={{ textAlign: 'center', padding: '40px 20px', color: '#475569' }}>
-                            <Search size={32} color="#334155" style={{ marginBottom: 12 }} />
-                            <div style={{ fontSize: 13 }}>
-                                {agentMode === 'agent'
-                                    ? 'Ask Truth anything. The AI will navigate the facts for you.'
-                                    : 'Truth it by typing an entity name or topic.'}
-                            </div>
-                        </div>
-                    )}
-                    {messages.map((msg, i) => {
-                        const isUser = msg.role === 'user';
-                        const refs = msg.references || [];
-                        return (
-                            <div key={i} style={{ marginBottom: 20, display: 'flex', flexDirection: 'column', alignItems: isUser ? 'flex-end' : 'flex-start' }}>
-                                <div style={{ fontSize: 10, color: '#475569', marginBottom: 4, textTransform: 'uppercase', letterSpacing: 0.8, display: 'flex', alignItems: 'center', gap: 4 }}>
-                                    {isUser ? 'You' : (<><Bot size={10} /> Truth Agent</>)}
-                                </div>
-                                <div style={{
-                                    padding: '11px 14px', borderRadius: isUser ? '16px 16px 4px 16px' : '4px 16px 16px 16px',
-                                    maxWidth: '92%', fontSize: 13.5, lineHeight: 1.65,
-                                    background: isUser ? 'linear-gradient(135deg, #3b82f6, #8b5cf6)' : 'rgba(255,255,255,0.07)',
-                                    border: isUser ? 'none' : '1px solid rgba(255,255,255,0.06)',
-                                    color: '#f1f5f9'
-                                }}
-                                    dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(msg.content) }}
-                                />
-                                {/* Citation Sources Section */}
-                                {!isUser && refs.length > 0 && (
-                                    <SourcesDropdown refs={refs} focalEntity={msg.focal_entity} onOpenArticle={() => {
-                                        if (msg.focal_entity) {
-                                            setSelectedNode({ type: 'Entity', role: 'focal', label: msg.focal_entity });
-                                            setInspectorTab('article');
-                                        }
-                                    }} />
-                                )}
-                                {/* Quick action buttons for agent response */}
-                                {!isUser && msg.focal_entity && (
-                                    <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                                        <button
-                                            onClick={() => {
-                                                setSelectedNode({ type: 'Entity', role: 'focal', label: msg.focal_entity });
-                                                setInspectorTab('article');
-                                            }}
-                                            style={{ background: 'rgba(59,130,246,0.1)', border: '1px solid rgba(59,130,246,0.2)', color: '#60a5fa', borderRadius: 8, padding: '4px 10px', fontSize: 11, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
-                                            <BookOpen size={10} /> Read Article
-                                        </button>
-                                        <button
-                                            onClick={() => {
-                                                setSelectedNode({ type: 'Entity', role: 'focal', label: msg.focal_entity });
-                                                setInspectorTab('facts');
-                                            }}
-                                            style={{ background: 'rgba(139,92,246,0.1)', border: '1px solid rgba(139,92,246,0.2)', color: '#a78bfa', borderRadius: 8, padding: '4px 10px', fontSize: 11, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 4 }}>
-                                            <FileText size={10} /> Raw Facts
-                                        </button>
-                                    </div>
-                                )}
-                            </div>
-                        );
-                    })}
-                    {isAsking && (
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#8b5cf6', fontSize: 13 }}>
-                            <Loader2 size={16} className="spin" /> Analyzing graph evidence...
-                        </div>
-                    )}
-                    <div ref={chatEndRef} />
-                </div>
-
-                {/* Chat Input Container */}
-                <div style={{ padding: 20, borderTop: '1px solid rgba(255,255,255,0.05)' }}>
-                    <form onSubmit={handleChatSubmit} style={{ position: 'relative' }}>
+                    <h2 style={{ margin: '0 0 12px', color: '#e2e8f0', fontSize: 15 }}>Graph Search</h2>
+                    <p style={{ color: '#94a3b8', fontSize: 13, lineHeight: 1.6 }}>
+                        Search this workspace for people, organizations, claims, and their linked sources.
+                    </p>
+                    <form onSubmit={handleSearchSubmit} style={{ marginTop: 'auto' }}>
                         <div className="glass-panel" style={{
                             display: 'flex', alignItems: 'center', padding: '6px 12px',
                             borderRadius: 24, background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.1)'
                         }}>
                             <input
-                                type="text"
+                                type="search"
                                 value={query}
-                                onChange={e => setQuery(e.target.value)}
-                                placeholder="Ask a follow up..."
+                                onChange={event => setQuery(event.target.value)}
+                                placeholder="Search the graph..."
                                 disabled={isAsking}
-                                style={{
-                                    flex: 1, background: 'transparent', border: 'none', color: '#fff',
-                                    padding: '8px', fontSize: 14, outline: 'none'
-                                }}
+                                style={{ flex: 1, background: 'transparent', border: 'none', color: '#fff', padding: 8, outline: 'none' }}
                             />
-                            <button type="submit" disabled={isAsking || !query.trim()} style={{
-                                background: query.trim() ? '#8b5cf6' : 'transparent',
-                                color: query.trim() ? 'white' : '#64748b',
-                                border: 'none', padding: '6px', borderRadius: '50%',
-                                cursor: query.trim() ? 'pointer' : 'default',
-                                display: 'flex', alignItems: 'center', justifyContent: 'center'
+                            <button type="submit" disabled={isAsking || !query.trim()} aria-label="Search graph" style={{
+                                background: 'transparent', color: query.trim() ? '#60a5fa' : '#64748b',
+                                border: 'none', padding: 6, cursor: query.trim() ? 'pointer' : 'default'
                             }}>
                                 {isAsking ? <Loader2 size={16} className="spin" /> : <Search size={16} />}
                             </button>
                         </div>
                     </form>
                 </div>
-            </div>
             )}
 
             {/* ── Center Column: Graph Canvas ──────────────────────────────── */}
@@ -1405,17 +778,6 @@ export default function ExplorerPane() {
 
                 {/* Controls (Top Right of graph) */}
                 <div style={{ position: 'absolute', top: 20, right: 20, zIndex: 10, display: 'flex', gap: 10 }}>
-                    {isSystemAdmin && <button onClick={handleCycleScope} className="glass-panel" style={{
-                        display: 'flex', alignItems: 'center', gap: 8, padding: '8px 16px',
-                        borderRadius: 20, border: 'none', cursor: 'pointer', color: '#fff',
-                        background: scope === 'both' ? '#0f766e' : scope === 'external' ? '#0369a1' : 'rgba(255,255,255,0.1)'
-                    }}>
-                        <Globe size={16} />
-                        <span style={{ fontSize: 13, fontWeight: 500 }}>
-                            Scope: {scope === 'internal' ? 'Internal VPC' : scope === 'external' ? 'External Master' : 'Hybrid (Both)'}
-                        </span>
-                    </button>}
-
                     <button onClick={handleToggleShowAll} className="glass-panel" style={{
                         display: 'flex', alignItems: 'center', gap: 8, padding: '8px 16px',
                         borderRadius: 20, border: 'none', cursor: 'pointer', color: '#fff',
@@ -1430,7 +792,7 @@ export default function ExplorerPane() {
 
                 {elements.length === 0 && !loading && !isAsking && (
                     <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>
-                        No entity context matching the conversation found.
+                        No graph results. Search for a person, organization, claim, or source.
                     </div>
                 )}
 
@@ -1551,89 +913,11 @@ export default function ExplorerPane() {
                                     }}>
                                         <LinkIcon size={14} /> Copy Link
                                     </button>
-                                    <button onClick={() => {
-                                        let mdHtml = `<div style="font-family: system-ui, sans-serif; padding: 40px; max-width: 800px; margin: 0 auto; color: #1e293b;">`;
-                                        mdHtml += `<h1 style="border-bottom: 2px solid #e2e8f0; padding-bottom: 10px; color: #0f172a;">Research Report: ${selectedNode.label}</h1>`;
-                                        mdHtml += `<h2 style="color: #334155; margin-top: 30px;">Overview</h2>`;
-                                        
-                                        if (entityArticle?.article) {
-                                            if (typeof entityArticle.article === 'string') {
-                                                mdHtml += `<p style="line-height: 1.6;">${entityArticle.article}</p>`;
-                                            } else {
-                                                Object.entries(entityArticle.article).forEach(([k,v]) => {
-                                                    if (k !== '_references') mdHtml += `<h3 style="color: #475569;">${k}</h3><p style="line-height: 1.6;">${v.content}</p>`;
-                                                });
-                                            }
-                                        } else {
-                                            mdHtml += `<p style="line-height: 1.6; font-style: italic;">No synthesized article available.</p>`;
-                                        }
-                                        
-                                        mdHtml += `<h2 style="color: #334155; margin-top: 30px; border-bottom: 1px solid #e2e8f0; padding-bottom: 5px;">Verified Facts & Citations</h2><ul style="line-height: 1.6;">`;
-                                        if (entityFacts?.claims) {
-                                            const active = entityFacts.claims.filter(c => c.is_current);
-                                            if (active.length > 0) {
-                                                active.forEach(c => {
-                                                    const pred = (c.predicate || '').replace(/_/g, ' ').toLowerCase();
-                                                    mdHtml += `<li style="margin-bottom: 8px;"><strong>${c.subject}</strong> ${pred} <strong>${c.object}</strong>. `;
-                                                    mdHtml += `<span style="color: #64748b; font-size: 0.9em;">(Source: <em>${c.source_name || 'Unknown'}</em>${c.publish_date ? `, ${new Date(c.publish_date).toLocaleDateString()}` : ''})</span></li>`;
-                                                });
-                                            } else {
-                                                mdHtml += `<li>No active facts found.</li>`;
-                                            }
-                                        }
-                                        mdHtml += `</ul>`;
-                                        
-                                        mdHtml += `<h2 style="color: #334155; margin-top: 30px; border-bottom: 1px solid #e2e8f0; padding-bottom: 5px;">Fact Evolution Timeline</h2><ul style="line-height: 1.6;">`;
-                                        if (entityFacts?.claims) {
-                                            const superseded = entityFacts.claims.filter(c => !c.is_current);
-                                            if (superseded.length > 0) {
-                                                superseded.forEach(c => {
-                                                    const pred = (c.predicate || '').replace(/_/g, ' ').toLowerCase();
-                                                    mdHtml += `<li style="margin-bottom: 8px;"><span style="background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 0.8em; font-weight: bold; color: #64748b; margin-right: 8px;">SUPERSEDED</span>`;
-                                                    mdHtml += `<strong>${c.subject}</strong> ${pred} <strong>${c.object}</strong>. <span style="color: #64748b; font-size: 0.9em;">(Valid: ${c.valid_from ? new Date(c.valid_from).toLocaleDateString() : 'Unknown'} &mdash; ${c.valid_until ? new Date(c.valid_until).toLocaleDateString() : 'Unknown'})</span></li>`;
-                                                });
-                                            } else {
-                                                mdHtml += `<li style="color: #64748b; font-style: italic;">No historical fact evolution found.</li>`;
-                                            }
-                                        }
-                                        mdHtml += `</ul></div>`;
 
-                                        const printWindow = window.open('', '_blank');
-                                        printWindow.document.write(`
-                                            <!DOCTYPE html>
-                                            <html>
-                                                <head>
-                                                    <title>Research Report - ${selectedNode.label}</title>
-                                                </head>
-                                                <body>${mdHtml}</body>
-                                            </html>
-                                        `);
-                                        printWindow.document.close();
-                                        // Wait for resources to load before triggering print
-                                        setTimeout(() => {
-                                            printWindow.print();
-                                        }, 250);
-                                    }} style={{
-                                        background: 'rgba(16, 185, 129, 0.2)', border: '1px solid #10b981', color: '#34d399',
-                                        borderRadius: 6, padding: '4px 10px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 500
-                                    }}>
-                                        <FileText size={14} /> Export Research
-                                    </button>
                                 </div>
 
                                 {/* Tab Navigation */}
                                 <div style={{ display: 'flex', gap: 4, marginBottom: 20, borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: 8 }}>
-                                    {isSystemAdmin && <button
-                                        onClick={() => setInspectorTab('article')}
-                                        style={{
-                                            background: inspectorTab === 'article' ? 'rgba(59, 130, 246, 0.1)' : 'transparent',
-                                            color: inspectorTab === 'article' ? '#60a5fa' : '#94a3b8',
-                                            border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer',
-                                            display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 500,
-                                            transition: 'all 0.2s'
-                                        }}>
-                                        <BookOpen size={14} /> Article
-                                    </button>}
                                     <button
                                         onClick={() => setInspectorTab('facts')}
                                         style={{
@@ -1659,17 +943,6 @@ export default function ExplorerPane() {
                                 </div>
 
                                 {/* Tab Content */}
-                                {isSystemAdmin && inspectorTab === 'article' && (
-                                    <ArticleRenderer 
-                                        articleObj={entityArticle} 
-                                        onEntityClick={async (entityName) => {
-                                            if (entityName !== selectedNode.label) {
-                                                await loadNeighborhood(entityName);
-                                            }
-                                        }} 
-                                    />
-                                )}
-
                                 {inspectorTab === 'facts' && (
                                     <div>
                                         {factsLoading && (

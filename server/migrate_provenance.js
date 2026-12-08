@@ -1,16 +1,13 @@
-require('dotenv').config({ path: '../ai_engine/.env' });
+const path = require('path');
+require('dotenv').config({ path: path.join(__dirname, '../ai_engine/.env') });
 const { Pool } = require('pg');
+const { runPostgresMigrations } = require('./migrations');
+
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
-const query = `
-ALTER TABLE extracted_claims
-ADD COLUMN IF NOT EXISTS model_version VARCHAR(100),
-ADD COLUMN IF NOT EXISTS prompt_version VARCHAR(50),
-ADD COLUMN IF NOT EXISTS ai_metadata JSONB;
-`;
-pool.query(query).then(() => {
-    console.log('Provenance columns added!');
-    process.exit(0);
-}).catch(e => {
-    console.error(e);
-    process.exit(1);
-});
+runPostgresMigrations(pool)
+    .then(() => console.log('Central database migrations are ready.'))
+    .catch(error => {
+        console.error('Central database migrations failed:', error);
+        process.exitCode = 1;
+    })
+    .finally(() => pool.end());

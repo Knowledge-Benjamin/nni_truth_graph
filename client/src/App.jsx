@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { Routes, Route, useNavigate, useLocation } from 'react-router-dom';
-import { Network, ShieldAlert, GitMerge, Search, Settings, LogIn, User, BookOpen, Terminal, Menu, X, Camera } from 'lucide-react';
+import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
+import { Network, ShieldAlert, GitMerge, Search, Settings, LogIn, User, Menu, X } from 'lucide-react';
 import { api } from './api';
 import { authApi } from './api/auth';
 
@@ -11,13 +11,8 @@ import HumanReviewQueue from './pages/HumanReviewQueue';
 import Login from './pages/Login';
 import Signup from './pages/Signup';
 import Account from './pages/Account';
-import ArticleDashboard from './pages/ArticleDashboard';
 import ProtectedRoute from './components/ProtectedRoute';
-import DeveloperDashboard from './pages/DeveloperDashboard';
-import ApiDocs from './pages/ApiDocs';
-import MediaPortal from './pages/MediaPortal';
 import Investigations from './pages/Investigations';
-import CalibrationPage from './pages/CalibrationPage';
 
 function App() {
     const formatSocialCount = (count) => {
@@ -33,15 +28,10 @@ function App() {
     let activeTab = 'explore';
     if (location.pathname.startsWith('/contradictions')) activeTab = 'contradictions';
     else if (location.pathname.startsWith('/review')) activeTab = 'review';
-    else if (location.pathname.startsWith('/articles')) activeTab = 'articles';
     else if (location.pathname.startsWith('/login')) activeTab = 'login';
     else if (location.pathname.startsWith('/signup')) activeTab = 'signup';
     else if (location.pathname.startsWith('/account')) activeTab = 'account';
     else if (location.pathname.startsWith('/investigations')) activeTab = 'investigations';
-    else if (location.pathname.startsWith('/developer')) activeTab = 'developer';
-    else if (location.pathname.startsWith('/docs')) activeTab = 'docs';
-    else if (location.pathname.startsWith('/verify')) activeTab = 'verify';
-    else if (location.pathname.startsWith('/calibration')) activeTab = 'calibration';
 
     const [stats, setStats] = useState(null);
     const [user, setUser] = useState(null);
@@ -133,14 +123,9 @@ function App() {
     // All nav items compiled into one list for reuse in both desktop + mobile drawer
     const navItems = [
         { id: 'explore',       icon: <Search size={16} />,     label: 'Graph Explorer',   path: '/',               show: !!user && (user.role === 'admin' || workspaces.length > 0) },
-        { id: 'verify',        icon: <Camera size={16} />,     label: 'Media Portal',     path: '/verify',         show: true },
-        { id: 'docs',          icon: <BookOpen size={16} />,   label: 'API Docs',         path: '/docs',           show: true },
-        { id: 'calibration',   icon: <Settings size={16} />,   label: 'Evaluation',       path: '/calibration',    show: user?.role === 'admin' },
         { id: 'contradictions',icon: <GitMerge size={16} />,   label: 'Controversies',    path: '/contradictions', show: !!user && workspaces.length > 0, badge: stats?.graph?.open_controversies },
         { id: 'review',        icon: <ShieldAlert size={16} />,label: 'Human Review',     path: '/review',         show: !!user && workspaces.length > 0, badge: stats?.pipeline?.human_review_pending, danger: stats?.pipeline?.human_review_pending > 0 },
         { id: 'investigations',icon: <Search size={16} />,     label: 'Investigations',   path: '/investigations', show: !!user },
-        { id: 'articles',      icon: <BookOpen size={16} />,   label: 'Article Engine',   path: '/articles',       show: user?.role === 'admin' },
-        { id: 'developer',     icon: <Terminal size={16} />,   label: 'Developer Portal', path: '/developer',      show: !!user },
     ].filter(i => i.show);
 
     return (
@@ -217,9 +202,6 @@ function App() {
                     <div className="desktop-auth">
                         {authChecked && !user && (
                             <>
-                                <button onClick={() => go('/signup')} className="nav-btn" style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#38bdf8', fontWeight: 'bold' }}>
-                                    <Terminal size={16} /><span>Get API Key</span>
-                                </button>
                                 <button onClick={() => go('/login')} className="nav-btn" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                                     <LogIn size={16} /><span>Login</span>
                                 </button>
@@ -322,13 +304,6 @@ function App() {
                         <div style={{ padding: '16px 12px', borderTop: '1px solid rgba(255,255,255,0.08)' }}>
                             {authChecked && !user && (
                                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                                    <button onClick={() => go('/signup')} style={{
-                                        width: '100%', padding: '11px', borderRadius: 8, border: 'none', cursor: 'pointer',
-                                        background: 'linear-gradient(90deg,#3b82f6,#06b6d4)', color: 'white', fontWeight: 700, fontSize: 14,
-                                        display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
-                                    }}>
-                                        <Terminal size={15} /> Get API Key
-                                    </button>
                                     <button onClick={() => go('/login')} style={{
                                         width: '100%', padding: '11px', borderRadius: 8,
                                         border: '1px solid rgba(255,255,255,0.12)', background: 'transparent',
@@ -370,11 +345,11 @@ function App() {
                     <Route path="/review" element={<ProtectedRoute><HumanReviewQueue canResolve={canWriteProject} /></ProtectedRoute>} />
                     <Route path="/investigations" element={<ProtectedRoute><Investigations canWrite={canWriteProject} /></ProtectedRoute>} />
                     <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
-                    <Route path="/articles" element={<ProtectedRoute adminOnly><ArticleDashboard /></ProtectedRoute>} />
-                    <Route path="/developer" element={<ProtectedRoute><DeveloperDashboard /></ProtectedRoute>} />
-                    <Route path="/docs" element={<ApiDocs />} />
-                    <Route path="/verify" element={<MediaPortal />} />
-                    <Route path="/calibration" element={<ProtectedRoute adminOnly><CalibrationPage /></ProtectedRoute>} />
+                    <Route path="/articles" element={<Navigate to="/investigations" replace />} />
+                    <Route path="/developer" element={<Navigate to="/investigations" replace />} />
+                    <Route path="/docs" element={<Navigate to="/investigations" replace />} />
+                    <Route path="/verify" element={<Navigate to="/investigations" replace />} />
+                    <Route path="/calibration" element={<Navigate to="/investigations" replace />} />
                 </Routes>
             </main>
         </div>

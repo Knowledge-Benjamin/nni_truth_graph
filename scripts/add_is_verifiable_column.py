@@ -1,26 +1,14 @@
-import os
-import psycopg2
-from dotenv import load_dotenv
+import sys
+from pathlib import Path
 
-# Load from ai_engine/.env for consistency
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../ai_engine/.env'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+from ai_engine.migrations import run_postgres_migrations
 
-ALTER_SQL = """
-ALTER TABLE extracted_claims ADD COLUMN IF NOT EXISTS is_verifiable BOOLEAN;
-"""
 
-def main():
-    try:
-        conn = psycopg2.connect(DATABASE_URL)
-        conn.autocommit = True
-        with conn.cursor() as cur:
-            cur.execute(ALTER_SQL)
-            print("Column 'is_verifiable' added to 'extracted_claims' table (if not exists).")
-        conn.close()
-    except Exception as e:
-        print(f"Error: {e}")
+def main() -> None:
+    run_postgres_migrations()
+
 
 if __name__ == "__main__":
     main()

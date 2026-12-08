@@ -340,7 +340,7 @@ router.post('/register', async (req, res) => {
             }
 
             // 4. Mark invite as used
-            await pgClient.query('UPDATE auth_invites SET used = true, email = $1 WHERE id = $2', [email, inviteRes.rows[0].id]);
+            await pgClient.query('UPDATE auth_invites SET used = true WHERE id = $1', [inviteRes.rows[0].id]);
 
             await pgClient.query('COMMIT');
 
@@ -390,42 +390,6 @@ router.post('/change-password', authenticateAdmin, async (req, res) => {
         }
     } catch (error) {
         res.status(500).json({ error: 'Server error' });
-    }
-});
-
-// ── 8. PUBLIC REGISTER (No invite required, assigns 'user' role) ─────────────
-router.post('/register-public', async (req, res) => {
-    try {
-        const { email, password } = req.body;
-        if (!email || !password) return res.status(400).json({ error: 'Missing fields' });
-
-        const pgClient = await req.app.locals.pgPool.connect();
-        try {
-            const password_hash = await bcrypt.hash(password, 10);
-
-            // Assign standard 'user' role natively so they don't get Admin privileges
-            const userRes = await pgClient.query(
-                'INSERT INTO auth_users (email, password_hash, role) VALUES ($1, $2, $3) RETURNING id',
-                [email.trim().toLowerCase(), password_hash, 'user']
-            );
-
-            const user_id = userRes.rows[0].id;
-            const jwtToken = jwt.sign({ id: user_id }, JWT_SECRET, { expiresIn: '24h', algorithm: 'HS256' });
-            
-            res.cookie('token', jwtToken, {
-                httpOnly: true, secure: process.env.NODE_ENV === 'production', sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax', maxAge: 24 * 60 * 60 * 1000
-            });
-
-            res.json({ message: 'Registration successful', token: jwtToken });
-        } catch (err) {
-            if (err.code === '23505') return res.status(400).json({ error: 'Email already registered' });
-            throw err;
-        } finally {
-            pgClient.release();
-        }
-    } catch (error) {
-        console.error('Public Registration error:', error);
-        res.status(500).json({ error: 'Internal server error' });
     }
 });
 

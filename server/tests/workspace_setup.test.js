@@ -75,3 +75,8 @@ test('project creation is admin-guarded and persists under the selected organiza
     assert.equal(res.statusCode, 201);
     assert.deepEqual(res.body, { id: 23, organization_id: 4, name: 'Grant Investigation' });
 });
+
+test('new accounts can only be created from a project invitation', () => {
+    assert.ok(findRoute('/register', 'post'));
+    assert.equal(findRoute('/register-public', 'post'), undefined);
+});

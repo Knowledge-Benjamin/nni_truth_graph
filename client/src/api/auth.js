@@ -23,17 +23,6 @@ export const authApi = {
         return data;
     },
 
-    registerPublic: async (email, password) => {
-        const r = await fetch(`${apiBase}/auth/register-public`, {
-            ...getFetchOptions(),
-            method: 'POST',
-            body: JSON.stringify({ email, password })
-        });
-        const data = await r.json();
-        if (!r.ok) throw new Error(data.error || 'Registration failed');
-        return data;
-    },
-
     verifyInvite: async (token) => {
         const r = await fetch(`${apiBase}/auth/verify-invite?token=${encodeURIComponent(token)}`, {
             ...getFetchOptions()

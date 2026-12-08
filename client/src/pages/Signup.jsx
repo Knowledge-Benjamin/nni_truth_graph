@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Network } from 'lucide-react';
+import { Navigate } from 'react-router-dom';
 import { authApi } from '../api/auth';
 
 export default function Signup() {
@@ -12,27 +13,20 @@ export default function Signup() {
     // Extract invite token from query params
     const getInviteToken = () => new URLSearchParams(window.location.search).get('invite');
     const token = getInviteToken();
-    const isPublic = !token;
-
     useEffect(() => {
-        if (isPublic) return; // Skip token verification for open public developer signups
+        if (!token) return;
         authApi.verifyInvite(token).catch(err => {
             setTokenError(err.message || 'Invalid or expired invite token.');
         });
-    }, [token, isPublic]);
+    }, [token]);
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
         setLoading(true);
         try {
-            if (isPublic) {
-                await authApi.registerPublic(email, password);
-                window.location.href = '/developer'; // Devs go to dev portal
-            } else {
-                await authApi.register(token, email, password);
-                window.location.href = '/review'; // Admins go to review queue
-            }
+            await authApi.register(token, email, password);
+            window.location.href = '/investigations';
         } catch (err) {
             setError(err.message || 'Registration failed');
         } finally {
@@ -40,7 +34,9 @@ export default function Signup() {
         }
     };
 
-    if (tokenError && !isPublic) {
+    if (!token) return <Navigate to="/login" replace />;
+
+    if (tokenError) {
         return (
             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100vh', background: '#0a0a0a', color: 'white' }}>
                 <div style={{ background: '#111', padding: '40px', borderRadius: '12px', border: '1px solid #333', textAlign: 'center' }}>
@@ -59,8 +55,8 @@ export default function Signup() {
                         <Network color="white" size={32} />
                     </div>
                 </div>
-                <h2 style={{ textAlign: 'center', marginBottom: '5px' }}>{isPublic ? 'Developer Sign Up' : 'Accept Invite'}</h2>
-                <p style={{ textAlign: 'center', color: '#888', marginBottom: '25px', fontSize: '14px' }}>{isPublic ? 'Truth Graph API Access Portal' : 'Truth Admin Registration'}</p>
+                <h2 style={{ textAlign: 'center', marginBottom: '5px' }}>Accept Invite</h2>
+                <p style={{ textAlign: 'center', color: '#888', marginBottom: '25px', fontSize: '14px' }}>Create your investigator account</p>
 
                 {error && <div style={{ color: '#ef4444', background: 'rgba(239, 68, 68, 0.1)', padding: '10px', borderRadius: '6px', marginBottom: '20px', fontSize: '14px', border: '1px solid rgba(239, 68, 68, 0.3)' }}>{error}</div>}
 
