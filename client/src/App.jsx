@@ -27,6 +27,8 @@ function App() {
         () => window.localStorage.getItem('selectedInvestigationLabel') || ''
     );
     const [authChecked, setAuthChecked] = useState(false);
+    const [startupError, setStartupError] = useState('');
+    const [sessionRetry, setSessionRetry] = useState(0);
     const [workspaceError, setWorkspaceError] = useState('');
     const [menuOpen, setMenuOpen] = useState(false);
 
@@ -49,6 +51,8 @@ function App() {
             return;
         }
         let cancelled = false;
+        setAuthChecked(false);
+        setStartupError('');
         const loadSession = async () => {
             try {
                 const currentUser = await authApi.getMe();
@@ -70,7 +74,12 @@ function App() {
                 if (cancelled) return;
                 if (error?.message !== 'Authentication required') {
                     console.error('Failed to initialize workspace:', error);
-                    setWorkspaceError(error.message || 'Workspace could not be loaded.');
+                    if (error?.message?.startsWith('Unable to connect') ||
+                        error?.message?.startsWith('The server did not respond')) {
+                        setStartupError(error.message);
+                    } else {
+                        setWorkspaceError(error.message || 'Workspace could not be loaded.');
+                    }
                 }
                 setUser(null);
                 setWorkspaces([]);
@@ -83,7 +92,7 @@ function App() {
         };
         loadSession();
         return () => { cancelled = true; };
-    }, [location.pathname]);
+    }, [location.pathname, sessionRetry]);
 
     useEffect(() => {
         const refreshWorkspaces = async () => {
@@ -157,9 +166,26 @@ function App() {
 
     if (!authChecked) {
         return (
-            <div className="app-loading" role="status" aria-label="Loading workspace">
+            <div className="app-loading" role="status" aria-label="Connecting to workspace">
                 <span className="loading-mark"><Network size={20} /></span>
+                <span className="loading-message">Connecting to your workspace…</span>
             </div>
+        );
+    }
+
+    if (startupError) {
+        return (
+            <main className="startup-error-page">
+                <section className="startup-error-card" role="alert">
+                    <span className="startup-error-icon"><Network size={20} /></span>
+                    <p className="account-eyebrow">Workspace unavailable</p>
+                    <h1>Can’t connect right now</h1>
+                    <p>{startupError}</p>
+                    <button className="btn btn-primary" onClick={() => setSessionRetry(value => value + 1)}>
+                        Retry connection
+                    </button>
+                </section>
+            </main>
         );
     }
 

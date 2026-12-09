@@ -55,7 +55,22 @@ export const authApi = {
     },
 
     getMe: async () => {
-        const r = await fetch(`${apiBase}/auth/me`, getFetchOptions());
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => controller.abort(), 8000);
+        let r;
+        try {
+            r = await fetch(`${apiBase}/auth/me`, {
+                ...getFetchOptions(),
+                signal: controller.signal,
+            });
+        } catch (error) {
+            if (error?.name === 'AbortError') {
+                throw new Error('The server did not respond. Check your connection and try again.');
+            }
+            throw new Error('Unable to connect to the server. Check your connection and try again.');
+        } finally {
+            window.clearTimeout(timeout);
+        }
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'User fetch failed');
         return data.user;
