@@ -52,6 +52,34 @@ test('organization listing returns only the authenticated user’s memberships',
     assert.deepEqual(res.body.organizations, [{ id: 4, name: 'Newsroom', role: 'owner' }]);
 });
 
+test('platform-admin organization listings include only that admin’s actual tenant roles', async () => {
+    const route = findRoute('/organizations', 'get');
+    let queryParams;
+    const organizations = [
+        { id: 4, name: 'Owned newsroom', role: 'owner' },
+        { id: 9, name: 'Other newsroom', role: null },
+    ];
+    const req = {
+        user: { id: 1, role: 'admin' },
+        app: {
+            locals: {
+                pgPool: {
+                    async query(query, params) {
+                        assert.match(query, /LEFT JOIN organization_memberships om/);
+                        queryParams = params;
+                        return { rows: organizations };
+                    },
+                },
+            },
+        },
+    };
+    const res = response();
+    await route.route.stack[route.route.stack.length - 1].handle(req, res);
+
+    assert.deepEqual(queryParams, [1]);
+    assert.deepEqual(res.body.organizations, organizations);
+});
+
 test('organization provisioning invites the first owner without joining the tenant', async () => {
     const route = findRoute('/organizations', 'post');
     assert.ok(route);
@@ -219,6 +247,51 @@ test('an organization cannot lose its final owner', async () => {
 test('new accounts can only be created from an invitation', () => {
     assert.ok(findRoute('/register', 'post'));
     assert.equal(findRoute('/register-public', 'post'), undefined);
+});
+
+test('an existing platform admin accepts the first-owner invitation without changing platform role', async () => {
+    const route = findRoute('/accept-invite', 'post');
+    const statements = [];
+    const req = {
+        body: { token: 'owner-invitation-token' },
+        user: { id: 1, email: 'admin@example.test', role: 'admin' },
+        app: {
+            locals: {
+                pgPool: {
+                    async connect() {
+                        return {
+                            async query(query, params) {
+                                statements.push({ query, params });
+                                if (query.includes('SELECT i.id, i.email, i.organization_id')) {
+                                    return { rows: [{
+                                        id: 31,
+                                        email: 'admin@example.test',
+                                        organization_id: 4,
+                                        organization_role: 'owner',
+                                        project_id: null,
+                                        project_role: null,
+                                    }] };
+                                }
+                                return { rows: [], rowCount: 1 };
+                            },
+                            release() {},
+                        };
+                    },
+                },
+            },
+        },
+    };
+    const res = response();
+    await route.route.stack[route.route.stack.length - 1].handle(req, res);
+
+    assert.equal(res.statusCode, 200);
+    assert.equal(req.user.role, 'admin');
+    assert.ok(statements.some(({ query, params }) =>
+        query.includes('INSERT INTO organization_memberships') &&
+        params[0] === 4 && params[1] === 1 && params[2] === 'owner'
+    ));
+    assert.equal(statements.some(({ query }) => query.includes('UPDATE auth_users')), false);
+    assert.equal(statements.some(({ query }) => query.includes('INSERT INTO project_memberships')), false);
 });
 
 test('project managers cannot invite additional project managers', async () => {

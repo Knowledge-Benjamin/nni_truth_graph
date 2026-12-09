@@ -217,8 +217,12 @@ router.get('/organizations', authenticateAdmin, async (req, res) => {
              WHERE i.organization_id = o.id) AS investigation_count`;
         const result = req.user.role === 'admin'
             ? await req.app.locals.pgPool.query(
-                `SELECT o.id, o.name, NULL::text AS role, ${summary}
-                 FROM organizations o ORDER BY o.name, o.id`
+                `SELECT o.id, o.name, om.role, ${summary}
+                 FROM organizations o
+                 LEFT JOIN organization_memberships om
+                   ON om.organization_id = o.id AND om.user_id = $1
+                 ORDER BY o.name, o.id`,
+                [req.user.id]
             )
             : await req.app.locals.pgPool.query(
                 `SELECT o.id, o.name, om.role, ${summary}

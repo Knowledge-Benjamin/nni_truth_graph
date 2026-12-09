@@ -49,8 +49,12 @@ export default function Account() {
     const [inviteLoading, setInviteLoading] = useState(false);
 
     const selectedOrganization = organizations.find(item => String(item.id) === organizationId);
-    const canManageAnyOrganization = organizations.some(item =>
-        ['owner', 'admin'].includes(item.role)
+    const manageableOrganizations = organizations.filter(organization =>
+        ['owner', 'admin'].includes(organization.role) ||
+        workspaces.some(project =>
+            String(project.organization_id) === String(organization.id) &&
+            project.role === 'manager'
+        )
     );
     const canManageOrganization = selectedOrganization?.status === 'active' &&
         ['owner', 'admin'].includes(selectedOrganization?.role);
@@ -100,12 +104,35 @@ export default function Account() {
                 }
                 if (cancelled) return;
                 setOrganizationId(current => {
-                    if (availableOrganizations.some(item => String(item.id) === current)) return current;
+                    const currentOrganization = availableOrganizations.find(item =>
+                        String(item.id) === current
+                    );
+                    const currentIsManageable = ['owner', 'admin'].includes(currentOrganization?.role) ||
+                        availableWorkspaces.some(project =>
+                            String(project.organization_id) === current &&
+                            project.role === 'manager'
+                        );
+                    if (currentOrganization && (user.role !== 'admin' || currentIsManageable)) {
+                        return current;
+                    }
                     const selectedProjectId = window.localStorage.getItem('selectedProjectId');
                     const selected = availableWorkspaces.find(item => String(item.project_id) === selectedProjectId);
+                    const organizationManager = availableOrganizations.find(item =>
+                        ['owner', 'admin'].includes(item.role)
+                    );
+                    const projectManager = availableWorkspaces.find(item => item.role === 'manager');
+                    if (user.role === 'admin') {
+                        return organizationManager
+                            ? String(organizationManager.id)
+                            : projectManager ? String(projectManager.organization_id) : '';
+                    }
                     return selected
                         ? String(selected.organization_id)
-                        : availableOrganizations.length ? String(availableOrganizations[0].id) : '';
+                        : organizationManager
+                            ? String(organizationManager.id)
+                            : projectManager
+                                ? String(projectManager.organization_id)
+                                : availableOrganizations.length ? String(availableOrganizations[0].id) : '';
                 });
             } catch (error) {
                 if (!cancelled) {
@@ -627,7 +654,7 @@ export default function Account() {
                 </section>
             )}
 
-            {organizations.length > 0 && (canManageAnyOrganization || isProjectManager) && (
+            {manageableOrganizations.length > 0 && (
                 <>
                     <section className="account-card">
                         <div className="account-card-heading">
@@ -641,7 +668,7 @@ export default function Account() {
                             <label className="account-field">
                                 <span>Organization</span>
                                 <select value={organizationId} onChange={event => setOrganizationId(event.target.value)}>
-                                    {organizations.map(item => (
+                                    {manageableOrganizations.map(item => (
                                         <option key={item.id} value={String(item.id)}>
                                             {item.name}{item.role ? ` · ${roleLabel(item.role)}` : ''}
                                         </option>
