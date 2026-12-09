@@ -1,55 +1,185 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+    Building2, Copy, Link as LinkIcon, Settings, ShieldCheck, Trash2, Users,
+} from 'lucide-react';
 import { authApi } from '../api/auth';
-import { Building2, Copy, Link as LinkIcon, Settings, ShieldCheck } from 'lucide-react';
+
+const roleLabel = role => ({
+    owner: 'Owner',
+    admin: 'Organization admin',
+    member: 'Member',
+    manager: 'Project manager',
+    analyst: 'Analyst',
+    viewer: 'Viewer',
+}[role] || role);
 
 export default function Account() {
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [message, setMessage] = useState({ text: '', type: '' });
     const [loading, setLoading] = useState(false);
-    const [inviteLink, setInviteLink] = useState('');
-    const [inviteLoading, setInviteLoading] = useState(false);
     const [workspaces, setWorkspaces] = useState([]);
     const [organizations, setOrganizations] = useState([]);
-    const [isAdmin, setIsAdmin] = useState(false);
-    const [organizationName, setOrganizationName] = useState('');
-    const [projectName, setProjectName] = useState('');
+    const [isPlatformAdmin, setIsPlatformAdmin] = useState(false);
     const [organizationId, setOrganizationId] = useState('');
+    const [organizationProjects, setOrganizationProjects] = useState([]);
+    const [organizationMembers, setOrganizationMembers] = useState([]);
+    const [pendingInvitations, setPendingInvitations] = useState([]);
+    const [platformOwnerInvitations, setPlatformOwnerInvitations] = useState([]);
+    const [projectMembers, setProjectMembers] = useState([]);
+    const [projectId, setProjectId] = useState('');
+    const [memberToAssign, setMemberToAssign] = useState('');
+    const [assignmentRole, setAssignmentRole] = useState('analyst');
+    const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+    const [organizationName, setOrganizationName] = useState('');
+    const [ownerEmail, setOwnerEmail] = useState('');
+    const [ownerInviteLink, setOwnerInviteLink] = useState('');
+    const [ownerInviteId, setOwnerInviteId] = useState('');
+    const [ownerInviteOrganizationId, setOwnerInviteOrganizationId] = useState('');
+    const [projectName, setProjectName] = useState('');
+    const [inviteEmail, setInviteEmail] = useState('');
+    const [inviteOrganizationRole, setInviteOrganizationRole] = useState('member');
+    const [inviteProjectId, setInviteProjectId] = useState('');
+    const [inviteProjectRole, setInviteProjectRole] = useState('analyst');
+    const [inviteLink, setInviteLink] = useState('');
+    const [inviteId, setInviteId] = useState('');
     const [inviteCopied, setInviteCopied] = useState(false);
-    const [workspaceLoading, setWorkspaceLoading] = useState(false);
-    const [inviteProjectId, setInviteProjectId] = useState(
-        () => window.localStorage.getItem('selectedProjectId') || ''
-    );
-    const [inviteRole, setInviteRole] = useState('analyst');
+    const [inviteLoading, setInviteLoading] = useState(false);
+
+    const selectedOrganization = organizations.find(item => String(item.id) === organizationId);
+    const canManageOrganization = ['owner', 'admin'].includes(selectedOrganization?.role);
+    const managedProjects = useMemo(() => {
+        if (canManageOrganization) return organizationProjects;
+        return workspaces.filter(project =>
+            String(project.organization_id) === organizationId && project.role === 'manager'
+        );
+    }, [canManageOrganization, organizationId, organizationProjects, workspaces]);
 
     useEffect(() => {
-        const loadAccountWorkspaces = async () => {
+        setInviteProjectId('');
+        setInviteOrganizationRole('member');
+        setInviteLink('');
+        setInviteId('');
+    }, [organizationId]);
+
+    useEffect(() => {
+        if (!canManageOrganization && !inviteProjectId && managedProjects.length) {
+            setInviteProjectId(String(managedProjects[0].id || managedProjects[0].project_id));
+        }
+    }, [canManageOrganization, inviteProjectId, managedProjects]);
+
+    useEffect(() => {
+        let cancelled = false;
+        const loadWorkspace = async () => {
             try {
-                const user = await authApi.getMe();
-                const admin = user.role === 'admin';
-                setIsAdmin(admin);
-                const available = await authApi.getWorkspaces();
-                setWorkspaces(available);
-                if (!available.some(project => String(project.project_id) === inviteProjectId)) {
-                    setInviteProjectId(available.length === 1 ? String(available[0].project_id) : '');
+                const [user, availableWorkspaces, availableOrganizations] = await Promise.all([
+                    authApi.getMe(),
+                    authApi.getWorkspaces(),
+                    authApi.getOrganizations(),
+                ]);
+                if (cancelled) return;
+                setIsPlatformAdmin(user.role === 'admin');
+                setWorkspaces(availableWorkspaces);
+                setOrganizations(availableOrganizations);
+                if (user.role === 'admin') {
+                    try {
+                        const invitations = await authApi.getPlatformOwnerInvitations();
+                        if (cancelled) return;
+                        setPlatformOwnerInvitations(invitations);
+                    } catch (error) {
+                        if (cancelled) return;
+                        console.error('Failed to load platform owner invitations:', error);
+                        setMessage({ text: error.message || 'Unable to load pending owner invitations.', type: 'error' });
+                    }
                 }
-                if (admin) {
-                    const orgs = await authApi.getOrganizations();
-                    setOrganizations(orgs);
-                    setOrganizationId(current => orgs.some(org => String(org.id) === current)
-                        ? current
-                        : orgs.length === 1 ? String(orgs[0].id) : '');
-                }
+                if (cancelled) return;
+                setOrganizationId(current => {
+                    if (availableOrganizations.some(item => String(item.id) === current)) return current;
+                    const selectedProjectId = window.localStorage.getItem('selectedProjectId');
+                    const selected = availableWorkspaces.find(item => String(item.project_id) === selectedProjectId);
+                    return selected
+                        ? String(selected.organization_id)
+                        : availableOrganizations.length ? String(availableOrganizations[0].id) : '';
+                });
             } catch (error) {
-                console.error('Failed to load account workspaces:', error);
-                setMessage({ text: 'Unable to load organizations and project memberships.', type: 'error' });
+                if (!cancelled) {
+                    console.error('Failed to load account workspace:', error);
+                    setMessage({ text: error.message || 'Unable to load account and organization access.', type: 'error' });
+                }
             }
         };
-        loadAccountWorkspaces();
+        loadWorkspace();
+        return () => { cancelled = true; };
     }, []);
 
-    const handlePasswordChange = async (e) => {
-        e.preventDefault();
+    useEffect(() => {
+        let cancelled = false;
+        const loadOrganization = async () => {
+            setOrganizationProjects([]);
+            setOrganizationMembers([]);
+            setPendingInvitations([]);
+            setProjectMembers([]);
+            if (!organizationId) return;
+            try {
+                const projectManagerIds = workspaces
+                    .filter(project =>
+                        String(project.organization_id) === organizationId && project.role === 'manager'
+                    )
+                    .map(project => project.project_id);
+                const invitationRequest = canManageOrganization
+                    ? authApi.getOrganizationInvitations(organizationId)
+                    : Promise.all(projectManagerIds.map(id => authApi.getProjectInvitations(id)))
+                        .then(groups => groups.flat());
+                const [projects, members, invitations] = await Promise.all([
+                    canManageOrganization
+                        ? authApi.getOrganizationProjects(organizationId)
+                        : Promise.resolve(workspaces.filter(project =>
+                            String(project.organization_id) === organizationId && project.role === 'manager'
+                        )),
+                    canManageOrganization
+                        ? authApi.getOrganizationMembers(organizationId)
+                        : Promise.resolve([]),
+                    invitationRequest,
+                ]);
+                if (cancelled) return;
+                setOrganizationProjects(projects);
+                setOrganizationMembers(members);
+                setPendingInvitations(invitations);
+                setProjectId(current => projects.some(item => String(item.id || item.project_id) === current)
+                    ? current
+                    : projects.length ? String(projects[0].id || projects[0].project_id) : '');
+            } catch (error) {
+                if (!cancelled) {
+                    console.error('Failed to load organization access:', error);
+                    setMessage({ text: error.message || 'Unable to load organization members and projects.', type: 'error' });
+                }
+            }
+        };
+        loadOrganization();
+        return () => { cancelled = true; };
+    }, [canManageOrganization, organizationId, workspaces]);
+
+    useEffect(() => {
+        let cancelled = false;
+        if (!projectId || (!canManageOrganization && !managedProjects.some(item =>
+            String(item.id || item.project_id) === projectId
+        ))) {
+            setProjectMembers([]);
+            return undefined;
+        }
+        authApi.getProjectMembers(projectId).then(members => {
+            if (!cancelled) setProjectMembers(members);
+        }).catch(error => {
+            if (!cancelled) {
+                console.error('Failed to load project members:', error);
+                setMessage({ text: error.message || 'Unable to load project members.', type: 'error' });
+            }
+        });
+        return () => { cancelled = true; };
+    }, [canManageOrganization, managedProjects, projectId]);
+
+    const handlePasswordChange = async event => {
+        event.preventDefault();
         setLoading(true);
         setMessage({ text: '', type: '' });
         try {
@@ -57,33 +187,111 @@ export default function Account() {
             setMessage({ text: 'Password successfully updated.', type: 'success' });
             setCurrentPassword('');
             setNewPassword('');
-        } catch (err) {
-            setMessage({ text: err.message || 'Failed to update password.', type: 'error' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to update password.', type: 'error' });
         } finally {
             setLoading(false);
         }
     };
 
-    const handleGenerateInvite = async () => {
+    const handleCreateOrganization = async event => {
+        event.preventDefault();
+        setLoadingWorkspace(true);
+        setMessage({ text: '', type: '' });
+        try {
+            const organization = await authApi.createOrganization(organizationName, ownerEmail);
+            const available = await authApi.getOrganizations();
+            setOrganizations(available);
+            setOrganizationId(String(organization.id));
+            setOwnerInviteLink(organization.invite_link);
+            setOwnerInviteId(String(organization.owner_invite_id));
+            setOwnerInviteOrganizationId(String(organization.id));
+            setPlatformOwnerInvitations(current => [{
+                id: organization.owner_invite_id,
+                email: organization.owner_email,
+                organization_id: organization.id,
+                organization_name: organization.name,
+                link: organization.invite_link,
+            }, ...current]);
+            setOrganizationName('');
+            setOwnerEmail('');
+            setMessage({
+                text: `Organization "${organization.name}" created. Share the owner invitation with ${organization.owner_email}.`,
+                type: 'success',
+            });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to create organization.', type: 'error' });
+        } finally {
+            setLoadingWorkspace(false);
+        }
+    };
+
+    const handleCreateProject = async event => {
+        event.preventDefault();
+        setLoadingWorkspace(true);
+        setMessage({ text: '', type: '' });
+        try {
+            const project = await authApi.createProject(organizationId, projectName);
+            const [projects, availableWorkspaces] = await Promise.all([
+                canManageOrganization ? authApi.getOrganizationProjects(organizationId) : Promise.resolve([]),
+                authApi.getWorkspaces(),
+            ]);
+            setOrganizationProjects(projects);
+            setWorkspaces(availableWorkspaces);
+            setProjectId(String(project.id));
+            setProjectName('');
+            window.localStorage.setItem('selectedProjectId', String(project.id));
+            window.dispatchEvent(new Event('truth:workspaces-changed'));
+            setMessage({ text: `Project "${project.name}" created. You are its first project manager.`, type: 'success' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to create project.', type: 'error' });
+        } finally {
+            setLoadingWorkspace(false);
+        }
+    };
+
+    const handleGenerateInvite = async event => {
+        event.preventDefault();
         setInviteLoading(true);
         setInviteLink('');
+        setInviteId('');
+        setMessage({ text: '', type: '' });
         try {
-            if (!inviteProjectId) {
-                setMessage({ text: 'Select a project before generating an invite.', type: 'error' });
-                return;
+            const projectRole = inviteProjectId ? inviteProjectRole : null;
+            const invitation = await authApi.generateInvite({
+                email: inviteEmail,
+                organization_id: Number(organizationId),
+                organization_role: canManageOrganization ? inviteOrganizationRole : 'member',
+                project_id: inviteProjectId ? Number(inviteProjectId) : null,
+                project_role: projectRole,
+            });
+            setInviteId(String(invitation.invite_id));
+            setInviteLink(invitation.link);
+            if (canManageOrganization) {
+                const project = managedProjects.find(item =>
+                    String(item.id || item.project_id) === inviteProjectId
+                );
+                setPendingInvitations(current => [{
+                    id: invitation.invite_id,
+                    email: invitation.email,
+                    organization_role: canManageOrganization ? inviteOrganizationRole : 'member',
+                    project_role: projectRole,
+                    project_name: project?.name || project?.project_name || null,
+                    link: invitation.link,
+                }, ...current]);
             }
-            const data = await authApi.generateInvite(Number(inviteProjectId), inviteRole);
-            setInviteLink(data.link);
-        } catch (err) {
-            setMessage({ text: err.message || 'Failed to generate invite.', type: 'error' });
+            setInviteEmail('');
+            setMessage({ text: `Invitation created for ${invitation.email}. It expires in seven days.`, type: 'success' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to create invitation.', type: 'error' });
         } finally {
             setInviteLoading(false);
         }
     };
 
-    const handleCopyInvite = async () => {
+    const handleCopyInvite = async link => {
         try {
-            await navigator.clipboard.writeText(inviteLink);
+            await navigator.clipboard.writeText(link);
             setInviteCopied(true);
             setTimeout(() => setInviteCopied(false), 1800);
         } catch (error) {
@@ -91,43 +299,109 @@ export default function Account() {
         }
     };
 
-    const handleCreateOrganization = async (event) => {
-        event.preventDefault();
-        setWorkspaceLoading(true);
-        setMessage({ text: '', type: '' });
+    const handleRevokeInvitation = async invitationIdToRevoke => {
         try {
-            const organization = await authApi.createOrganization(organizationName);
-            const organizations = await authApi.getOrganizations();
-            setOrganizations(organizations);
-            setOrganizationId(String(organization.id));
-            setOrganizationName('');
-            setMessage({ text: `Organization "${organization.name}" created. Create a project to invite members.`, type: 'success' });
+            await authApi.revokeInvitation(invitationIdToRevoke);
+            setPendingInvitations(current =>
+                current.filter(item => String(item.id) !== String(invitationIdToRevoke))
+            );
+            setPlatformOwnerInvitations(current =>
+                current.filter(item => String(item.id) !== String(invitationIdToRevoke))
+            );
+            if (String(invitationIdToRevoke) === ownerInviteId) {
+                setOwnerInviteId('');
+                setOwnerInviteLink('');
+                setOwnerInviteOrganizationId('');
+            }
+            if (String(invitationIdToRevoke) === inviteId) {
+                setInviteId('');
+                setInviteLink('');
+            }
+            setMessage({ text: 'Invitation revoked. Its link can no longer be used.', type: 'success' });
         } catch (error) {
-            setMessage({ text: error.message || 'Failed to create organization.', type: 'error' });
-        } finally {
-            setWorkspaceLoading(false);
+            setMessage({ text: error.message || 'Failed to revoke invitation.', type: 'error' });
         }
     };
 
-    const handleCreateProject = async (event) => {
-        event.preventDefault();
-        setWorkspaceLoading(true);
-        setMessage({ text: '', type: '' });
+    const handleOrganizationRoleChange = async (member, role) => {
         try {
-            const project = await authApi.createProject(organizationId, projectName);
-            const available = await authApi.getWorkspaces();
-            setWorkspaces(available);
-            setInviteProjectId(String(project.id));
-            setProjectName('');
-            window.localStorage.setItem('selectedProjectId', String(project.id));
-            window.dispatchEvent(new Event('truth:workspaces-changed'));
-            setMessage({ text: `Project "${project.name}" created and selected. You can now invite members.`, type: 'success' });
+            await authApi.updateOrganizationMemberRole(organizationId, member.user_id, role);
+            setOrganizationMembers(current => current.map(item =>
+                item.user_id === member.user_id ? { ...item, role } : item
+            ));
+            setOrganizations(await authApi.getOrganizations());
+            setMessage({ text: `${member.email} is now an organization ${role}.`, type: 'success' });
         } catch (error) {
-            setMessage({ text: error.message || 'Failed to create project.', type: 'error' });
-        } finally {
-            setWorkspaceLoading(false);
+            setMessage({ text: error.message || 'Failed to update organization role.', type: 'error' });
         }
     };
+
+    const handleRemoveOrganizationMember = async member => {
+        if (!window.confirm(`Remove ${member.email} from this organization and its projects?`)) return;
+        try {
+            await authApi.removeOrganizationMember(organizationId, member.user_id);
+            setOrganizationMembers(current => current.filter(item => item.user_id !== member.user_id));
+            const [availableWorkspaces, availableOrganizations] = await Promise.all([
+                authApi.getWorkspaces(),
+                authApi.getOrganizations(),
+            ]);
+            setWorkspaces(availableWorkspaces);
+            setOrganizations(availableOrganizations);
+            if (!availableOrganizations.some(item => String(item.id) === organizationId)) {
+                setOrganizationId(availableOrganizations.length ? String(availableOrganizations[0].id) : '');
+            }
+            window.dispatchEvent(new Event('truth:workspaces-changed'));
+            setMessage({ text: `${member.email} was removed from the organization.`, type: 'success' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to remove organization member.', type: 'error' });
+        }
+    };
+
+    const handleProjectRoleChange = async (member, role) => {
+        try {
+            await authApi.updateProjectMemberRole(projectId, member.user_id, role);
+            setProjectMembers(current => current.map(item =>
+                item.user_id === member.user_id ? { ...item, role } : item
+            ));
+            setWorkspaces(await authApi.getWorkspaces());
+            window.dispatchEvent(new Event('truth:workspaces-changed'));
+            setMessage({ text: `${member.email} is now a project ${role}.`, type: 'success' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to update project role.', type: 'error' });
+        }
+    };
+
+    const handleAssignProjectMember = async event => {
+        event.preventDefault();
+        try {
+            await authApi.assignProjectMember(projectId, Number(memberToAssign), assignmentRole);
+            setProjectMembers(await authApi.getProjectMembers(projectId));
+            setMemberToAssign('');
+            setWorkspaces(await authApi.getWorkspaces());
+            window.dispatchEvent(new Event('truth:workspaces-changed'));
+            setMessage({ text: 'Organization member assigned to the project.', type: 'success' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to assign the project member.', type: 'error' });
+        }
+    };
+
+    const handleRemoveProjectMember = async member => {
+        if (!window.confirm(`Remove ${member.email} from this project?`)) return;
+        try {
+            await authApi.removeProjectMember(projectId, member.user_id);
+            setProjectMembers(current => current.filter(item => item.user_id !== member.user_id));
+            setWorkspaces(await authApi.getWorkspaces());
+            window.dispatchEvent(new Event('truth:workspaces-changed'));
+            setMessage({ text: `${member.email} was removed from the project.`, type: 'success' });
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to remove project member.', type: 'error' });
+        }
+    };
+
+    const mayGrantOrganizationAdmin = selectedOrganization?.role === 'owner';
+    const isProjectManager = !canManageOrganization && managedProjects.some(item =>
+        String(item.id || item.project_id) === projectId
+    );
 
     return (
         <div className="account-page">
@@ -135,8 +409,10 @@ export default function Account() {
                 <span className="account-page-icon"><Settings size={18} /></span>
                 <div>
                     <p className="account-eyebrow">Workspace settings</p>
-                    <h1>Account</h1>
-                    <p>Manage your sign-in security and organization access.</p>
+                    <h1>{isPlatformAdmin ? 'Platform administration' : 'Account & access'}</h1>
+                    <p>{isPlatformAdmin
+                        ? 'Provision organizations and appoint first owners. Project data access is always assigned separately.'
+                        : 'Manage sign-in security and the organization or project access you have been granted.'}</p>
                 </div>
             </header>
 
@@ -169,90 +445,342 @@ export default function Account() {
                 </form>
             </section>
 
-            {isAdmin && (
+            {isPlatformAdmin && (
+                <section className="account-card">
+                    <div className="account-card-heading">
+                        <div>
+                            <h2>Provision an organization</h2>
+                            <p>Create a tenant and designate its first owner. The platform account does not become an organization member.</p>
+                        </div>
+                        <Building2 size={18} />
+                    </div>
+                    <form onSubmit={handleCreateOrganization} className="account-inline-form">
+                        <label className="account-field">
+                            <span>Organization name</span>
+                            <input required maxLength={200} value={organizationName}
+                                onChange={event => setOrganizationName(event.target.value)} />
+                        </label>
+                        <label className="account-field">
+                            <span>First owner email</span>
+                            <input required type="email" autoComplete="email" value={ownerEmail}
+                                onChange={event => setOwnerEmail(event.target.value)} />
+                        </label>
+                        <button type="submit" className="btn btn-primary" disabled={loadingWorkspace}>
+                            {loadingWorkspace ? 'Creating…' : 'Create organization'}
+                        </button>
+                    </form>
+                    {ownerInviteLink && ownerInviteOrganizationId === organizationId && (
+                        <div className="account-invite-link">
+                            <input aria-label="Owner invitation link" readOnly value={ownerInviteLink} />
+                            <button type="button" className="btn btn-secondary" onClick={() => handleCopyInvite(ownerInviteLink)}>
+                                <Copy size={14} /> {inviteCopied ? 'Copied' : 'Copy owner link'}
+                            </button>
+                            <button type="button" className="btn btn-secondary"
+                                onClick={() => handleRevokeInvitation(ownerInviteId)}>
+                                Revoke
+                            </button>
+                        </div>
+                    )}
+                    {platformOwnerInvitations.length > 0 && (
+                        <div className="account-pending-invitations">
+                            <h3>Pending first-owner invitations</h3>
+                            {platformOwnerInvitations.map(invitation => (
+                                <div className="account-invitation-row" key={invitation.id}>
+                                    <div>
+                                        <strong>{invitation.email}</strong>
+                                        <span>{invitation.organization_name}</span>
+                                    </div>
+                                    <input aria-label={`Owner invitation link for ${invitation.email}`}
+                                        readOnly value={invitation.link} />
+                                    <button type="button" className="btn btn-secondary"
+                                        onClick={() => handleCopyInvite(invitation.link)}>
+                                        <Copy size={14} /> Copy
+                                    </button>
+                                    <button type="button" className="account-icon-button"
+                                        aria-label={`Revoke owner invitation for ${invitation.email}`}
+                                        onClick={() => handleRevokeInvitation(invitation.id)}>
+                                        <Trash2 size={15} />
+                                    </button>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </section>
+            )}
+
+            {organizations.length > 0 && (canManageOrganization || isProjectManager) && (
                 <>
                     <section className="account-card">
                         <div className="account-card-heading">
                             <div>
-                                <h2>Organizations and projects</h2>
-                                <p>Projects separate investigation work and member access.</p>
+                                <h2>Organization and project access</h2>
+                                <p>Organization membership manages the team. Investigation data remains restricted to assigned projects.</p>
                             </div>
-                            <Building2 size={18} />
-                        </div>
-                        <form onSubmit={handleCreateOrganization} className="account-inline-form">
-                            <label className="account-field">
-                                <span>New organization</span>
-                                <input required maxLength={200} value={organizationName}
-                                    onChange={event => setOrganizationName(event.target.value)}
-                                    placeholder="Organization name" />
-                            </label>
-                            <button type="submit" className="btn btn-secondary" disabled={workspaceLoading}>
-                                Create organization
-                            </button>
-                        </form>
-                        <form onSubmit={handleCreateProject} className="account-inline-form">
-                            <label className="account-field">
-                                <span>Organization</span>
-                                <select required value={organizationId} onChange={event => setOrganizationId(event.target.value)}>
-                                    <option value="">Select an organization</option>
-                                    {organizations.map(organization => (
-                                        <option key={organization.id} value={String(organization.id)}>{organization.name}</option>
-                                    ))}
-                                </select>
-                            </label>
-                            <label className="account-field">
-                                <span>New project</span>
-                                <input required maxLength={200} value={projectName}
-                                    onChange={event => setProjectName(event.target.value)}
-                                    placeholder="Project name" />
-                            </label>
-                            <button type="submit" className="btn btn-primary" disabled={workspaceLoading || !organizationId}>
-                                Create project
-                            </button>
-                        </form>
-                    </section>
-
-                    <section className="account-card">
-                        <div className="account-card-heading">
-                            <div>
-                                <h2>Invite a project member</h2>
-                                <p>Invitations grant access to one project and expire after seven days.</p>
-                            </div>
-                            <LinkIcon size={18} />
+                            <Users size={18} />
                         </div>
                         <div className="account-inline-form">
                             <label className="account-field">
-                                <span>Project</span>
-                                <select value={inviteProjectId} onChange={event => setInviteProjectId(event.target.value)}>
-                                    <option value="">Select a project</option>
-                                    {workspaces.map(project => (
-                                        <option key={project.project_id} value={String(project.project_id)}>
-                                            {project.organization_name} / {project.project_name}
+                                <span>Organization</span>
+                                <select value={organizationId} onChange={event => setOrganizationId(event.target.value)}>
+                                    {organizations.map(item => (
+                                        <option key={item.id} value={String(item.id)}>
+                                            {item.name}{item.role ? ` · ${roleLabel(item.role)}` : ''}
                                         </option>
                                     ))}
                                 </select>
                             </label>
-                            <label className="account-field role-field">
-                                <span>Access</span>
-                                <select value={inviteRole} onChange={event => setInviteRole(event.target.value)}>
-                                    <option value="analyst">Analyst</option>
-                                    <option value="viewer">Viewer</option>
-                                </select>
-                            </label>
-                            <button onClick={handleGenerateInvite} className="btn btn-primary"
-                                disabled={inviteLoading || !inviteProjectId}>
-                                {inviteLoading ? 'Creating link…' : 'Create invite link'}
-                            </button>
+                            {canManageOrganization && (
+                                <form onSubmit={handleCreateProject} className="account-inline-form account-nested-form">
+                                    <label className="account-field">
+                                        <span>New project</span>
+                                        <input required maxLength={200} value={projectName}
+                                            onChange={event => setProjectName(event.target.value)} />
+                                    </label>
+                                    <button type="submit" className="btn btn-secondary" disabled={loadingWorkspace}>
+                                        Create project
+                                    </button>
+                                </form>
+                            )}
                         </div>
-                        {inviteLink && (
-                            <div className="account-invite-link">
-                                <input aria-label="Invitation link" readOnly value={inviteLink} />
-                                <button type="button" className="btn btn-secondary" onClick={handleCopyInvite}>
-                                    <Copy size={14} /> {inviteCopied ? 'Copied' : 'Copy link'}
-                                </button>
-                            </div>
-                        )}
                     </section>
+
+                    {(canManageOrganization || isProjectManager) && (
+                        <>
+                            <section className="account-card">
+                                <div className="account-card-heading">
+                                    <div>
+                                        <h2>Invite a colleague</h2>
+                                        <p>Links are email-bound, single-use, and expire after seven days. Share them only with the invited person.</p>
+                                    </div>
+                                    <LinkIcon size={18} />
+                                </div>
+                                <form onSubmit={handleGenerateInvite} className="account-inline-form">
+                                    <label className="account-field">
+                                        <span>Work email</span>
+                                        <input required type="email" autoComplete="email" value={inviteEmail}
+                                            onChange={event => setInviteEmail(event.target.value)} />
+                                    </label>
+                                    {canManageOrganization && (
+                                        <label className="account-field role-field">
+                                            <span>Organization role</span>
+                                            <select value={inviteOrganizationRole}
+                                                onChange={event => setInviteOrganizationRole(event.target.value)}>
+                                                <option value="member">Member</option>
+                                                {mayGrantOrganizationAdmin && <option value="admin">Organization admin</option>}
+                                            </select>
+                                        </label>
+                                    )}
+                                    <label className="account-field">
+                                        <span>{canManageOrganization ? 'Project (optional)' : 'Project'}</span>
+                                        <select value={inviteProjectId} onChange={event => setInviteProjectId(event.target.value)}>
+                                            {canManageOrganization && <option value="">Organization only</option>}
+                                            {managedProjects.map(item => (
+                                                <option key={item.id || item.project_id} value={String(item.id || item.project_id)}>
+                                                    {item.name || item.project_name}
+                                                </option>
+                                            ))}
+                                        </select>
+                                    </label>
+                                    {inviteProjectId && (
+                                        <label className="account-field role-field">
+                                            <span>Project role</span>
+                                            <select value={inviteProjectRole}
+                                                onChange={event => setInviteProjectRole(event.target.value)}>
+                                                {canManageOrganization && <option value="manager">Project manager</option>}
+                                                <option value="analyst">Analyst</option>
+                                                <option value="viewer">Viewer</option>
+                                            </select>
+                                        </label>
+                                    )}
+                                    <button type="submit" className="btn btn-primary"
+                                        disabled={inviteLoading || !organizationId || (!canManageOrganization && !inviteProjectId)}>
+                                        {inviteLoading ? 'Creating link…' : 'Create invitation'}
+                                    </button>
+                                </form>
+                                {inviteLink && (
+                                    <div className="account-invite-link">
+                                        <input aria-label="Invitation link" readOnly value={inviteLink} />
+                                        <button type="button" className="btn btn-secondary" onClick={() => handleCopyInvite(inviteLink)}>
+                                            <Copy size={14} /> {inviteCopied ? 'Copied' : 'Copy link'}
+                                        </button>
+                                        <button type="button" className="btn btn-secondary"
+                                            onClick={() => handleRevokeInvitation(inviteId)}>
+                                            Revoke
+                                        </button>
+                                    </div>
+                                )}
+                                <div className="account-pending-invitations">
+                                    <h3>Pending invitations</h3>
+                                    {pendingInvitations.map(invitation => (
+                                        <div className="account-invitation-row" key={invitation.id}>
+                                            <div>
+                                                <strong>{invitation.email}</strong>
+                                                <span>
+                                                    {roleLabel(invitation.organization_role)}
+                                                    {invitation.project_name
+                                                        ? ` · ${invitation.project_name}: ${roleLabel(invitation.project_role)}`
+                                                        : ''}
+                                                </span>
+                                            </div>
+                                            <input aria-label={`Invitation link for ${invitation.email}`}
+                                                readOnly value={invitation.link} />
+                                            <button type="button" className="btn btn-secondary"
+                                                onClick={() => handleCopyInvite(invitation.link)}>
+                                                <Copy size={14} /> Copy
+                                            </button>
+                                            <button type="button" className="account-icon-button"
+                                                aria-label={`Revoke invitation for ${invitation.email}`}
+                                                onClick={() => handleRevokeInvitation(invitation.id)}>
+                                                <Trash2 size={15} />
+                                            </button>
+                                        </div>
+                                    ))}
+                                    {pendingInvitations.length === 0 && (
+                                        <p className="account-empty-state">No pending invitations.</p>
+                                    )}
+                                </div>
+                            </section>
+
+                            {canManageOrganization && (
+                                <section className="account-card">
+                                    <div className="account-card-heading">
+                                        <div>
+                                            <h2>Organization members</h2>
+                                            <p>Org roles manage people and projects; they do not grant investigation access.</p>
+                                        </div>
+                                        <Users size={18} />
+                                    </div>
+                                    <div className="account-member-list">
+                                        {organizationMembers.map(member => (
+                                            <div className="account-member-row" key={member.user_id}>
+                                                <span>{member.email}</span>
+                                                <span className="account-role-label">{roleLabel(member.role)}</span>
+                                                {selectedOrganization?.role === 'owner' && (
+                                                    <select aria-label={`Organization role for ${member.email}`}
+                                                        value={member.role}
+                                                        onChange={event => handleOrganizationRoleChange(member, event.target.value)}>
+                                                        <option value="owner">Owner</option>
+                                                        <option value="admin">Organization admin</option>
+                                                        <option value="member">Member</option>
+                                                    </select>
+                                                )}
+                                                {(selectedOrganization?.role === 'owner' || member.role === 'member') && (
+                                                    <button type="button" className="account-icon-button"
+                                                        aria-label={`Remove ${member.email} from organization`}
+                                                        onClick={() => handleRemoveOrganizationMember(member)}>
+                                                        <Trash2 size={15} />
+                                                    </button>
+                                                )}
+                                            </div>
+                                        ))}
+                                        {organizationMembers.length === 0 && (
+                                            <p className="account-empty-state">No organization members yet.</p>
+                                        )}
+                                    </div>
+                                    <div className="account-pending-invitations">
+                                        <h3>Pending invitations</h3>
+                                        {pendingInvitations.map(invitation => (
+                                            <div className="account-member-row" key={invitation.id}>
+                                                <span>{invitation.email}</span>
+                                                <span className="account-role-label">
+                                                    {roleLabel(invitation.organization_role)}
+                                                    {invitation.project_name
+                                                        ? ` · ${invitation.project_name}: ${roleLabel(invitation.project_role)}`
+                                                        : ''}
+                                                </span>
+                                                <button type="button" className="account-icon-button"
+                                                    aria-label={`Revoke invitation for ${invitation.email}`}
+                                                    onClick={() => handleRevokeInvitation(invitation.id)}>
+                                                    <Trash2 size={15} />
+                                                </button>
+                                            </div>
+                                        ))}
+                                        {pendingInvitations.length === 0 && (
+                                            <p className="account-empty-state">No pending invitations.</p>
+                                        )}
+                                    </div>
+                                </section>
+                            )}
+
+                            <section className="account-card">
+                                <div className="account-card-heading">
+                                    <div>
+                                        <h2>Project members</h2>
+                                        <p>Project roles determine who can investigate or view case data.</p>
+                                    </div>
+                                    <Users size={18} />
+                                </div>
+                                <label className="account-field account-project-select">
+                                    <span>Project</span>
+                                    <select value={projectId} onChange={event => setProjectId(event.target.value)}>
+                                        <option value="">Select a project</option>
+                                        {managedProjects.map(item => (
+                                            <option key={item.id || item.project_id} value={String(item.id || item.project_id)}>
+                                                {item.name || item.project_name}
+                                            </option>
+                                        ))}
+                                    </select>
+                                </label>
+                                {canManageOrganization && projectId && (
+                                    <form onSubmit={handleAssignProjectMember} className="account-inline-form">
+                                        <label className="account-field">
+                                            <span>Organization member</span>
+                                            <select required value={memberToAssign}
+                                                onChange={event => setMemberToAssign(event.target.value)}>
+                                                <option value="">Select a person</option>
+                                                {organizationMembers
+                                                    .filter(member => !projectMembers.some(
+                                                        current => current.user_id === member.user_id
+                                                    ))
+                                                    .map(member => (
+                                                        <option key={member.user_id} value={String(member.user_id)}>
+                                                            {member.email} · {roleLabel(member.role)}
+                                                        </option>
+                                                    ))}
+                                            </select>
+                                        </label>
+                                        <label className="account-field role-field">
+                                            <span>Project role</span>
+                                            <select value={assignmentRole}
+                                                onChange={event => setAssignmentRole(event.target.value)}>
+                                                <option value="manager">Project manager</option>
+                                                <option value="analyst">Analyst</option>
+                                                <option value="viewer">Viewer</option>
+                                            </select>
+                                        </label>
+                                        <button type="submit" className="btn btn-secondary" disabled={!memberToAssign}>
+                                            Assign access
+                                        </button>
+                                    </form>
+                                )}
+                                <div className="account-member-list">
+                                    {projectMembers.map(member => (
+                                        <div className="account-member-row" key={member.user_id}>
+                                            <span>{member.email}</span>
+                                            {canManageOrganization ? (
+                                                <select aria-label={`Project role for ${member.email}`} value={member.role}
+                                                    onChange={event => handleProjectRoleChange(member, event.target.value)}>
+                                                    <option value="manager">Project manager</option>
+                                                    <option value="analyst">Analyst</option>
+                                                    <option value="viewer">Viewer</option>
+                                                </select>
+                                            ) : (
+                                                <span className="account-role-label">{roleLabel(member.role)}</span>
+                                            )}
+                                            <button type="button" className="account-icon-button"
+                                                aria-label={`Remove ${member.email} from project`}
+                                                onClick={() => handleRemoveProjectMember(member)}>
+                                                <Trash2 size={15} />
+                                            </button>
+                                        </div>
+                                    ))}
+                                    {projectId && projectMembers.length === 0 && (
+                                        <p className="account-empty-state">No project members yet.</p>
+                                    )}
+                                </div>
+                            </section>
+                        </>
+                    )}
                 </>
             )}
         </div>

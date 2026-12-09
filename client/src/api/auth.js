@@ -32,11 +32,22 @@ export const authApi = {
         return data;
     },
 
-    generateInvite: async (projectId, projectRole = 'analyst') => {
+    acceptInvite: async (token) => {
+        const r = await fetch(`${apiBase}/auth/accept-invite`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify({ token }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Invitation acceptance failed');
+        return data;
+    },
+
+    generateInvite: async (invitation) => {
         const r = await fetch(`${apiBase}/auth/invite`, {
             ...getFetchOptions(),
             method: 'POST',
-            body: JSON.stringify({ project_id: projectId, project_role: projectRole }),
+            body: JSON.stringify(invitation),
         });
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'Generate invite failed');
@@ -90,11 +101,116 @@ export const authApi = {
         return data.organizations;
     },
 
-    createOrganization: async (name) => {
+    getPlatformOwnerInvitations: async () => {
+        const r = await fetch(`${apiBase}/auth/platform/owner-invitations`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Owner invitation fetch failed');
+        return data.invitations;
+    },
+
+    getOrganizationMembers: async (organizationId) => {
+        const r = await fetch(`${apiBase}/auth/organizations/${encodeURIComponent(organizationId)}/members`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization member fetch failed');
+        return data.members;
+    },
+
+    getOrganizationProjects: async (organizationId) => {
+        const r = await fetch(`${apiBase}/auth/organizations/${encodeURIComponent(organizationId)}/projects`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization project fetch failed');
+        return data.projects;
+    },
+
+    getOrganizationInvitations: async (organizationId) => {
+        const r = await fetch(`${apiBase}/auth/organizations/${encodeURIComponent(organizationId)}/invitations`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization invitation fetch failed');
+        return data.invitations;
+    },
+
+    revokeInvitation: async (invitationId) => {
+        const r = await fetch(`${apiBase}/auth/invitations/${encodeURIComponent(invitationId)}`, {
+            ...getFetchOptions(),
+            method: 'DELETE',
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Invitation revocation failed');
+        return data;
+    },
+
+    getProjectMembers: async (projectId) => {
+        const r = await fetch(`${apiBase}/auth/projects/${encodeURIComponent(projectId)}/members`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Project member fetch failed');
+        return data.members;
+    },
+
+    getProjectInvitations: async (projectId) => {
+        const r = await fetch(`${apiBase}/auth/projects/${encodeURIComponent(projectId)}/invitations`, getFetchOptions());
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Project invitation fetch failed');
+        return data.invitations;
+    },
+
+    assignProjectMember: async (projectId, userId, role) => {
+        const r = await fetch(`${apiBase}/auth/projects/${encodeURIComponent(projectId)}/members`, {
+            ...getFetchOptions(),
+            method: 'POST',
+            body: JSON.stringify({ user_id: userId, role }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Project member assignment failed');
+        return data;
+    },
+
+    updateOrganizationMemberRole: async (organizationId, userId, role) => {
+        const r = await fetch(`${apiBase}/auth/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(userId)}`, {
+            ...getFetchOptions(),
+            method: 'PATCH',
+            body: JSON.stringify({ role }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization role update failed');
+        return data;
+    },
+
+    removeOrganizationMember: async (organizationId, userId) => {
+        const r = await fetch(`${apiBase}/auth/organizations/${encodeURIComponent(organizationId)}/members/${encodeURIComponent(userId)}`, {
+            ...getFetchOptions(),
+            method: 'DELETE',
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization member removal failed');
+        return data;
+    },
+
+    updateProjectMemberRole: async (projectId, userId, role) => {
+        const r = await fetch(`${apiBase}/auth/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`, {
+            ...getFetchOptions(),
+            method: 'PATCH',
+            body: JSON.stringify({ role }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Project role update failed');
+        return data;
+    },
+
+    removeProjectMember: async (projectId, userId) => {
+        const r = await fetch(`${apiBase}/auth/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`, {
+            ...getFetchOptions(),
+            method: 'DELETE',
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Project member removal failed');
+        return data;
+    },
+
+    createOrganization: async (name, ownerEmail) => {
         const r = await fetch(`${apiBase}/auth/organizations`, {
             ...getFetchOptions(),
             method: 'POST',
-            body: JSON.stringify({ name }),
+            body: JSON.stringify({ name, owner_email: ownerEmail }),
         });
         const data = await r.json();
         if (!r.ok) throw new Error(data.error || 'Organization creation failed');

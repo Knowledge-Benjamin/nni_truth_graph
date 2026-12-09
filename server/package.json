@@ -108,7 +108,8 @@
   },
   "scripts": {
     "start": "node index.js",
-    "dev": "node --watch index.js"
+    "dev": "node --watch index.js",
+    "bootstrap:platform-admin": "node scripts/bootstrap-platform-admin.js"
   },
   "keywords": [],
   "author": "",

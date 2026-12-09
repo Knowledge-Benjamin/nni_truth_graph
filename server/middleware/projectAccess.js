@@ -21,39 +21,14 @@ function requireProjectAccess({ requireProject = false, write = false } = {}) {
         }
 
         try {
-            if (req.user.role === 'admin') {
-                let project = null;
-                if (requested.id !== null) {
-                    const result = await req.app.locals.pgPool.query(
-                        'SELECT id, organization_id FROM projects WHERE id = $1',
-                        [requested.id]
-                    );
-                    project = result.rows[0] || null;
-                    if (!project) return res.status(404).json({ error: 'Project not found' });
-                }
-                req.projectContext = {
-                    projectId: project ? Number(project.id) : null,
-                    organizationId: project ? Number(project.organization_id) : null,
-                    role: 'admin',
-                    systemAdmin: true,
-                };
-                if (requireProject && !project) {
-                    return res.status(400).json({ error: 'Select a project using X-Project-Id' });
-                }
-                return next();
-            }
-
             const result = await req.app.locals.pgPool.query(
                 `SELECT p.id AS project_id, p.organization_id,
-                        COALESCE(om.role, pm.role) AS project_role
+                        pm.role AS project_role
                  FROM projects p
-                 LEFT JOIN organization_memberships om
-                   ON om.organization_id = p.organization_id
-                  AND om.user_id = $1
                  LEFT JOIN project_memberships pm
                    ON pm.project_id = p.id
                   AND pm.user_id = $1
-                 WHERE (om.role IN ('owner', 'admin') OR pm.user_id IS NOT NULL)
+                 WHERE pm.user_id IS NOT NULL
                    AND ($2::integer IS NULL OR p.id = $2)
                  ORDER BY p.id
                  LIMIT 2`,
@@ -76,7 +51,7 @@ function requireProjectAccess({ requireProject = false, write = false } = {}) {
                 projectId: Number(project.project_id),
                 organizationId: Number(project.organization_id),
                 role: project.project_role,
-                systemAdmin: false,
+                systemAdmin: req.user.role === 'admin',
             };
             if (requireProject && !req.projectContext.projectId) {
                 return res.status(403).json({ error: 'Project access required' });

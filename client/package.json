@@ -37,7 +37,6 @@
     "escalade": "^3.2.0",
     "eventemitter3": "^4.0.7",
     "fast-equals": "^5.4.0",
-    "framer-motion": "^11.18.2",
     "gensync": "^1.0.0-beta.2",
     "internmap": "^2.0.3",
     "js-cookie": "^3.0.5",

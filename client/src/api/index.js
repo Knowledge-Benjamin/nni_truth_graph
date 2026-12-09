@@ -288,7 +288,10 @@ export const api = {
 
     listInvestigations: async () => {
         const r = await fetch(`${apiBase}/investigations`, getFetchOptions());
-        if (!r.ok) throw new Error('Failed to list investigations');
+        if (!r.ok) {
+            const error = await r.json().catch(() => ({}));
+            throw new Error(`${error.error || 'Failed to list investigations'} (HTTP ${r.status})`);
+        }
         return r.json();
     },
 

@@ -3,12 +3,16 @@ const assert = require('node:assert/strict');
 const { requireProjectAccess } = require('../middleware/projectAccess');
 
 function request({ role = 'user', projectId, rows = [] } = {}) {
+    let sql = '';
     const req = {
         user: { id: 7, role },
         get: name => name.toLowerCase() === 'x-project-id' ? projectId : undefined,
         query: {},
         body: {},
-        app: { locals: { pgPool: { query: async () => ({ rows }) } } },
+        app: { locals: { pgPool: { query: async query => {
+            sql = query;
+            return { rows };
+        } } } },
     };
     const res = {
         statusCode: 200,
@@ -22,16 +26,16 @@ function request({ role = 'user', projectId, rows = [] } = {}) {
             return this;
         },
     };
-    return { req, res };
+    return { req, res, getSql: () => sql };
 }
 
 async function authorize(options, input) {
-    const { req, res } = request(input);
+    const { req, res, getSql } = request(input);
     let nextCalled = false;
     await requireProjectAccess(options)(req, res, () => {
         nextCalled = true;
     });
-    return { req, res, nextCalled };
+    return { req, res, nextCalled, sql: getSql() };
 }
 
 test('requires explicit project selection when a user belongs to multiple projects', async () => {
@@ -63,10 +67,14 @@ test('blocks writes by project viewers', async () => {
     assert.equal(result.nextCalled, false);
 });
 
-test('requires a selected project for system administrators on scoped routes', async () => {
-    const result = await authorize({ requireProject: true }, { role: 'admin' });
+test('system administrators still need explicit project membership', async () => {
+    const result = await authorize({ requireProject: true }, {
+        role: 'admin',
+        projectId: '21',
+        rows: [],
+    });
 
-    assert.equal(result.res.statusCode, 400);
+    assert.equal(result.res.statusCode, 403);
     assert.equal(result.nextCalled, false);
 });
 
@@ -83,4 +91,25 @@ test('sets the authorized project context for a member', async () => {
         role: 'analyst',
         systemAdmin: false,
     });
+});
+
+test('organization roles alone do not satisfy project access', async () => {
+    const result = await authorize({ requireProject: true }, {
+        projectId: '21',
+        rows: [],
+    });
+
+    assert.equal(result.res.statusCode, 403);
+    assert.equal(result.nextCalled, false);
+    assert.doesNotMatch(result.sql, /organization_memberships/);
+});
+
+test('project managers can write within their assigned project', async () => {
+    const result = await authorize({ requireProject: true, write: true }, {
+        projectId: '21',
+        rows: [{ project_id: 21, organization_id: 3, project_role: 'manager' }],
+    });
+
+    assert.equal(result.nextCalled, true);
+    assert.equal(result.req.projectContext.role, 'manager');
 });

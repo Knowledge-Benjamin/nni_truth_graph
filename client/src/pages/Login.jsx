@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
 import { Network, ShieldCheck } from 'lucide-react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { authApi } from '../api/auth';
 
 export default function Login() {
+    const location = useLocation();
+    const navigate = useNavigate();
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
@@ -14,7 +17,11 @@ export default function Login() {
         setLoading(true);
         try {
             await authApi.login(email, password);
-            window.location.href = '/investigations';
+            const from = location.state?.from;
+            const returnTo = from?.pathname?.startsWith('/') && !from.pathname.startsWith('//')
+                ? `${from.pathname}${from.search || ''}${from.hash || ''}`
+                : '/investigations';
+            navigate(returnTo, { replace: true });
         } catch (err) {
             setError(err.message || 'Sign in failed. Check your details and try again.');
         } finally {

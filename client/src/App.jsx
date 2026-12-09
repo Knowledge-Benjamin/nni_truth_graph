@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
     BriefcaseBusiness, GitCompare, LogOut, Menu, Network,
     Settings, ShieldCheck, UserRound, X,
@@ -33,10 +33,9 @@ function App() {
     const [menuOpen, setMenuOpen] = useState(false);
 
     const activeWorkspace = workspaces.find(project => String(project.project_id) === selectedProject);
-    const canWriteProject = Boolean(selectedProject && (
-        user?.role === 'admin' ||
-        ['analyst', 'owner', 'admin'].includes(activeWorkspace?.role)
-    ));
+    const hasProjectAccess = Boolean(user && activeWorkspace);
+    const canWriteProject = Boolean(hasProjectAccess &&
+        ['manager', 'analyst'].includes(activeWorkspace?.role));
 
     const clearInvestigationSelection = () => {
         window.localStorage.removeItem('selectedInvestigationId');
@@ -190,13 +189,30 @@ function App() {
     }
 
     const navItems = [
-        { id: 'investigations', label: 'Investigations', icon: BriefcaseBusiness, path: '/investigations' },
-        { id: 'graph', label: 'Investigation graph', icon: Network, path: '/graph' },
-        { id: 'review', label: 'Review queue', icon: ShieldCheck, path: '/review' },
-        { id: 'contradictions', label: 'Conflicts', icon: GitCompare, path: '/contradictions' },
+        ...(hasProjectAccess ? [
+            { id: 'investigations', label: 'Investigations', icon: BriefcaseBusiness, path: '/investigations' },
+            { id: 'graph', label: 'Investigation graph', icon: Network, path: '/graph' },
+            { id: 'review', label: 'Review queue', icon: ShieldCheck, path: '/review' },
+            { id: 'contradictions', label: 'Conflicts', icon: GitCompare, path: '/contradictions' },
+        ] : []),
+        ...(user ? [{
+            id: 'account',
+            label: user.role === 'admin' ? 'Platform administration' : 'Account & access',
+            icon: Settings,
+            path: '/account',
+        }] : []),
     ];
 
     const accountLabel = user?.name || user?.email?.split('@')[0] || 'Account';
+
+    const investigationPrompt = (
+        <div className="workspace-gate">
+            <div className="gate-icon"><BriefcaseBusiness size={22} /></div>
+            <h1>Select an investigation</h1>
+            <p>This page is scoped to one investigation. Choose a case to continue.</p>
+            <Link className="btn btn-primary" to="/investigations">Browse investigations</Link>
+        </div>
+    );
 
     return (
         <div className={`app-layout ${menuOpen ? 'menu-open' : ''}`}>
@@ -230,7 +246,7 @@ function App() {
                     {workspaceError && <p className="workspace-error" role="alert">{workspaceError}</p>}
                 </div>
 
-                <div className="sidebar-section-label">Investigation workspace</div>
+                <div className="sidebar-section-label">Navigation</div>
                 <nav className="workspace-nav" aria-label="Primary navigation">
                     {navItems.map(item => (
                         <button
@@ -255,9 +271,6 @@ function App() {
                             <strong>{accountLabel}</strong>
                             <span>{user.email}</span>
                         </div>
-                        <button className="icon-button" aria-label="Open account settings" onClick={() => navigateTo('/account')}>
-                            <Settings size={16} />
-                        </button>
                     </div>
                 )}
             </aside>
@@ -295,14 +308,12 @@ function App() {
                             <h1>No project access</h1>
                             <p>
                                 {user.role === 'admin'
-                                    ? 'Set up an organization and project before starting an investigation.'
-                                    : 'Ask your organization administrator to add you to a project.'}
+                                    ? 'Provision an organization and invite its first owner. They can create projects.'
+                                    : 'Organization membership does not grant case access. If you manage this organization, create or assign a project in account settings. Otherwise, ask your administrator for project access.'}
                             </p>
-                            {user.role === 'admin' && (
-                                <button className="btn btn-primary" onClick={() => navigateTo('/account')}>
-                                    Open account setup
-                                </button>
-                            )}
+                            <button className="btn btn-primary" onClick={() => navigateTo('/account')}>
+                                Open account settings
+                            </button>
                         </div>
                     ) : user && workspaces.length > 1 && !selectedProject ? (
                         <div className="workspace-gate">
@@ -333,44 +344,48 @@ function App() {
                                 <ProtectedRoute>
                                     {window.localStorage.getItem('selectedInvestigationId')
                                         ? <ExplorerPane />
-                                        : <Navigate to="/investigations" replace />}
+                                        : investigationPrompt}
                                 </ProtectedRoute>
                             )} />
                             <Route path="/entity/:slug" element={(
                                 <ProtectedRoute>
                                     {window.localStorage.getItem('selectedInvestigationId')
                                         ? <ExplorerPane />
-                                        : <Navigate to="/investigations" replace />}
+                                        : investigationPrompt}
                                 </ProtectedRoute>
                             )} />
                             <Route path="/claim/:id" element={(
                                 <ProtectedRoute>
                                     {window.localStorage.getItem('selectedInvestigationId')
                                         ? <ExplorerPane />
-                                        : <Navigate to="/investigations" replace />}
+                                        : investigationPrompt}
                                 </ProtectedRoute>
                             )} />
                             <Route path="/review" element={(
                                 <ProtectedRoute>
                                     {selectedInvestigationId
                                         ? <HumanReviewQueue canResolve={canWriteProject} />
-                                        : <Navigate to="/investigations" replace />}
+                                        : investigationPrompt}
                                 </ProtectedRoute>
                             )} />
                             <Route path="/contradictions" element={(
                                 <ProtectedRoute>
                                     {selectedInvestigationId
                                         ? <ContradictionsPanel />
-                                        : <Navigate to="/investigations" replace />}
+                                        : investigationPrompt}
                                 </ProtectedRoute>
                             )} />
                             <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
-                            <Route path="/articles" element={<Navigate to="/investigations" replace />} />
-                            <Route path="/developer" element={<Navigate to="/investigations" replace />} />
-                            <Route path="/docs" element={<Navigate to="/investigations" replace />} />
-                            <Route path="/verify" element={<Navigate to="/investigations" replace />} />
-                            <Route path="/calibration" element={<Navigate to="/investigations" replace />} />
-                            <Route path="*" element={<Navigate to="/investigations" replace />} />
+                            <Route path="*" element={(
+                                <ProtectedRoute>
+                                    <div className="workspace-gate">
+                                        <div className="gate-icon"><Network size={22} /></div>
+                                        <h1>Page not found</h1>
+                                        <p>This address doesn’t match a page in the investigation workspace.</p>
+                                        <Link className="btn btn-primary" to="/investigations">Go to investigations</Link>
+                                    </div>
+                                </ProtectedRoute>
+                            )} />
                         </Routes>
                     )}
                 </main>

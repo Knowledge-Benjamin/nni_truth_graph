@@ -1,31 +1,27 @@
 import React, { useEffect, useState } from 'react';
+import { Navigate, useLocation } from 'react-router-dom';
+import { Network } from 'lucide-react';
 import { authApi } from '../api/auth';
 
-export default function ProtectedRoute({ children, adminOnly = false }) {
-    const [status, setStatus] = useState('loading'); // loading, auth, unauth
+export default function ProtectedRoute({ children }) {
+    const [status, setStatus] = useState('loading');
+    const location = useLocation();
 
     useEffect(() => {
         authApi.getMe()
-            .then(user => setStatus(adminOnly && user.role !== 'admin' ? 'forbidden' : 'auth'))
-            .catch(() => {
-                setStatus('unauth');
-                // Redirect using native location change for simplicity
-                window.location.href = '/login';
-            });
+            .then(() => setStatus('auth'))
+            .catch(() => setStatus('unauth'));
     }, []);
 
     if (status === 'loading') {
         return (
-            <div style={{ padding: '40px', color: 'white', display: 'flex', justifyContent: 'center', height: '100vh', alignItems: 'center' }}>
-                <div className="loader" style={{ border: '4px solid rgba(255,255,255,0.1)', borderLeftColor: '#00f2fe', width: 30, height: 30, borderRadius: '50%', animation: 'spin 1s linear infinite' }}></div>
-                <style>{`@keyframes spin { 100% { transform: rotate(360deg); } }`}</style>
+            <div className="app-loading" role="status" aria-label="Verifying access">
+                <span className="loading-mark"><Network size={20} /></span>
+                <span className="loading-message">Verifying access…</span>
             </div>
         );
     }
 
-    if (status === 'unauth' || status === 'forbidden') {
-        if (status === 'forbidden') window.location.href = '/investigations';
-        return null;
-    }
+    if (status === 'unauth') return <Navigate to="/login" replace state={{ from: location }} />;
     return children;
 }

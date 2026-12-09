@@ -2479,6 +2479,135 @@ input {
     border: 0;
   }
 
+  .account-nested-form {
+    flex: 2;
+  }
+
+  .account-member-list {
+    display: grid;
+    gap: 7px;
+  }
+
+  .account-member-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(130px, auto) minmax(150px, 190px) 34px;
+    align-items: center;
+    gap: 10px;
+    min-height: 42px;
+    padding: 6px 9px;
+    color: #42474f;
+    background: #fafbfc;
+    border: 1px solid #eceef1;
+    border-radius: 8px;
+    font-size: 11px;
+  }
+
+  .account-member-row > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .account-member-row select,
+  .account-project-select select {
+    min-width: 0;
+    min-height: 34px;
+    padding: 6px 8px;
+    color: #30343a;
+    background: #fff;
+    border: 1px solid #dfe2e7;
+    border-radius: 7px;
+    font-size: 11px;
+  }
+
+  .account-role-label {
+    color: #737882;
+  }
+
+  .account-icon-button {
+    display: grid;
+    width: 30px;
+    height: 30px;
+    place-items: center;
+    color: #7d858f;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    cursor: pointer;
+  }
+
+  .account-icon-button:hover {
+    color: #a33a38;
+    background: #fbefee;
+    border-color: #f2dbd9;
+  }
+
+  .account-project-select {
+    max-width: 420px;
+  }
+
+  .account-empty-state {
+    padding: 10px 2px;
+    color: #858992;
+    font-size: 11px;
+  }
+
+  .account-pending-invitations {
+    display: grid;
+    gap: 8px;
+    margin-top: 7px;
+    padding-top: 14px;
+    border-top: 1px solid #eff0f2;
+  }
+
+  .account-pending-invitations h3 {
+    color: #535963;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .account-invitation-row {
+    display: grid;
+    grid-template-columns: minmax(150px, 0.8fr) minmax(180px, 1fr) auto 34px;
+    align-items: center;
+    gap: 9px;
+    padding: 8px;
+    background: #fafbfc;
+    border: 1px solid #eceef1;
+    border-radius: 8px;
+  }
+
+  .account-invitation-row > div {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .account-invitation-row strong,
+  .account-invitation-row span {
+    overflow: hidden;
+    color: #535963;
+    font-size: 10px;
+    font-weight: 500;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .account-invitation-row input {
+    min-width: 0;
+    height: 32px;
+    padding: 6px 8px;
+    color: #737882;
+    background: #fff;
+    border: 1px solid #e1e4e9;
+    border-radius: 6px;
+    font-size: 10px;
+  }
+
+  .account-invitation-row .btn {
+    min-height: 32px;
+    padding: 6px 9px;
+  }
+
   .account-message {
     padding: 11px 12px;
     border-radius: 8px;
@@ -2681,6 +2810,43 @@ input {
 
     .account-inline-form > .btn {
       align-self: flex-start;
+    }
+
+    .account-nested-form {
+      width: 100%;
+    }
+
+    .account-member-row {
+      grid-template-columns: minmax(0, 1fr) 30px;
+    }
+
+    .account-member-row > span:first-child {
+      grid-column: 1;
+    }
+
+    .account-member-row > span:not(:first-child),
+    .account-member-row select {
+      grid-column: 1;
+    }
+
+    .account-member-row .account-icon-button {
+      grid-column: 2;
+      grid-row: 1 / span 3;
+    }
+
+    .account-invitation-row {
+      grid-template-columns: minmax(0, 1fr) 30px;
+    }
+
+    .account-invitation-row > div,
+    .account-invitation-row input,
+    .account-invitation-row .btn {
+      grid-column: 1;
+    }
+
+    .account-invitation-row .account-icon-button {
+      grid-column: 2;
+      grid-row: 1 / span 3;
     }
 
     .account-invite-link {
