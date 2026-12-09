@@ -36,23 +36,9 @@ def classification_worker(worker_id):
     Routes to PENDING_EXTRACTION.
     """
     try:
-        # ── Two-phase queue: investigation items first, background second ──
-        # Phase 2 (background items) is skipped when an investigation is active
-        # so downstream investigation content is not starved by background work.
         phases = [
-            (100, "AND ru.metadata->>'investigation_id' IS NOT NULL"),
+            (100, "AND ru.investigation_id IN (SELECT id FROM investigations WHERE status = 'ACTIVE')"),
         ]
-        with psycopg2.connect(DATABASE_URL) as _inv_check:
-            with _inv_check.cursor() as _inv_cur:
-                _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                active_inv_row = _inv_cur.fetchone()
-        if active_inv_row is None:
-            raise RuntimeError("Active investigation count query returned no row")
-        _active_inv = active_inv_row[0]
-            
-        if _active_inv == 0:
-            phases.append((50, "AND ru.metadata->>'investigation_id' IS NULL"))
-            
         for __phase, (__limit, __filter_clause) in enumerate(phases):
             items_processed = 0
 
@@ -156,27 +142,31 @@ def process_classification_queue():
         # Backlog of older articles scraped as 'PENDING_EXTRACTION' before we added Stage 3
         # We will convert all PENDING_EXTRACTION that lack a vector to PENDING_CLASSIFICATION
         cursor.execute("""
-            UPDATE raw_articles 
+            UPDATE raw_articles ra
             SET status = 'PENDING_CLASSIFICATION'
-            WHERE status = 'PENDING_EXTRACTION' 
-              AND id NOT IN (SELECT article_id FROM article_categories);
+            FROM raw_urls ru, investigations i
+            WHERE ru.id = ra.url_id
+              AND i.id = ru.investigation_id
+              AND i.status = 'ACTIVE'
+              AND ra.status = 'PENDING_EXTRACTION'
+              AND ra.id NOT IN (SELECT article_id FROM article_categories);
+        """)
+        cursor.execute("""
+            UPDATE raw_articles ra
+            SET status = 'PENDING_CLASSIFICATION'
+            FROM raw_urls ru
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ru.id = ra.url_id
+              AND i.status = 'ACTIVE'
+              AND ra.status = 'PROCESSING_CLASSIFICATION'
         """)
         
-        cursor.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv_row = cursor.fetchone()
-        if active_inv_row is None:
-            raise RuntimeError("Active investigation count query returned no row")
-        active_inv = active_inv_row[0]
-
-        if active_inv > 0:
-            cursor.execute("""
-                SELECT COUNT(*) FROM raw_articles ra 
-                JOIN raw_urls ru ON ra.url_id = ru.id
-                WHERE ra.status = 'PENDING_CLASSIFICATION' 
-                  AND ru.metadata->>'investigation_id' IS NOT NULL;
-            """)
-        else:
-            cursor.execute("SELECT COUNT(*) FROM raw_articles WHERE status = 'PENDING_CLASSIFICATION';")
+        cursor.execute("""
+            SELECT COUNT(*) FROM raw_articles ra
+            JOIN raw_urls ru ON ra.url_id = ru.id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ra.status = 'PENDING_CLASSIFICATION' AND i.status = 'ACTIVE'
+        """)
             
         count_row = cursor.fetchone()
         pending_count = count_row[0] if count_row else 0

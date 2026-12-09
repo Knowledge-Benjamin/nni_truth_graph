@@ -244,27 +244,8 @@ def scraper_worker(worker_id):
             # Phase 2 (background URLs) is skipped when an investigation is active
             # so downstream investigation content is not starved by background work.
             phases = [
-                (100, "AND (metadata->>'investigation_id' IS NOT NULL OR project_id IS NOT NULL)"),
+                (100, "AND investigation_id IN (SELECT id FROM investigations WHERE status = 'ACTIVE')"),
             ]
-            _active_inv: int | None = None
-            try:
-                with psycopg2.connect(DATABASE_URL) as _inv_check:
-                    with _inv_check.cursor() as _inv_cur:
-                        _inv_cur.execute(
-                            "SELECT COUNT(*) FROM investigations "
-                            "WHERE status = 'ACTIVE' AND project_id IS NOT NULL"
-                        )
-                        active_inv_row = _inv_cur.fetchone()
-                        if active_inv_row is None:
-                            raise RuntimeError("Active investigation count query returned no row.")
-                        _active_inv = active_inv_row[0]
-            except Exception as e:
-                print(f"  [W-{worker_id} WARNING] Could not determine active investigations; skipping background URLs: {e}")
-            if _active_inv == 0:
-                phases.append((50, "AND metadata->>'investigation_id' IS NULL AND project_id IS NULL"))
-            else:
-                print(f"  [W-{worker_id}] Active or unknown investigation state — skipping background URL phase.")
-
             # We need actual transactions for locking
             for __phase, (__limit, __filter_clause) in enumerate(phases):
                 items_processed = 0
@@ -274,7 +255,7 @@ def scraper_worker(worker_id):
                             # Fetch exactly 1 URL, locking it — includes retryable FAILEDs
                             cursor.execute(f"""
                                 SELECT id, url, metadata, COALESCE((metadata->>'retry_count')::int, 0),
-                                       organization_id, project_id
+                                       organization_id, project_id, investigation_id
                                 FROM raw_urls
                                 WHERE status IN ('PENDING_SCRAPE')
                                 {__filter_clause}
@@ -288,7 +269,15 @@ def scraper_worker(worker_id):
                                 conn.rollback()
                                 break # Queue is empty, exit thread naturally
                             
-                            url_id, url, initial_metadata, retry_count, organization_id, project_id = row
+                            (
+                                url_id,
+                                url,
+                                initial_metadata,
+                                retry_count,
+                                organization_id,
+                                project_id,
+                                investigation_id,
+                            ) = row
 
                             # Skip video-platform URLs — Stage 2A handles these via yt-dlp
                             url_domain = urlparse(url).netloc.lstrip("www.")
@@ -401,15 +390,22 @@ def scraper_worker(worker_id):
                                     
                                     if target_source_id is not None:
                                         try:
+                                            child_metadata = {
+                                                "origin": "recursive_crawler",
+                                                "source_article": url,
+                                            }
+                                            if investigation_id is not None:
+                                                child_metadata["investigation_id"] = investigation_id
                                             cursor.execute("""
                                                 INSERT INTO raw_urls
-                                                    (source_id, url, metadata, status, organization_id, project_id)
-                                                VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                                                    (source_id, url, metadata, status, organization_id, project_id, investigation_id)
+                                                VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s, %s)
                                                 ON CONFLICT DO NOTHING
                                             """, (
                                                 target_source_id, d_url,
-                                                Json({"origin": "recursive_crawler", "source_article": url}),
+                                                Json(child_metadata),
                                                 organization_id, project_id,
+                                                investigation_id,
                                             ))
                                             queued_links += cursor.rowcount
                                         except Exception as e:
@@ -469,20 +465,11 @@ def process_scraping_queue():
         conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cursor = conn.cursor()
-        # Check if we have an active investigation lock
-        cursor.execute(
-            "SELECT COUNT(*) FROM investigations "
-            "WHERE status = 'ACTIVE' AND project_id IS NOT NULL"
-        )
-        active_inv_row = cursor.fetchone()
-        if active_inv_row is None:
-            raise RuntimeError("Active investigation count query returned no row.")
-        active_inv = active_inv_row[0]
-
-        if active_inv > 0:
-            cursor.execute("SELECT COUNT(*) FROM raw_urls WHERE status = 'PENDING_SCRAPE' AND metadata->>'investigation_id' IS NOT NULL;")
-        else:
-            cursor.execute("SELECT COUNT(*) FROM raw_urls WHERE status = 'PENDING_SCRAPE';")
+        cursor.execute("""
+            SELECT COUNT(*) FROM raw_urls ru
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ru.status = 'PENDING_SCRAPE' AND i.status = 'ACTIVE'
+        """)
             
         count_row = cursor.fetchone()
         pending_count = count_row[0] if count_row else 0

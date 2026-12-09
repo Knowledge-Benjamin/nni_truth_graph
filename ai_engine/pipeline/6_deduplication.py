@@ -247,26 +247,9 @@ Reply with exactly one word: RICHER or SAME_DETAIL."""
 
 def dedup_worker(worker_id: int):
     try:
-        # ── Two-phase queue: investigation items first, background second ──
-        # Phase 2 (background items) is skipped when an investigation is active
-        # so downstream investigation content is not starved by background work.
         phases = [
-            (100, "AND ru.metadata->>'investigation_id' IS NOT NULL"),
+            (100, "AND ru.investigation_id IN (SELECT id FROM investigations WHERE status = 'ACTIVE')"),
         ]
-        try:
-            with psycopg2.connect(DATABASE_URL) as _inv_check:
-                with _inv_check.cursor() as _inv_cur:
-                    _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    active_inv_row = _inv_cur.fetchone()
-                    if active_inv_row is None:
-                        raise RuntimeError("Active-investigation count query returned no row")
-                    _active_inv = active_inv_row[0]
-        except Exception:
-            _active_inv = 0
-            
-        if _active_inv == 0:
-            phases.append((50, "AND ru.metadata->>'investigation_id' IS NULL"))
-            
         for __phase, (__limit, __filter_clause) in enumerate(phases):
             items_processed = 0
 
@@ -460,25 +443,26 @@ def process_dedup_queue():
         conn.autocommit = True
         cur = conn.cursor()
 
-        cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_inv_row = cur.fetchone()
-        if active_inv_row is None:
-            raise RuntimeError("Active-investigation count query returned no row")
-        active_inv = active_inv_row[0]
-
-        if active_inv > 0:
-            cur.execute("""
-                SELECT COUNT(*) FROM extracted_claims ec
-                JOIN raw_articles ra ON ec.article_id = ra.id
-                JOIN raw_urls ru ON ra.url_id = ru.id
-                WHERE ec.pipeline_stage = 'STAGE_6_DEDUP' AND ec.status = 'PROCESSING'
-                  AND ru.metadata->>'investigation_id' IS NOT NULL;
-            """)
-        else:
-            cur.execute("""
-                SELECT COUNT(*) FROM extracted_claims
-                WHERE pipeline_stage = 'STAGE_6_DEDUP' AND status = 'PROCESSING';
-            """)
+        cur.execute("""
+            UPDATE extracted_claims ec
+            SET pipeline_stage = 'STAGE_6_DEDUP'
+            FROM raw_articles ra
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ec.article_id = ra.id
+              AND i.status = 'ACTIVE'
+              AND ec.pipeline_stage = 'STAGE_6_DEDUP_IN_PROGRESS'
+              AND ec.status = 'PROCESSING'
+        """)
+        cur.execute("""
+            SELECT COUNT(*) FROM extracted_claims ec
+            JOIN raw_articles ra ON ec.article_id = ra.id
+            JOIN raw_urls ru ON ra.url_id = ru.id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ec.pipeline_stage IN ('STAGE_6_DEDUP', 'STAGE_6_DEDUP_IN_PROGRESS')
+              AND ec.status = 'PROCESSING'
+              AND i.status = 'ACTIVE'
+        """)
         row = cur.fetchone()
         pending = row[0] if row else 0
         cur.close()

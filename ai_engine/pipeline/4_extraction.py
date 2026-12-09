@@ -75,8 +75,8 @@ def determine_next_article_status(retryable_failure: bool, extraction_failed_per
 
 def build_investigation_scope_filter(active_investigations: int) -> str:
     if active_investigations > 0:
-        return "AND ru.metadata->>'investigation_id' IS NOT NULL AND EXISTS (SELECT 1 FROM investigations i WHERE i.id::text = ru.metadata->>'investigation_id' AND i.status = 'ACTIVE')"
-    return "AND ru.metadata->>'investigation_id' IS NULL"
+        return "AND ru.investigation_id IN (SELECT id FROM investigations WHERE status = 'ACTIVE')"
+    return "AND FALSE"
 
 
 def build_article_chunks(text_to_process: str, target_chunk_size: int = 500):
@@ -396,9 +396,6 @@ def verify_cross_modal(claim_text: str, article_id: int, cursor) -> tuple[float 
 
 def extraction_worker(worker_id):
     try:
-        # ── Two-phase queue: investigation items first, background second ──
-        # Phase 2 (background items) is skipped when an investigation is active
-        # so downstream investigation content is not starved by background work.
         phases = []
         try:
             with psycopg2.connect(DATABASE_URL) as _inv_check:
@@ -413,8 +410,6 @@ def extraction_worker(worker_id):
 
         if _active_inv > 0:
             phases.append((100, build_investigation_scope_filter(_active_inv)))
-        else:
-            phases.append((20, build_investigation_scope_filter(0)))
             
         for __phase, (__limit, __filter_clause) in enumerate(phases):
             items_processed = 0
@@ -860,15 +855,13 @@ def process_extraction_queue():
             raise RuntimeError("Active-investigation count query returned no row")
         active_inv = active_inv_row[0]
 
-        if active_inv > 0:
-            cursor.execute("""
-                SELECT COUNT(*) FROM raw_articles ra 
-                JOIN raw_urls ru ON ra.url_id = ru.id
-                WHERE ra.status = 'PENDING_EXTRACTION' 
-                  AND ru.metadata->>'investigation_id' IS NOT NULL;
-            """)
-        else:
-            cursor.execute("SELECT COUNT(*) FROM raw_articles WHERE status IN ('PENDING_EXTRACTION', 'PROCESSING_EXTRACTION');")
+        cursor.execute("""
+            SELECT COUNT(*) FROM raw_articles ra
+            JOIN raw_urls ru ON ra.url_id = ru.id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ra.status IN ('PENDING_EXTRACTION', 'PROCESSING_EXTRACTION')
+              AND i.status = 'ACTIVE'
+        """)
             
         count_row = cursor.fetchone()
         pending_count = count_row[0] if count_row else 0

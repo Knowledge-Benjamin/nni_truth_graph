@@ -275,10 +275,11 @@ def common_crawl_first_seen(url: str) -> datetime | None:
 def fire_new_ingestion(
     url: str,
     source_name: str,
+    investigation_id: int,
     organization_id: int | None = None,
     project_id: int | None = None,
 ):
-    """Insert a newly discovered original source URL into the Stage 1 queue."""
+    """Queue a newly discovered original source inside its investigation."""
     pg_conn = None
     try:
         pg_conn = psycopg2.connect(DATABASE_URL)
@@ -301,15 +302,19 @@ def fire_new_ingestion(
             # Keep discoveries attached to the originating project.
             cur.execute("""
                 INSERT INTO raw_urls
-                    (source_id, url, metadata, status, organization_id, project_id)
-                VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                    (source_id, url, metadata, status, organization_id, project_id, investigation_id)
+                VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s, %s)
                 ON CONFLICT DO NOTHING;
             """, (
                 source_id,
                 url,
-                json.dumps({"origin": "provenance_discovery"}),
+                json.dumps({
+                    "origin": "provenance_discovery",
+                    "investigation_id": investigation_id,
+                }),
                 organization_id,
                 project_id,
+                investigation_id,
             ))
             pg_conn.commit()
             print(f"      -> [FIRED INGESTION] New original source queued: {url[:60]}")  # type: ignore[index]
@@ -470,13 +475,16 @@ def _claim_resolution_item():
                        ec.temporal_anchor, ec.spatial_anchor, ec.extraction_confidence, ec.epistemic_score,
                        ec.created_at,
                        ra.publish_date, ra.title, ru.url, s.epistemic_trust_score,
-                       ru.organization_id, ru.project_id
+                       ru.organization_id, ru.project_id, ru.investigation_id
                 FROM extracted_claims ec
                 JOIN raw_articles ra ON ec.article_id = ra.id
                 JOIN raw_urls ru     ON ra.url_id = ru.id
                 JOIN sources s       ON ru.source_id = s.id
                 WHERE ec.status = 'PROCESSING'
                   AND ec.pipeline_stage = 'STAGE_4_RESOLUTION'
+                  AND ru.investigation_id IN (
+                    SELECT id FROM investigations WHERE status = 'ACTIVE'
+                  )
                 ORDER BY CASE WHEN ru.metadata->>'investigation_id' IS NOT NULL THEN 0 ELSE 1 END, ec.id ASC
                 LIMIT 1
                 FOR UPDATE OF ec SKIP LOCKED;
@@ -604,11 +612,16 @@ def _recover_stale_resolution_items() -> int:
                 UPDATE extracted_claims
                 SET pipeline_stage = 'STAGE_4_RESOLUTION',
                     resolution_started_at = NULL
-                WHERE status = 'PROCESSING'
-                  AND pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
+                FROM raw_articles ra
+                JOIN raw_urls ru ON ru.id = ra.url_id
+                JOIN investigations i ON i.id = ru.investigation_id
+                WHERE extracted_claims.article_id = ra.id
+                  AND i.status = 'ACTIVE'
+                  AND extracted_claims.status = 'PROCESSING'
+                  AND extracted_claims.pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
                   AND (
-                    resolution_started_at IS NULL
-                    OR resolution_started_at < NOW() - INTERVAL '90 minutes'
+                    extracted_claims.resolution_started_at IS NULL
+                    OR extracted_claims.resolution_started_at < NOW() - INTERVAL '90 minutes'
                   )
             """)
             recovered = cur.rowcount
@@ -653,7 +666,7 @@ def resolution_worker(worker_id: int):
 
             (claim_id, subject, predicate, obj, temporal, spatial,
              extr_conf, epist_score, claim_created_at, pub_date, art_title,
-             ingest_url, src_trust, organization_id, project_id) = row
+             ingest_url, src_trust, organization_id, project_id, investigation_id) = row
             print(f"  [W-{worker_id}] Resolving: [{predicate}] {subject[:30]} → {obj[:30]}")
 
             # ── Build search fingerprint ──────────────────────────────────────
@@ -774,7 +787,9 @@ def resolution_worker(worker_id: int):
             print(f"      -> [W-{worker_id}] Stance: {final_stance} | Score: {new_score:.2f} | Route: {routing}")
 
             if not is_our_url_original and original_url and original_url != ingest_url:
-                fire_new_ingestion(original_url, original_name, organization_id, project_id)
+                fire_new_ingestion(
+                    original_url, original_name, investigation_id, organization_id, project_id
+                )
 
             items_processed += 1
             consecutive_failures = 0
@@ -806,8 +821,13 @@ def process_resolution_queue():
 
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Checking STAGE_4_RESOLUTION queue...")
         cur.execute("""
-            SELECT COUNT(*) FROM extracted_claims
-            WHERE status = 'PROCESSING' AND pipeline_stage = 'STAGE_4_RESOLUTION';
+            SELECT COUNT(*) FROM extracted_claims ec
+            JOIN raw_articles ra ON ra.id = ec.article_id
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ec.status = 'PROCESSING'
+              AND ec.pipeline_stage = 'STAGE_4_RESOLUTION'
+              AND i.status = 'ACTIVE'
         """)
         row = cur.fetchone()
         pending = row[0] if row else 0

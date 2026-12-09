@@ -19,7 +19,10 @@ if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')  # type: ignore
 
 from celery_app import app  # type: ignore
-from tasks import launch_pipeline_stage, run_tier3_ingestion  # type: ignore
+from tasks import (
+    INVESTIGATION_STAGE_QUEUE_QUERIES,
+    launch_pipeline_stage,
+)  # type: ignore
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '.env'))
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -35,16 +38,6 @@ OVERFLOW_THRESHOLD = 300   # downstream pressure that triggers back-pressure on 
 SLOW_COOLDOWN      = 3     # ticks between dispatches when pressure is LOW
 BURST_EXTRA        = 2     # extra Celery tasks dispatched per tick when BURSTing
 
-# Backlog-driven stages: dispatch when the underlying queue has pending work.
-# The old .env interval settings are no longer used for the investigation loop.
-S1_INTERVAL  = 1
-S9_INTERVAL  = 1
-S10_INTERVAL = 1
-S11_INTERVAL = 1
-ENABLE_AUTOMATED_PUBLIC_INGESTION = os.getenv(
-    "ENABLE_AUTOMATED_PUBLIC_INGESTION", "false"
-).strip().lower() in {"1", "true", "yes"}
-
 # ─────────────────────────────────────────────────────────────────────────────
 # QUEUE-DEPTH QUERIES — one per stage
 # ─────────────────────────────────────────────────────────────────────────────
@@ -52,44 +45,18 @@ PRESSURE_QUERIES = {
     "active_investigations": """
         SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'
     """,
-    "2_scrape.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_urls WHERE status = 'PENDING_SCRAPE'
-    """,
-    "2a_video_scrape.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_urls WHERE status = 'PENDING_VIDEO' AND domain IN ('youtube.com', 'youtu.be', 'tiktok.com', 'x.com', 'twitter.com', 'vimeo.com', 'instagram.com')
-    """,
-    "3_classification.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_articles ra JOIN raw_urls ru ON ra.url_id = ru.id WHERE ra.status = 'PENDING_CLASSIFICATION'
-    """,
-    "4_extraction.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM raw_articles ra JOIN raw_urls ru ON ra.url_id = ru.id WHERE ra.status IN ('PENDING_EXTRACTION', 'PROCESSING_EXTRACTION')
-    """,
-    "5_resolution.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM extracted_claims ec
-        JOIN raw_articles ra ON ec.article_id = ra.id JOIN raw_urls ru ON ra.url_id = ru.id
-        WHERE ec.pipeline_stage = 'STAGE_4_RESOLUTION' AND ec.status = 'PROCESSING'
-    """,
-    "6_deduplication.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM extracted_claims ec
-        JOIN raw_articles ra ON ec.article_id = ra.id JOIN raw_urls ru ON ra.url_id = ru.id
-        WHERE ec.pipeline_stage = 'STAGE_6_DEDUP' AND ec.status = 'PROCESSING'
-    """,
-    "7_cross_reference.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM extracted_claims ec
-        JOIN raw_articles ra ON ec.article_id = ra.id JOIN raw_urls ru ON ra.url_id = ru.id
-        WHERE ec.pipeline_stage = 'STAGE_7_CROSS_REF' AND ec.status = 'PROCESSING'
-    """,
-    "8_graph_mutation.py": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM extracted_claims ec
-        JOIN raw_articles ra ON ec.article_id = ra.id JOIN raw_urls ru ON ra.url_id = ru.id
-        WHERE ec.pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
-          AND ec.status IN ('AUTO_APPROVE', 'PROCESSING')
-    """,
+    **{
+        stage: query.replace("SELECT COUNT(*)", "SELECT COUNT(*), COUNT(*)", 1)
+        for stage, query in INVESTIGATION_STAGE_QUEUE_QUERIES.items()
+    },
     "human_review_held": """
-        SELECT COUNT(*), SUM(CASE WHEN (ru.metadata->>'investigation_id') IS NOT NULL THEN 1 ELSE 0 END) FROM extracted_claims ec
-        JOIN raw_articles ra ON ec.article_id = ra.id JOIN raw_urls ru ON ra.url_id = ru.id
+        SELECT COUNT(*), COUNT(*) FROM extracted_claims ec
+        JOIN raw_articles ra ON ec.article_id = ra.id
+        JOIN raw_urls ru ON ra.url_id = ru.id
+        JOIN investigations i ON i.id = ru.investigation_id
         WHERE ec.pipeline_stage = 'STAGE_HELD_FOR_REVIEW'
           AND ec.status IN ('HUMAN_REVIEW', 'AUTO_REJECT')
+          AND i.status = 'ACTIVE'
     """,
 }
 
@@ -199,7 +166,6 @@ class StageScheduler:
         # Refire guard: min ticks before re-dispatching the same stage
         # (prevents flooding the SQLite queue with redundant tasks)
         self._REFIRE_MIN = {
-            "1_ingest.py":         S1_INTERVAL,
             "2_scrape.py":         2,   # Scraping is fast per-item, OK to re-dispatch often
             "2a_video_scrape.py":  4,   # yt-dlp + whisper transcription takes a bit longer
             "3_classification.py": 2,
@@ -208,8 +174,6 @@ class StageScheduler:
             "6_deduplication.py":  2,
             "7_cross_reference.py":3,
             "8_graph_mutation.py": 2,   # Fast DB writes
-            "9_truth_evolution.py":S9_INTERVAL,
-            "10_revalidation.py":  S10_INTERVAL,
         }
         self._last_fired: dict[str, int] = {s: -999 for s in PIPELINE_ORDER}  # tick of last dispatch
         self._actions: dict[str, str] = {}
@@ -269,7 +233,7 @@ class StageScheduler:
 
         # ── Global Investigation Check ───────────────────────────────────────
         active_inv = pressures.get("active_investigations", (0, 0))[0]
-        strict_lock = active_inv > 0 or not ENABLE_AUTOMATED_PUBLIC_INGESTION
+        strict_lock = active_inv > 0
 
         # ── Downstream pressure lookup ───────────────────────────────────────
         def downstream_pressure(script):
@@ -317,20 +281,32 @@ class StageScheduler:
             to_dispatch.append(script)
             self._last_fired[script] = self._tick
 
+        if not strict_lock:
+            for script in PIPELINE_ORDER:
+                self._actions[script] = f"  --  {'':16s}  [IDLE: no active investigation]"
+            self._actions["orchestrator"] = f"  --  {'':16s}  [IDLE: no active investigation]"
+            return []
 
-        # During an active investigation, iterate exit-closest stages first (S8→S2).
-        # This ensures near-finished items drain out the back of the pipeline before
-        # new upstream work is dispatched, letting the Terminator close sooner.
-        stage_range = range(8, 0, -1) if strict_lock else range(1, 9)
+        # Case-led work always advances from URL scraping through downstream stages.
+        stage_range = range(1, 9)
 
         blocking_stage = None
+
+        if strict_lock and any(has_active(script) for script in PIPELINE_ORDER):
+            for script in PIPELINE_ORDER[1:9]:
+                self._actions[script] = f"  --  {'':16s}  [LOCKED: stage running]"
+            self._actions["1_ingest.py"] = f"  --  {'':16s}  [LOCKED]"
+            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [IDLE]"
+            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [IDLE]"
+            self._actions["orchestrator"] = f"  --  {'':16s}  [LOCKED: stage running]"
+            return []
 
         for i in stage_range:
             script = PIPELINE_ORDER[i]
             tot_depth, inv_depth = pressures.get(script, (0, 0))
             
             # Strict Lock: If an investigation is active, pretend background items do not exist
-            depth = inv_depth if strict_lock else tot_depth
+            depth = inv_depth
             
             down_pres = downstream_pressure(script)
             stuck_tag = " ⚠STUCK" if script in self._stuck_stages else ""
@@ -398,11 +374,15 @@ class StageScheduler:
             # Ready to fire
             self._cooldown[script] = base_cd
             if depth >= HIGH_THRESHOLD:
-                # BURST: dispatch with extra tasks, but capped to avoid queue flooding
-                burst_count = min(1 + BURST_EXTRA, 3)
+                # Investigation work advances one stage task at a time.
+                burst_count = 1 if strict_lock else min(1 + BURST_EXTRA, 3)
                 for _ in range(burst_count):
                     do_dispatch(script)
-                action = f"[BURST x{burst_count}]{bp_tag}{stuck_tag}"
+                action = (
+                    f"[DISPATCH]{bp_tag}{stuck_tag}"
+                    if strict_lock
+                    else f"[BURST x{burst_count}]{bp_tag}{stuck_tag}"
+                )
             else:
                 do_dispatch(script)
                 label  = "SLOW" if depth < LOW_THRESHOLD else "DISPATCH"
@@ -412,38 +392,23 @@ class StageScheduler:
             
             if strict_lock:
                 blocking_stage = self.STAGE_LABELS.get(script, script).strip()
+                break
 
-        # ── Stage 1 — Ingest ─
-        if not ENABLE_AUTOMATED_PUBLIC_INGESTION:
-            self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISABLED: CASE-LED ONLY]"
-        elif strict_lock:
-            self._actions["1_ingest.py"] = f"  --  {'':16s}  [LOCKED]"
-        else:
-            s2_pres = pressures.get("2_scrape.py", (0, 0))[0]
-            if s2_pres <= OVERFLOW_THRESHOLD and refire_ok("1_ingest.py"):
-                do_dispatch("1_ingest.py")
-                self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISPATCH]"
-            else:
-                self._actions["1_ingest.py"] = f"  --  {'':16s}  [IDLE]"
-
-        # ── Stage 9 — Evolution (dispatch only when there is pending evolution work) ─
-        if pressures.get("9_truth_evolution.py", (0, 0))[0] > 0 and not strict_lock:
-            to_dispatch.append("9_truth_evolution.py")
-            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [DISPATCH] "
-        else:
-            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [IDLE]"
-
-        # ── Stage 10 — Revalidation (dispatch only when there is pending revalidation work) ─
-        if pressures.get("10_revalidation.py", (0, 0))[0] > 0 and not strict_lock:
-            to_dispatch.append("10_revalidation.py")
-            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [DISPATCH] "
-        else:
-            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [IDLE]"
+        self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+        self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+        self._actions["10_revalidation.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
 
         # ── Stage 11 — OSINT Orchestrator (run whenever active investigations exist and no run is in flight) ─────────
-        if strict_lock and not self._orchestrator_running:
+        pipeline_work = any(
+            pressures.get(script, (0, 0))[1] > 0
+            for script in PIPELINE_ORDER[1:9]
+        )
+        pipeline_running = any(has_active(script) for script in PIPELINE_ORDER)
+        if not pipeline_work and not pipeline_running and not self._orchestrator_running:
             to_dispatch.append("orchestrator")
             self._actions["orchestrator"] = f"  --  {'':16s}  [DISPATCH] "
+        elif pipeline_work or pipeline_running:
+            self._actions["orchestrator"] = f"  --  {'':16s}  [LOCKED: pipeline work]"
         else:
             self._actions["orchestrator"] = (
                 f"  --  {'':16s}  [IDLE]"
@@ -513,21 +478,6 @@ def _run_osint_orchestrator(neo4j_driver=None):
         print(f"[Orchestrator] Error during tick: {e}")
 
 
-def _has_active_investigations() -> bool:
-    try:
-        conn = psycopg2.connect(DATABASE_URL)
-        conn.autocommit = True
-        cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_count = cur.fetchone()[0]
-        cur.close()
-        conn.close()
-        return bool(active_count)
-    except Exception as e:
-        print(f"[Startup] Failed to check active investigations: {e}")
-        return False
-
-
 def _ensure_schema() -> None:
     try:
         conn = psycopg2.connect(DATABASE_URL)
@@ -584,19 +534,6 @@ def main():
     print(f"[+] Thresholds: LOW={LOW_THRESHOLD} | HIGH={HIGH_THRESHOLD} | OVERFLOW={OVERFLOW_THRESHOLD}")
     print(f"[+] Press Ctrl+C to shut down.\n")
 
-    # --- Run OSINT orchestrator once immediately to kick off investigations ---
-    try:
-        if _has_active_investigations():
-            print("[Orchestrator] Active investigations detected on startup. Running immediate sweep...")
-            _run_osint_orchestrator()
-        else:
-            print("[Orchestrator] No active investigations found at startup.")
-    except Exception as e:
-        print(f"[Orchestrator] Initial run failed: {e}")
-
-    # Tier-3 timer (separate cadence — every 15 min)
-    last_tier3: float = 0.0
-
     try:
         while True:
             tick_start = time.time()
@@ -610,9 +547,7 @@ def main():
             # 3. Dispatch to Celery (skip orchestrator — runs in-process)
             dispatched = []
             
-            # ALWAYS run the orchestrator FIRST if it needs to run, so it can inject investigation leads
-            # before we spin up pipeline workers. This prevents workers from picking up background
-            # tasks if an investigation just started.
+            # The scheduler only releases orchestration when no investigation pipeline stage is queued or running.
             if "orchestrator" in to_dispatch:
                 scheduler._orchestrator_running = True
                 try:
@@ -631,23 +566,14 @@ def main():
                 except Exception as e:
                     print(f"  [Dispatch ERROR] {script}: {e}")
 
-            # 4. Tier-3 ingestion on its own 15-min timer
-            now = time.time()
-            if ENABLE_AUTOMATED_PUBLIC_INGESTION and now - last_tier3 > 900:
-                try:
-                    run_tier3_ingestion.delay()
-                    last_tier3 = now
-                except Exception as e:
-                    print(f"  [Tier3 Dispatch ERROR] {e}")
-
-            # 5. Print dashboard
+            # 4. Print dashboard
             dash = scheduler.dashboard(pressures)
             print(dash, flush=True)
             if dispatched:
                 print(f"  → Dispatched {len(dispatched)} task(s): "
                       f"{', '.join(s.replace('.py','') for s in dispatched)}", flush=True)
 
-            # 6. Sleep for remaining tick time
+            # 5. Sleep for remaining tick time
             elapsed = time.time() - tick_start
             sleep_for = max(0.0, float(TICK_INTERVAL) - elapsed)
             time.sleep(sleep_for)

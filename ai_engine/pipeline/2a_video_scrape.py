@@ -25,7 +25,6 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine
 DATABASE_URL = os.getenv("DATABASE_URL")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
-VIDEO_DOMAINS = ('youtube.com', 'youtu.be', 'tiktok.com', 'x.com', 'twitter.com', 'vimeo.com', 'instagram.com')
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
 SNAPSHOT_DIR = os.path.join(PROJECT_ROOT, 'snapshots')
 
@@ -92,21 +91,8 @@ def process_video():
     
     # ── Two-phase queue: investigation items first, background second ──
     phases = [
-        (100, "AND metadata->>'investigation_id' IS NOT NULL"),
+        (100, "AND investigation_id IN (SELECT id FROM investigations WHERE status = 'ACTIVE')"),
     ]
-    try:
-        with psycopg2.connect(DATABASE_URL) as _inv_check:
-            with _inv_check.cursor() as _inv_cur:
-                _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                _active_inv = _inv_cur.fetchone()[0]
-    except Exception:
-        _active_inv = 0
-        
-    if _active_inv == 0:
-        phases.append((50, "AND metadata->>'investigation_id' IS NULL"))
-    else:
-        print(f"  [W-{worker_id} VIDEO] Active investigation detected — skipping background video phase.")
-        
     for __phase, (__limit, __filter_clause) in enumerate(phases):
         items_processed = 0
         while items_processed < __limit:
@@ -117,12 +103,11 @@ def process_video():
                         SELECT id, url, metadata, COALESCE((metadata->>'retry_count')::int, 0)
                         FROM raw_urls 
                         WHERE status IN ('PENDING_VIDEO')
-                          AND domain IN %s
                           {__filter_clause}
                         ORDER BY id ASC
                         LIMIT 1 
                         FOR UPDATE SKIP LOCKED;
-                    """, (VIDEO_DOMAINS,))
+                    """)
                 
                 row = cursor.fetchone()
                 if not row:

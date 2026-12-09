@@ -353,8 +353,8 @@ def run_lead_agent(
             cur.execute(
                 """
                 INSERT INTO raw_urls
-                    (source_id, url, metadata, status, organization_id, project_id)
-                VALUES (%s, %s, %s, 'SCRAPED', %s, %s)
+                    (source_id, url, metadata, status, organization_id, project_id, investigation_id)
+                VALUES (%s, %s, %s, 'SCRAPED', %s, %s, %s)
                 RETURNING id
                 """,
                 (
@@ -368,6 +368,7 @@ def run_lead_agent(
                     }),
                     organization_id,
                     project_id,
+                    investigation_id,
                 )
             )
             syn_url_id = cur.fetchone()[0]
@@ -514,8 +515,8 @@ def run_lead_agent(
                     cur.execute(
                         """
                         INSERT INTO raw_urls
-                            (source_id, url, metadata, status, organization_id, project_id)
-                        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                            (source_id, url, metadata, status, organization_id, project_id, investigation_id)
+                        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s, %s)
                         ON CONFLICT DO NOTHING
                         RETURNING id
                         """,
@@ -533,6 +534,7 @@ def run_lead_agent(
                             }),
                             organization_id,
                             project_id,
+                            investigation_id,
                         )
                     )
                     if cur.fetchone() is not None:

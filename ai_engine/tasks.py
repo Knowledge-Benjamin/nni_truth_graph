@@ -1,9 +1,11 @@
 import os
 import sys
-import time
 import importlib
 from celery import shared_task
 from dotenv import load_dotenv
+import psycopg2
+
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../'))
 if project_root not in sys.path:
@@ -24,14 +26,142 @@ PIPELINE_ENTRYPOINTS = {
     "9_truth_evolution.py":"run_evolution_engine",
     "10_revalidation.py":  "run_revalidation_daemon",
 }
+INVESTIGATION_PIPELINE_STAGES = {
+    "2_scrape.py",
+    "2a_video_scrape.py",
+    "3_classification.py",
+    "4_extraction.py",
+    "5_resolution.py",
+    "6_deduplication.py",
+    "7_cross_reference.py",
+    "8_graph_mutation.py",
+}
+INVESTIGATION_STAGE_ORDER = [
+    "2_scrape.py",
+    "2a_video_scrape.py",
+    "3_classification.py",
+    "4_extraction.py",
+    "5_resolution.py",
+    "6_deduplication.py",
+    "7_cross_reference.py",
+    "8_graph_mutation.py",
+]
+INVESTIGATION_STAGE_QUEUE_QUERIES = {
+    "2_scrape.py": """
+        SELECT COUNT(*) FROM raw_urls ru
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ru.status = 'PENDING_SCRAPE' AND i.status = 'ACTIVE'
+    """,
+    "2a_video_scrape.py": """
+        SELECT COUNT(*) FROM raw_urls ru
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ru.status = 'PENDING_VIDEO' AND i.status = 'ACTIVE'
+    """,
+    "3_classification.py": """
+        SELECT COUNT(*) FROM raw_articles ra
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ra.status IN ('PENDING_CLASSIFICATION', 'PROCESSING_CLASSIFICATION')
+          AND i.status = 'ACTIVE'
+    """,
+    "4_extraction.py": """
+        SELECT COUNT(*) FROM raw_articles ra
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ra.status IN ('PENDING_EXTRACTION', 'PROCESSING_EXTRACTION')
+          AND i.status = 'ACTIVE'
+    """,
+    "5_resolution.py": """
+        SELECT COUNT(*) FROM extracted_claims ec
+        JOIN raw_articles ra ON ra.id = ec.article_id
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ec.status = 'PROCESSING'
+          AND ec.pipeline_stage IN ('STAGE_4_RESOLUTION', 'STAGE_4_RESOLUTION_IN_PROGRESS')
+          AND i.status = 'ACTIVE'
+    """,
+    "6_deduplication.py": """
+        SELECT COUNT(*) FROM extracted_claims ec
+        JOIN raw_articles ra ON ra.id = ec.article_id
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ec.status = 'PROCESSING'
+          AND ec.pipeline_stage IN ('STAGE_6_DEDUP', 'STAGE_6_DEDUP_IN_PROGRESS')
+          AND i.status = 'ACTIVE'
+    """,
+    "7_cross_reference.py": """
+        SELECT COUNT(*) FROM extracted_claims ec
+        JOIN raw_articles ra ON ra.id = ec.article_id
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ec.status = 'PROCESSING'
+          AND ec.pipeline_stage IN ('STAGE_7_CROSS_REF', 'STAGE_7_CROSS_REF_IN_PROGRESS')
+          AND i.status = 'ACTIVE'
+    """,
+    "8_graph_mutation.py": """
+        SELECT COUNT(*) FROM extracted_claims ec
+        JOIN raw_articles ra ON ra.id = ec.article_id
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE ec.pipeline_stage IN ('STAGE_8_MUTATION_QUEUE', 'STAGE_8_MUTATION_IN_PROGRESS')
+          AND (
+            ec.status IN ('AUTO_APPROVE', 'PROCESSING')
+            OR (
+              ec.status = 'FAILED_MUTATION'
+              AND COALESCE((ec.ai_metadata->>'mutation_retries')::int, 0) < 3
+            )
+          )
+          AND i.status = 'ACTIVE'
+    """,
+}
+
+
+def _has_active_investigations() -> bool:
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required before running investigation workers")
+    with psycopg2.connect(database_url) as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT EXISTS (SELECT 1 FROM investigations WHERE status = 'ACTIVE')")
+            row = cursor.fetchone()
+    if row is None:
+        raise RuntimeError("Active investigation check returned no result")
+    return bool(row[0])
+
+
+def _next_investigation_stage() -> str | None:
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required before checking investigation queues")
+    with psycopg2.connect(database_url) as connection:
+        with connection.cursor() as cursor:
+            for stage in INVESTIGATION_STAGE_ORDER:
+                cursor.execute(INVESTIGATION_STAGE_QUEUE_QUERIES[stage])
+                row = cursor.fetchone()
+                if row is None:
+                    raise RuntimeError(f"Queue check returned no result for {stage}")
+                if row[0] > 0:
+                    return stage
+    return None
 
 @shared_task(bind=True)
 def launch_pipeline_stage(self, script_name: str):
-    print(f"[Celery Worker] Executing pipeline stage: {script_name}")
-    
     func_name = PIPELINE_ENTRYPOINTS.get(script_name)
     if not func_name:
         raise ValueError(f"[Celery Worker] Unknown pipeline stage: {script_name}")
+    if script_name not in INVESTIGATION_PIPELINE_STAGES:
+        print(f"[Celery Worker] Skipping disabled non-investigation stage: {script_name}")
+        return f"Skipped disabled non-investigation stage {script_name}"
+    if not _has_active_investigations():
+        print(f"[Celery Worker] Skipping {script_name}: no active investigations")
+        return f"Skipped {script_name}: no active investigations"
+    next_stage = _next_investigation_stage()
+    if next_stage != script_name:
+        reason = "no queued investigation stage" if next_stage is None else f"waiting for {next_stage}"
+        print(f"[Celery Worker] Skipping {script_name}: {reason}")
+        return f"Skipped {script_name}: {reason}"
+
+    print(f"[Celery Worker] Executing investigation stage: {script_name}")
 
     module_name = script_name.replace('.py', '')
     module_path = f"ai_engine.pipeline.{module_name}"
@@ -51,19 +181,5 @@ def launch_pipeline_stage(self, script_name: str):
 
 @shared_task(bind=True)
 def run_tier3_ingestion(self):
-    print("[Celery Worker] Executing Tier 3 Ingestion (OpenAlex & GDELT)...")
-    try:
-        import sys
-        import os
-        project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../'))
-        if project_root not in sys.path:
-            sys.path.insert(0, project_root)
-            
-        from scripts.seed_tier3_authorities import fetch_openalex_abstracts, fetch_gdelt_events
-        fetch_openalex_abstracts(limit=50)
-        time.sleep(2)
-        fetch_gdelt_events(limit=50)
-        return "Tier 3 Ingestion completed."
-    except Exception as e:
-        print(f"[Celery Worker] Error executing Tier 3: {e}")
-        raise
+    print("[Celery Worker] Tier 3 public ingestion is disabled; investigations are the only work source.")
+    return "Skipped disabled public ingestion"

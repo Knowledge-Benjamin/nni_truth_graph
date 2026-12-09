@@ -204,8 +204,8 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                     cur.execute(
                         """
                         INSERT INTO raw_urls
-                            (source_id, url, metadata, status, organization_id, project_id)
-                        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s)
+                            (source_id, url, metadata, status, organization_id, project_id, investigation_id)
+                        VALUES (%s, %s, %s, 'PENDING_SCRAPE', %s, %s, %s)
                         ON CONFLICT DO NOTHING
                         RETURNING id
                         """,
@@ -220,6 +220,7 @@ def _inject_initial_queries(investigation_id: int, queries: list, pg_conn, searx
                             }),
                             organization_id,
                             project_id,
+                            investigation_id,
                         )
                     )
                     if cur.fetchone() is not None:

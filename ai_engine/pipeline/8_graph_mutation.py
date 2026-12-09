@@ -481,26 +481,9 @@ def write_claim_to_graph(session, claim: dict):
 
 def mutation_worker(worker_id: int):
     try:
-        # ── Two-phase queue: investigation items first, background second ──
-        # Phase 2 (background items) is skipped when an investigation is active
-        # so downstream investigation content is not starved by background work.
         phases = [
-            (100, "AND ru.metadata->>'investigation_id' IS NOT NULL"),
+            (100, "AND ru.investigation_id IN (SELECT id FROM investigations WHERE status = 'ACTIVE')"),
         ]
-        try:
-            with psycopg2.connect(DATABASE_URL) as _inv_check:
-                with _inv_check.cursor() as _inv_cur:
-                    _inv_cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-                    active_row = _inv_cur.fetchone()
-                    if active_row is None:
-                        raise RuntimeError("Active-investigation query returned no count")
-                    _active_inv = active_row[0]
-        except Exception:
-            _active_inv = 0
-            
-        if _active_inv == 0:
-            phases.append((50, "AND ru.metadata->>'investigation_id' IS NULL"))
-            
         def _pg():
             """Open a fresh short-lived Postgres connection.
             Neon serverless drops idle connections after a few seconds,
@@ -859,19 +842,29 @@ def process_mutation_queue():
         conn.autocommit = True
         cur = conn.cursor()
         cur.execute("""
-            UPDATE extracted_claims
+            UPDATE extracted_claims ec
             SET status = 'PROCESSING',
                 pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
-            WHERE status = 'HUMAN_REVIEW'
-              AND pipeline_stage = 'STAGE_HELD_FOR_REVIEW'
-              AND ai_metadata->>'human_review_approved' = 'true'
+            FROM raw_articles ra
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ec.article_id = ra.id
+              AND i.status = 'ACTIVE'
+              AND ec.status = 'HUMAN_REVIEW'
+              AND ec.pipeline_stage = 'STAGE_HELD_FOR_REVIEW'
+              AND ec.ai_metadata->>'human_review_approved' = 'true'
         """)
         approved_recovered = cur.rowcount
         cur.execute("""
-            UPDATE extracted_claims
+            UPDATE extracted_claims ec
             SET pipeline_stage = 'STAGE_8_MUTATION_QUEUE'
-            WHERE pipeline_stage = 'STAGE_8_MUTATION_IN_PROGRESS'
-              AND status IN ('AUTO_APPROVE', 'PROCESSING', 'FAILED_MUTATION')
+            FROM raw_articles ra
+            JOIN raw_urls ru ON ru.id = ra.url_id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ec.article_id = ra.id
+              AND i.status = 'ACTIVE'
+              AND ec.pipeline_stage = 'STAGE_8_MUTATION_IN_PROGRESS'
+              AND ec.status IN ('AUTO_APPROVE', 'PROCESSING', 'FAILED_MUTATION')
         """)
         recovered = cur.rowcount
         cur.close()
@@ -890,27 +883,21 @@ def process_mutation_queue():
         conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'")
-        active_row = cur.fetchone()
-        if active_row is None:
-            raise RuntimeError("Active-investigation query returned no count")
-        active_inv = active_row[0]
-
-        if active_inv > 0:
-            cur.execute("""
-                SELECT COUNT(*) FROM extracted_claims ec
-                JOIN raw_articles ra ON ec.article_id = ra.id
-                JOIN raw_urls ru ON ra.url_id = ru.id
-                                WHERE ec.pipeline_stage IN ('STAGE_8_MUTATION_QUEUE', 'STAGE_8_MUTATION_IN_PROGRESS')
-                  AND ec.status IN ('AUTO_APPROVE', 'PROCESSING')
-                  AND ru.metadata->>'investigation_id' IS NOT NULL;
-            """)
-        else:
-            cur.execute("""
-                SELECT COUNT(*) FROM extracted_claims
-                                WHERE pipeline_stage IN ('STAGE_8_MUTATION_QUEUE', 'STAGE_8_MUTATION_IN_PROGRESS')
-                  AND status IN ('AUTO_APPROVE', 'PROCESSING');
-            """)
+        cur.execute("""
+            SELECT COUNT(*) FROM extracted_claims ec
+            JOIN raw_articles ra ON ec.article_id = ra.id
+            JOIN raw_urls ru ON ra.url_id = ru.id
+            JOIN investigations i ON i.id = ru.investigation_id
+            WHERE ec.pipeline_stage IN ('STAGE_8_MUTATION_QUEUE', 'STAGE_8_MUTATION_IN_PROGRESS')
+              AND (
+                ec.status IN ('AUTO_APPROVE', 'PROCESSING')
+                OR (
+                  ec.status = 'FAILED_MUTATION'
+                  AND COALESCE((ec.ai_metadata->>'mutation_retries')::int, 0) < 3
+                )
+              )
+              AND i.status = 'ACTIVE'
+        """)
         row = cur.fetchone()
         pending = row[0] if row else 0
         cur.close()
