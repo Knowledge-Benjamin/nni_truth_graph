@@ -57,6 +57,15 @@ test('denies access when the requested project is not a membership', async () =>
     assert.equal(result.nextCalled, false);
 });
 
+test('excludes suspended and archived organization projects from access resolution', async () => {
+    const result = await authorize({}, { projectId: '21', rows: [] });
+
+    assert.equal(result.res.statusCode, 403);
+    assert.equal(result.nextCalled, false);
+    assert.match(result.sql, /JOIN organizations o ON o\.id = p\.organization_id/);
+    assert.match(result.sql, /o\.status = 'active'/);
+});
+
 test('blocks writes by project viewers', async () => {
     const result = await authorize({ write: true }, {
         projectId: '21',

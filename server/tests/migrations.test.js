@@ -18,7 +18,8 @@ function createPool(state) {
                     }
                     if (query.startsWith('-- Canonical PostgreSQL schema migration') ||
                         query.startsWith('-- Apply investigation scope') ||
-                        query.startsWith('-- Add tenant member roles')) {
+                        query.startsWith('-- Add tenant member roles') ||
+                        query.startsWith('-- Add reversible organization')) {
                         state.postgresSql.push(query);
                     }
                     return { rows: [], rowCount: 0 };
@@ -64,9 +65,10 @@ test('server and AI engine share versioned PostgreSQL and Neo4j migrations', asy
         '0001_core',
         '0002_investigation_scope',
         '0003_organization_roles_and_invites',
+        '0004_organization_lifecycle',
         'neo4j:0001_core',
     ]);
-    assert.equal(state.postgresSql.length, 3);
+    assert.equal(state.postgresSql.length, 4);
     assert.match(state.postgresSql[1], /ADD COLUMN IF NOT EXISTS objective TEXT/);
     assert.match(state.postgresSql[1], /ADD COLUMN IF NOT EXISTS investigation_id INTEGER/);
     assert.match(state.postgresSql[1], /raw_urls_investigation_scope_fk/);
@@ -75,6 +77,7 @@ test('server and AI engine share versioned PostgreSQL and Neo4j migrations', asy
     assert.match(state.postgresSql[2], /ADD COLUMN IF NOT EXISTS revoked_at TIMESTAMPTZ/);
     assert.match(state.postgresSql[2], /INSERT INTO organization_memberships/);
     assert.match(state.postgresSql[2], /WHERE used = FALSE AND email IS NULL/);
+    assert.match(state.postgresSql[3], /status IN \('active', 'suspended', 'archived'\)/);
     assert.equal(state.neo4jStatements.length, 11);
     assert.equal(state.releases, 2);
 });

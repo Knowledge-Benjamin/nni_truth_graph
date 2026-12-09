@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-    Building2, Copy, Link as LinkIcon, Settings, ShieldCheck, Trash2, Users,
+    Archive, Building2, Copy, Link as LinkIcon, Pause, RotateCcw, Settings, ShieldCheck, Trash2, Users,
 } from 'lucide-react';
 import { authApi } from '../api/auth';
 
@@ -31,6 +31,8 @@ export default function Account() {
     const [memberToAssign, setMemberToAssign] = useState('');
     const [assignmentRole, setAssignmentRole] = useState('analyst');
     const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+    const [organizationStatusFilter, setOrganizationStatusFilter] = useState('all');
+    const [lifecycleUpdatingId, setLifecycleUpdatingId] = useState('');
     const [organizationName, setOrganizationName] = useState('');
     const [ownerEmail, setOwnerEmail] = useState('');
     const [ownerInviteLink, setOwnerInviteLink] = useState('');
@@ -47,7 +49,11 @@ export default function Account() {
     const [inviteLoading, setInviteLoading] = useState(false);
 
     const selectedOrganization = organizations.find(item => String(item.id) === organizationId);
-    const canManageOrganization = ['owner', 'admin'].includes(selectedOrganization?.role);
+    const canManageAnyOrganization = organizations.some(item =>
+        ['owner', 'admin'].includes(item.role)
+    );
+    const canManageOrganization = selectedOrganization?.status === 'active' &&
+        ['owner', 'admin'].includes(selectedOrganization?.role);
     const managedProjects = useMemo(() => {
         if (canManageOrganization) return organizationProjects;
         return workspaces.filter(project =>
@@ -226,6 +232,46 @@ export default function Account() {
         }
     };
 
+    const handleOrganizationStatusChange = async (organization, status) => {
+        const isSuspending = status === 'suspended';
+        const isArchiving = status === 'archived';
+        const confirmation = isSuspending
+            ? `Suspend "${organization.name}"? Members will lose access and all active investigations will pause.`
+            : isArchiving
+                ? `Archive "${organization.name}"? Access will be disabled and data retained. You can restore it later.`
+                : `Restore access to "${organization.name}"? Investigations paused during suspension will remain paused until manually resumed.`;
+        if (!window.confirm(confirmation)) return;
+
+        setLifecycleUpdatingId(String(organization.id));
+        setMessage({ text: '', type: '' });
+        try {
+            const result = await authApi.updateOrganizationStatus(organization.id, status);
+            const [availableOrganizations, pendingInvitations] = await Promise.all([
+                authApi.getOrganizations(),
+                authApi.getPlatformOwnerInvitations(),
+            ]);
+            setOrganizations(availableOrganizations);
+            setPlatformOwnerInvitations(pendingInvitations);
+            window.dispatchEvent(new Event('truth:workspaces-changed'));
+            if (status === 'active') {
+                setMessage({
+                    text: `${organization.name} restored. Its investigations remain paused until manually resumed.`,
+                    type: 'success',
+                });
+            } else {
+                const paused = result.paused_investigations || 0;
+                setMessage({
+                    text: `${organization.name} ${status}. Access is blocked; ${paused} active investigation${paused === 1 ? '' : 's'} paused.`,
+                    type: 'success',
+                });
+            }
+        } catch (error) {
+            setMessage({ text: error.message || 'Failed to update organization status.', type: 'error' });
+        } finally {
+            setLifecycleUpdatingId('');
+        }
+    };
+
     const handleCreateProject = async event => {
         event.preventDefault();
         setLoadingWorkspace(true);
@@ -400,7 +446,10 @@ export default function Account() {
 
     const mayGrantOrganizationAdmin = selectedOrganization?.role === 'owner';
     const isProjectManager = !canManageOrganization && managedProjects.some(item =>
-        String(item.id || item.project_id) === projectId
+        String(item.id || item.project_id) === projectId && selectedOrganization?.status === 'active'
+    );
+    const visibleOrganizations = organizations.filter(organization =>
+        organizationStatusFilter === 'all' || organization.status === organizationStatusFilter
     );
 
     return (
@@ -419,6 +468,12 @@ export default function Account() {
             {message.text && (
                 <div className={`account-message ${message.type}`} role={message.type === 'error' ? 'alert' : 'status'}>
                     {message.text}
+                </div>
+            )}
+
+            {selectedOrganization && selectedOrganization.status !== 'active' && !isPlatformAdmin && (
+                <div className="account-message error" role="status">
+                    This organization is {selectedOrganization.status}. Project access is blocked; suspended investigations remain paused if access is restored.
                 </div>
             )}
 
@@ -505,10 +560,74 @@ export default function Account() {
                             ))}
                         </div>
                     )}
+                    <div className="account-organization-directory">
+                        <div className="account-directory-heading">
+                            <div>
+                                <h3>Organizations</h3>
+                                <p>Manage tenant access and lifecycle. Archive retains data and can be reversed; permanent deletion is disabled.</p>
+                            </div>
+                            <label className="account-field">
+                                <span>Status</span>
+                                <select value={organizationStatusFilter}
+                                    onChange={event => setOrganizationStatusFilter(event.target.value)}>
+                                    <option value="all">All statuses</option>
+                                    <option value="active">Active</option>
+                                    <option value="suspended">Suspended</option>
+                                    <option value="archived">Archived</option>
+                                </select>
+                            </label>
+                        </div>
+                        {visibleOrganizations.length === 0 ? (
+                            <p className="account-empty-state">No organizations match this status.</p>
+                        ) : visibleOrganizations.map(organization => (
+                            <div className="account-organization-row" key={organization.id}>
+                                <div className="account-organization-name">
+                                    <strong>{organization.name}</strong>
+                                    <span className={`account-status-pill ${organization.status}`}
+                                        title={organization.status === 'suspended' && organization.suspended_at
+                                            ? `Suspended ${new Date(organization.suspended_at).toLocaleString()}`
+                                            : organization.status === 'archived' && organization.archived_at
+                                                ? `Archived ${new Date(organization.archived_at).toLocaleString()}`
+                                                : undefined}>
+                                        {organization.status}
+                                    </span>
+                                </div>
+                                <div className="account-organization-stats">
+                                    <span>Owner: {organization.owner_emails || 'Not appointed'}</span>
+                                    <span>{organization.project_count || 0} projects</span>
+                                    <span>{organization.member_count || 0} members</span>
+                                    <span>{organization.investigation_count || 0} investigations</span>
+                                </div>
+                                <div className="account-organization-actions">
+                                    {organization.status === 'active' ? (
+                                        <button type="button" className="btn btn-secondary"
+                                            disabled={lifecycleUpdatingId === String(organization.id)}
+                                            onClick={() => handleOrganizationStatusChange(organization, 'suspended')}>
+                                            <Pause size={14} /> Suspend
+                                        </button>
+                                    ) : (
+                                        <button type="button" className="btn btn-secondary"
+                                            disabled={lifecycleUpdatingId === String(organization.id)}
+                                            onClick={() => handleOrganizationStatusChange(organization, 'active')}>
+                                            <RotateCcw size={14} />
+                                            {organization.status === 'archived' ? 'Restore' : 'Reactivate'}
+                                        </button>
+                                    )}
+                                    {organization.status !== 'archived' && (
+                                        <button type="button" className="btn btn-danger"
+                                            disabled={lifecycleUpdatingId === String(organization.id)}
+                                            onClick={() => handleOrganizationStatusChange(organization, 'archived')}>
+                                            <Archive size={14} /> Archive
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        ))}
+                    </div>
                 </section>
             )}
 
-            {organizations.length > 0 && (canManageOrganization || isProjectManager) && (
+            {organizations.length > 0 && (canManageAnyOrganization || isProjectManager) && (
                 <>
                     <section className="account-card">
                         <div className="account-card-heading">

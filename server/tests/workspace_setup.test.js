@@ -238,11 +238,11 @@ test('project managers cannot invite additional project managers', async () => {
                     async connect() {
                         return {
                             async query(query) {
-                                if (query.includes('SELECT role FROM organization_memberships')) {
-                                    return { rows: [{ role: 'member' }] };
+                                if (query.includes('SELECT om.role, o.status')) {
+                                    return { rows: [{ role: 'member', status: 'active' }] };
                                 }
                                 if (query.includes('SELECT p.organization_id')) {
-                                    return { rows: [{ organization_id: 4, project_role: 'manager' }] };
+                                    return { rows: [{ organization_id: 4, status: 'active', project_role: 'manager' }] };
                                 }
                                 assert.fail('A project manager must not create this invitation');
                             },
@@ -317,8 +317,8 @@ test('platform admins cannot grant themselves tenant management by role alone', 
                     async connect() {
                         return {
                             async query(query) {
-                                if (query.includes('SELECT role FROM organization_memberships')) {
-                                    return { rows: [] };
+                                if (query.includes('SELECT om.role, o.status')) {
+                                    return { rows: [{ role: null, status: 'active' }] };
                                 }
                                 if (query.includes('INSERT INTO auth_invites')) invitationCreated = true;
                                 return { rows: [], rowCount: 1 };
@@ -352,7 +352,7 @@ test('organization owners can explicitly assign project access to an existing or
                             async query(query, params) {
                                 statements.push({ query, params });
                                 if (query.includes('SELECT p.organization_id')) {
-                                    return { rows: [{ organization_id: 4, organization_role: 'owner', project_role: null }] };
+                                    return { rows: [{ organization_id: 4, organization_status: 'active', organization_role: 'owner', project_role: null }] };
                                 }
                                 if (query.includes('SELECT 1 FROM organization_memberships')) {
                                     return { rows: [{ '?column?': 1 }] };
@@ -397,7 +397,7 @@ test('registration binds the invited email and creates both memberships atomical
                         return {
                             async query(query, params) {
                                 statements.push({ query, params });
-                                if (query.includes('SELECT id, email, organization_id')) {
+                                if (query.includes('SELECT i.id, i.email, i.organization_id')) {
                                     return {
                                         rows: [{
                                             id: 31,
@@ -451,7 +451,7 @@ test('registration rejects an email different from the invited address', async (
                         return {
                             async query(query) {
                                 statements.push(query);
-                                if (query.includes('SELECT id, email, organization_id')) {
+                                if (query.includes('SELECT i.id, i.email, i.organization_id')) {
                                     return {
                                         rows: [{
                                             id: 31,

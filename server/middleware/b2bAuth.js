@@ -46,6 +46,10 @@ const b2bAuth = async (req, res, next) => {
                         u.role
                  FROM api_keys k
                  JOIN auth_users u ON u.id = k.user_id
+                 JOIN organizations o
+                   ON o.id = k.organization_id AND o.status = 'active'
+                 JOIN projects p
+                   ON p.id = k.project_id AND p.organization_id = o.id
                  LEFT JOIN project_memberships pm
                    ON pm.project_id = k.project_id AND pm.user_id = k.user_id
                  WHERE k.prefix = $1 AND k.api_key_hash = $2 AND k.active = TRUE

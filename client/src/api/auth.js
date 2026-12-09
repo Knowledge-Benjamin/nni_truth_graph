@@ -101,6 +101,17 @@ export const authApi = {
         return data.organizations;
     },
 
+    updateOrganizationStatus: async (organizationId, status) => {
+        const r = await fetch(`${apiBase}/auth/platform/organizations/${encodeURIComponent(organizationId)}/status`, {
+            ...getFetchOptions(),
+            method: 'PATCH',
+            body: JSON.stringify({ status }),
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.error || 'Organization status update failed');
+        return data;
+    },
+
     getPlatformOwnerInvitations: async () => {
         const r = await fetch(`${apiBase}/auth/platform/owner-invitations`, getFetchOptions());
         const data = await r.json();

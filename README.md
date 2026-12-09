@@ -45,6 +45,8 @@ Role boundaries:
 
 Platform administrators can use investigation pages only if separately assigned to a project. A user with no project assignment sees account/access controls, not investigation navigation. Login and invitation signup are the only unauthenticated pages; all other paths require a valid session.
 
+Platform administrators can suspend or reactivate any organization and archive it reversibly. Suspension and archival revoke pending invitations and block member access, project APIs, and organization API keys. Active investigations are paused during either action; restoring access does not automatically resume them. Permanent organization deletion is intentionally unavailable so case records are not erased accidentally.
+
 ## Database migrations
 
 Versioned PostgreSQL migrations live in `database/migrations/`; the Neo4j schema is defined alongside them there. `ai_engine/main.py` applies both stores before starting Celery or the pipeline dispatcher. The Express service uses the same migration files and migration ledger, so concurrent service startup is serialized and already-applied versions are skipped. A migration failure stops startup instead of being logged and ignored. Existing setup and one-off migration scripts remain as compatibility entry points to the shared runner.

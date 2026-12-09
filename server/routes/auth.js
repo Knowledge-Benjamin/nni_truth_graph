@@ -98,13 +98,18 @@ function requireOrganizationManager(parameter = 'organizationId') {
         }
         try {
             const result = await req.app.locals.pgPool.query(
-                `SELECT role FROM organization_memberships
-                 WHERE organization_id = $1 AND user_id = $2`,
+                `SELECT om.role, o.status
+                 FROM organization_memberships om
+                 JOIN organizations o ON o.id = om.organization_id
+                 WHERE om.organization_id = $1 AND om.user_id = $2`,
                 [organizationId, req.user.id]
             );
             const role = result.rows[0]?.role;
             if (!['owner', 'admin'].includes(role)) {
                 return res.status(403).json({ error: 'Organization owner or admin access required' });
+            }
+            if (result.rows[0].status !== 'active') {
+                return res.status(423).json({ error: 'Organization is suspended or archived' });
             }
             req.organizationRole = role;
             return next();
@@ -186,7 +191,7 @@ router.get('/workspaces', authenticateAdmin, async (req, res) => {
                JOIN organizations o ON o.id = p.organization_id
                LEFT JOIN project_memberships pm
                  ON pm.project_id = p.id AND pm.user_id = $1
-               WHERE pm.user_id IS NOT NULL
+               WHERE pm.user_id IS NOT NULL AND o.status = 'active'
                ORDER BY o.name, p.name`;
         const result = await req.app.locals.pgPool.query(query, [req.user.id]);
         res.json({ workspaces: result.rows });
@@ -198,13 +203,25 @@ router.get('/workspaces', authenticateAdmin, async (req, res) => {
 
 router.get('/organizations', authenticateAdmin, async (req, res) => {
     try {
+        const summary = `
+            o.status, o.created_at, o.suspended_at, o.archived_at, o.updated_at,
+            (SELECT COUNT(*)::integer FROM projects p
+             WHERE p.organization_id = o.id) AS project_count,
+            (SELECT COUNT(DISTINCT om.user_id)::integer FROM organization_memberships om
+             WHERE om.organization_id = o.id) AS member_count,
+            (SELECT string_agg(u.email, ', ' ORDER BY LOWER(u.email))
+             FROM organization_memberships om
+             JOIN auth_users u ON u.id = om.user_id
+             WHERE om.organization_id = o.id AND om.role = 'owner') AS owner_emails,
+            (SELECT COUNT(*)::integer FROM investigations i
+             WHERE i.organization_id = o.id) AS investigation_count`;
         const result = req.user.role === 'admin'
             ? await req.app.locals.pgPool.query(
-                `SELECT id, name, NULL::text AS role
-                 FROM organizations ORDER BY name, id`
+                `SELECT o.id, o.name, NULL::text AS role, ${summary}
+                 FROM organizations o ORDER BY o.name, o.id`
             )
             : await req.app.locals.pgPool.query(
-                `SELECT o.id, o.name, om.role
+                `SELECT o.id, o.name, om.role, ${summary}
                  FROM organizations o
                  JOIN organization_memberships om ON om.organization_id = o.id
                  WHERE om.user_id = $1
@@ -215,6 +232,68 @@ router.get('/organizations', authenticateAdmin, async (req, res) => {
     } catch (error) {
         console.error('[Auth API] Organization listing failed:', error);
         res.status(500).json({ error: 'Failed to list organizations' });
+    }
+});
+
+router.patch('/platform/organizations/:organizationId/status', requireAdmin, async (req, res) => {
+    const organizationId = Number(req.params.organizationId);
+    const status = req.body?.status;
+    if (!Number.isSafeInteger(organizationId) || organizationId <= 0 ||
+        !['active', 'suspended', 'archived'].includes(status)) {
+        return res.status(400).json({ error: 'A valid organization id and lifecycle status are required' });
+    }
+
+    let client;
+    try {
+        client = await req.app.locals.pgPool.connect();
+        await client.query('BEGIN');
+        const organization = await client.query(
+            'SELECT id, status FROM organizations WHERE id = $1 FOR UPDATE',
+            [organizationId]
+        );
+        if (!organization.rows.length) {
+            await client.query('ROLLBACK');
+            return res.status(404).json({ error: 'Organization not found' });
+        }
+
+        let pausedInvestigations = 0;
+        if (status !== 'active') {
+            const paused = await client.query(
+                `UPDATE investigations SET status = 'PAUSED'
+                 WHERE organization_id = $1 AND status = 'ACTIVE'`,
+                [organizationId]
+            );
+            pausedInvestigations = paused.rowCount;
+            await client.query(
+                `UPDATE auth_invites SET revoked_at = NOW()
+                 WHERE organization_id = $1 AND used = FALSE AND revoked_at IS NULL`,
+                [organizationId]
+            );
+        }
+
+        const updated = await client.query(
+            `UPDATE organizations
+             SET status = $2,
+                 suspended_at = CASE WHEN $2 = 'suspended'
+                     THEN COALESCE(suspended_at, NOW()) ELSE NULL END,
+                 archived_at = CASE WHEN $2 = 'archived'
+                     THEN COALESCE(archived_at, NOW()) ELSE NULL END,
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING id, name, status, suspended_at, archived_at, updated_at`,
+            [organizationId, status]
+        );
+        await client.query('COMMIT');
+        res.json({
+            organization: updated.rows[0],
+            paused_investigations: pausedInvestigations,
+        });
+    } catch (error) {
+        if (client) await client.query('ROLLBACK');
+        console.error('[Auth API] Organization lifecycle update failed:', error);
+        res.status(500).json({ error: 'Failed to update organization status' });
+    } finally {
+        client?.release();
     }
 });
 
@@ -531,9 +610,11 @@ router.get('/projects/:projectId/members', authenticateAdmin, async (req, res) =
 
     try {
         const project = await req.app.locals.pgPool.query(
-            `SELECT p.organization_id, om.role AS organization_role,
+            `SELECT p.organization_id, o.status AS organization_status,
+                    om.role AS organization_role,
                     requester.role AS project_role
              FROM projects p
+             JOIN organizations o ON o.id = p.organization_id
              LEFT JOIN organization_memberships om
                ON om.organization_id = p.organization_id AND om.user_id = $2
              LEFT JOIN project_memberships requester
@@ -543,6 +624,9 @@ router.get('/projects/:projectId/members', authenticateAdmin, async (req, res) =
         );
         if (!project.rows.length) return res.status(404).json({ error: 'Project not found' });
         const access = project.rows[0];
+        if (access.organization_status !== 'active') {
+            return res.status(423).json({ error: 'Organization is suspended or archived' });
+        }
         if (!['owner', 'admin'].includes(access.organization_role) &&
             access.project_role !== 'manager') {
             return res.status(403).json({ error: 'Project manager access required' });
@@ -571,9 +655,11 @@ router.get('/projects/:projectId/invitations', authenticateAdmin, async (req, re
 
     try {
         const access = await req.app.locals.pgPool.query(
-            `SELECT p.organization_id, om.role AS organization_role,
+            `SELECT p.organization_id, o.status AS organization_status,
+                    om.role AS organization_role,
                     pm.role AS project_role
              FROM projects p
+             JOIN organizations o ON o.id = p.organization_id
              LEFT JOIN organization_memberships om
                ON om.organization_id = p.organization_id AND om.user_id = $2
              LEFT JOIN project_memberships pm
@@ -583,6 +669,9 @@ router.get('/projects/:projectId/invitations', authenticateAdmin, async (req, re
         );
         if (!access.rows.length) return res.status(404).json({ error: 'Project not found' });
         const role = access.rows[0];
+        if (role.organization_status !== 'active') {
+            return res.status(423).json({ error: 'Organization is suspended or archived' });
+        }
         if (!['owner', 'admin'].includes(role.organization_role) &&
             role.project_role !== 'manager') {
             return res.status(403).json({ error: 'Project manager access required' });
@@ -623,9 +712,11 @@ router.post('/projects/:projectId/members', authenticateAdmin, async (req, res) 
     try {
         await client.query('BEGIN');
         const project = await client.query(
-            `SELECT p.organization_id, om.role AS organization_role,
+            `SELECT p.organization_id, o.status AS organization_status,
+                    om.role AS organization_role,
                     requester.role AS project_role
              FROM projects p
+             JOIN organizations o ON o.id = p.organization_id
              LEFT JOIN organization_memberships om
                ON om.organization_id = p.organization_id AND om.user_id = $2
              LEFT JOIN project_memberships requester
@@ -638,6 +729,10 @@ router.post('/projects/:projectId/members', authenticateAdmin, async (req, res) 
             return res.status(404).json({ error: 'Project not found' });
         }
         const access = project.rows[0];
+        if (access.organization_status !== 'active') {
+            await client.query('ROLLBACK');
+            return res.status(423).json({ error: 'Organization is suspended or archived' });
+        }
         const orgManager = ['owner', 'admin'].includes(access.organization_role);
         const projectManager = access.project_role === 'manager';
         if (!orgManager && !projectManager) {
@@ -705,9 +800,11 @@ router.patch('/projects/:projectId/members/:userId', authenticateAdmin, async (r
     try {
         await client.query('BEGIN');
         const project = await client.query(
-            `SELECT p.organization_id, om.role AS organization_role,
+            `SELECT p.organization_id, o.status AS organization_status,
+                    om.role AS organization_role,
                     requester.role AS project_role
              FROM projects p
+             JOIN organizations o ON o.id = p.organization_id
              LEFT JOIN organization_memberships om
                ON om.organization_id = p.organization_id AND om.user_id = $2
              LEFT JOIN project_memberships requester
@@ -720,6 +817,10 @@ router.patch('/projects/:projectId/members/:userId', authenticateAdmin, async (r
             return res.status(404).json({ error: 'Project not found' });
         }
         const access = project.rows[0];
+        if (access.organization_status !== 'active') {
+            await client.query('ROLLBACK');
+            return res.status(423).json({ error: 'Organization is suspended or archived' });
+        }
         const orgManager = ['owner', 'admin'].includes(access.organization_role);
         const projectManager = access.project_role === 'manager';
         if (!orgManager && !projectManager) {
@@ -778,9 +879,11 @@ router.delete('/projects/:projectId/members/:userId', authenticateAdmin, async (
     try {
         await client.query('BEGIN');
         const project = await client.query(
-            `SELECT p.organization_id, om.role AS organization_role,
+            `SELECT p.organization_id, o.status AS organization_status,
+                    om.role AS organization_role,
                     requester.role AS project_role
              FROM projects p
+             JOIN organizations o ON o.id = p.organization_id
              LEFT JOIN organization_memberships om
                ON om.organization_id = p.organization_id AND om.user_id = $2
              LEFT JOIN project_memberships requester
@@ -793,6 +896,10 @@ router.delete('/projects/:projectId/members/:userId', authenticateAdmin, async (
             return res.status(404).json({ error: 'Project not found' });
         }
         const access = project.rows[0];
+        if (access.organization_status !== 'active') {
+            await client.query('ROLLBACK');
+            return res.status(423).json({ error: 'Organization is suspended or archived' });
+        }
         if (!['owner', 'admin'].includes(access.organization_role) &&
             access.project_role !== 'manager') {
             await client.query('ROLLBACK');
@@ -926,15 +1033,21 @@ router.post('/invite', authenticateAdmin, async (req, res) => {
         const pgClient = await req.app.locals.pgPool.connect();
         try {
             const membership = (await pgClient.query(
-                `SELECT role FROM organization_memberships
-                 WHERE organization_id = $1 AND user_id = $2`,
+                `SELECT om.role, o.status
+                 FROM organizations o
+                 LEFT JOIN organization_memberships om
+                   ON om.organization_id = o.id AND om.user_id = $2
+                 WHERE o.id = $1`,
                 [organizationId, req.user.id]
             )).rows[0];
+            if (!membership) return res.status(404).json({ error: 'Organization not found' });
             let project = null;
             if (projectId !== null) {
                 project = (await pgClient.query(
-                    `SELECT p.organization_id, pm.role AS project_role
+                    `SELECT p.organization_id, o.status,
+                            pm.role AS project_role
                      FROM projects p
+                     JOIN organizations o ON o.id = p.organization_id
                      LEFT JOIN project_memberships pm
                        ON pm.project_id = p.id AND pm.user_id = $2
                      WHERE p.id = $1`,
@@ -945,6 +1058,9 @@ router.post('/invite', authenticateAdmin, async (req, res) => {
                 }
             }
 
+            if (membership.status !== 'active' || (project && project.status !== 'active')) {
+                return res.status(423).json({ error: 'Organization is suspended or archived' });
+            }
             const orgManager = ['owner', 'admin'].includes(membership?.role);
             const projectManager = project?.project_role === 'manager';
             if (!orgManager && !projectManager) {
@@ -998,7 +1114,8 @@ router.get('/verify-invite', async (req, res) => {
                 `SELECT i.email, i.organization_role, i.project_id, i.project_role,
                         o.name AS organization_name, p.name AS project_name
                  FROM auth_invites i
-                 LEFT JOIN organizations o ON o.id = i.organization_id
+                 JOIN organizations o
+                   ON o.id = i.organization_id AND o.status = 'active'
                  LEFT JOIN projects p ON p.id = i.project_id
                  WHERE i.token = $1 AND i.used = FALSE
                    AND i.revoked_at IS NULL AND i.expires_at > NOW()`,
@@ -1025,9 +1142,14 @@ router.post('/accept-invite', authenticateAdmin, async (req, res) => {
     try {
         await client.query('BEGIN');
         const result = await client.query(
-            `SELECT id, email, organization_id, organization_role, project_id, project_role
-             FROM auth_invites
-             WHERE token = $1 AND used = FALSE AND revoked_at IS NULL AND expires_at > NOW()
+            `SELECT i.id, i.email, i.organization_id, i.organization_role,
+                    i.project_id, i.project_role
+             FROM auth_invites i
+             WHERE i.token = $1 AND i.used = FALSE AND i.revoked_at IS NULL AND i.expires_at > NOW()
+               AND EXISTS (
+                   SELECT 1 FROM organizations o
+                   WHERE o.id = i.organization_id AND o.status = 'active'
+               )
              FOR UPDATE`,
             [token]
         );
@@ -1081,10 +1203,15 @@ router.post('/register', async (req, res) => {
             await pgClient.query('BEGIN');
 
             const inviteRes = await pgClient.query(
-                `SELECT id, email, organization_id, organization_role, project_id, project_role
-                 FROM auth_invites
-                 WHERE token = $1 AND used = false
-                   AND revoked_at IS NULL AND expires_at > NOW()
+                `SELECT i.id, i.email, i.organization_id, i.organization_role,
+                        i.project_id, i.project_role
+                 FROM auth_invites i
+                 WHERE i.token = $1 AND used = false
+                   AND i.revoked_at IS NULL AND i.expires_at > NOW()
+                   AND EXISTS (
+                       SELECT 1 FROM organizations o
+                       WHERE o.id = i.organization_id AND o.status = 'active'
+                   )
                  FOR UPDATE`,
                 [token]
             );

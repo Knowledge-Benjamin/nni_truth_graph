@@ -25,10 +25,11 @@ function requireProjectAccess({ requireProject = false, write = false } = {}) {
                 `SELECT p.id AS project_id, p.organization_id,
                         pm.role AS project_role
                  FROM projects p
+                   JOIN organizations o ON o.id = p.organization_id
                  LEFT JOIN project_memberships pm
                    ON pm.project_id = p.id
                   AND pm.user_id = $1
-                 WHERE pm.user_id IS NOT NULL
+                   WHERE pm.user_id IS NOT NULL AND o.status = 'active'
                    AND ($2::integer IS NULL OR p.id = $2)
                  ORDER BY p.id
                  LIMIT 2`,
