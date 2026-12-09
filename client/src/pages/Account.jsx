@@ -1,10 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { authApi } from '../api/auth';
-import { Settings, Link as LinkIcon, LogOut } from 'lucide-react';
+import { Building2, Copy, Link as LinkIcon, Settings, ShieldCheck } from 'lucide-react';
 
 export default function Account() {
-    const navigate = useNavigate();
     const [currentPassword, setCurrentPassword] = useState('');
     const [newPassword, setNewPassword] = useState('');
     const [message, setMessage] = useState({ text: '', type: '' });
@@ -17,6 +15,7 @@ export default function Account() {
     const [organizationName, setOrganizationName] = useState('');
     const [projectName, setProjectName] = useState('');
     const [organizationId, setOrganizationId] = useState('');
+    const [inviteCopied, setInviteCopied] = useState(false);
     const [workspaceLoading, setWorkspaceLoading] = useState(false);
     const [inviteProjectId, setInviteProjectId] = useState(
         () => window.localStorage.getItem('selectedProjectId') || ''
@@ -49,11 +48,6 @@ export default function Account() {
         loadAccountWorkspaces();
     }, []);
 
-    const handleLogout = async () => {
-        await authApi.logout().catch(() => {});
-        navigate('/login');
-    };
-
     const handlePasswordChange = async (e) => {
         e.preventDefault();
         setLoading(true);
@@ -84,6 +78,16 @@ export default function Account() {
             setMessage({ text: err.message || 'Failed to generate invite.', type: 'error' });
         } finally {
             setInviteLoading(false);
+        }
+    };
+
+    const handleCopyInvite = async () => {
+        try {
+            await navigator.clipboard.writeText(inviteLink);
+            setInviteCopied(true);
+            setTimeout(() => setInviteCopied(false), 1800);
+        } catch (error) {
+            setMessage({ text: 'Could not copy the invitation link. Copy it from the field instead.', type: 'error' });
         }
     };
 
@@ -126,156 +130,131 @@ export default function Account() {
     };
 
     return (
-        <div style={{ padding: '40px', maxWidth: '600px', margin: '0 auto', color: 'white' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '30px' }}>
-                <Settings size={28} color="#00f2fe" />
-                <h1 style={{ margin: 0 }}>Account Settings</h1>
-            </div>
+        <div className="account-page">
+            <header className="account-page-header">
+                <span className="account-page-icon"><Settings size={18} /></span>
+                <div>
+                    <p className="account-eyebrow">Workspace settings</p>
+                    <h1>Account</h1>
+                    <p>Manage your sign-in security and organization access.</p>
+                </div>
+            </header>
 
             {message.text && (
-                <div role={message.type === 'error' ? 'alert' : 'status'} style={{
-                    padding: '10px', borderRadius: '6px', marginBottom: '20px', fontSize: '14px',
-                    background: message.type === 'error' ? 'rgba(239, 68, 68, 0.1)' : 'rgba(34, 197, 94, 0.1)',
-                    color: message.type === 'error' ? '#ef4444' : '#22c55e',
-                    border: `1px solid ${message.type === 'error' ? 'rgba(239, 68, 68, 0.2)' : 'rgba(34, 197, 94, 0.2)'}`
-                }}>
+                <div className={`account-message ${message.type}`} role={message.type === 'error' ? 'alert' : 'status'}>
                     {message.text}
                 </div>
             )}
 
-            {/* Change Password Panel */}
-            <div style={{ background: '#111', padding: '30px', borderRadius: '12px', border: '1px solid #333', marginBottom: '30px' }}>
-                <h2 style={{ fontSize: '18px', marginBottom: '20px', borderBottom: '1px solid #222', paddingBottom: '10px' }}>Change Password</h2>
-
-                <form onSubmit={handlePasswordChange} style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
+            <section className="account-card">
+                <div className="account-card-heading">
                     <div>
-                        <label style={{ display: 'block', marginBottom: '5px', fontSize: '12px', color: '#888' }}>Current Password</label>
-                        <input type="password" required value={currentPassword} onChange={e => setCurrentPassword(e.target.value)}
-                            style={{ width: '100%', padding: '10px', background: '#222', border: '1px solid #444', color: 'white', borderRadius: '6px' }} />
+                        <h2>Sign-in security</h2>
+                        <p>Update the password used to access your workspace.</p>
                     </div>
-                    <div>
-                        <label style={{ display: 'block', marginBottom: '5px', fontSize: '12px', color: '#888' }}>New Password</label>
-                        <input type="password" required minLength={8} value={newPassword} onChange={e => setNewPassword(e.target.value)}
-                            style={{ width: '100%', padding: '10px', background: '#222', border: '1px solid #444', color: 'white', borderRadius: '6px' }} />
-                    </div>
-                    <button type="submit" disabled={loading}
-                        style={{ alignSelf: 'flex-start', padding: '10px 20px', background: '#222', color: 'white', border: '1px solid #444', borderRadius: '6px', cursor: 'pointer' }}>
-                        {loading ? 'Updating...' : 'Update Password'}
-                    </button>
-                </form>
-            </div>
-
-            {isAdmin && <div style={{ background: '#111', padding: '30px', borderRadius: '12px', border: '1px solid #333', marginBottom: '30px' }}>
-                <h2 style={{ fontSize: '18px', marginBottom: '10px', borderBottom: '1px solid #222', paddingBottom: '10px' }}>Create Workspace</h2>
-                <p style={{ fontSize: '14px', color: '#888', marginBottom: '20px' }}>Create an organization, then create a project where members can collaborate on investigations and evidence.</p>
-
-                <form onSubmit={handleCreateOrganization} style={{ display: 'flex', gap: 12, marginBottom: 20 }}>
-                    <input
-                        aria-label="New organization name"
-                        required
-                        maxLength={200}
-                        value={organizationName}
-                        onChange={event => setOrganizationName(event.target.value)}
-                        placeholder="Organization name"
-                        style={{ flex: 1, padding: 10, background: '#222', border: '1px solid #444', color: 'white', borderRadius: 6 }}
-                    />
-                    <button type="submit" disabled={workspaceLoading}
-                        style={{ padding: '10px 16px', background: '#2563eb', color: 'white', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
-                        Create Organization
-                    </button>
-                </form>
-
-                <form onSubmit={handleCreateProject} style={{ display: 'flex', gap: 12 }}>
-                    <select
-                        aria-label="Organization for new project"
-                        required
-                        value={organizationId}
-                        onChange={event => setOrganizationId(event.target.value)}
-                        style={{ flex: 1, padding: 10, background: '#222', border: '1px solid #444', color: 'white', borderRadius: 6 }}
-                    >
-                        <option value="">Select an organization</option>
-                        {organizations.map(organization => (
-                            <option key={organization.id} value={String(organization.id)}>{organization.name}</option>
-                        ))}
-                    </select>
-                    <input
-                        aria-label="New project name"
-                        required
-                        maxLength={200}
-                        value={projectName}
-                        onChange={event => setProjectName(event.target.value)}
-                        placeholder="Project name"
-                        style={{ flex: 1, padding: 10, background: '#222', border: '1px solid #444', color: 'white', borderRadius: 6 }}
-                    />
-                    <button type="submit" disabled={workspaceLoading || !organizationId}
-                        style={{ padding: '10px 16px', background: '#047857', color: 'white', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
-                        Create Project
-                    </button>
-                </form>
-            </div>}
-
-            {/* Admin Invites Panel */}
-            {isAdmin && <div style={{ background: '#111', padding: '30px', borderRadius: '12px', border: '1px solid #333' }}>
-                <h2 style={{ fontSize: '18px', marginBottom: '10px', borderBottom: '1px solid #222', paddingBottom: '10px' }}>Invite Project Member</h2>
-                <p style={{ fontSize: '14px', color: '#888', marginBottom: '20px' }}>Invites grant access only to the selected project and expire after seven days.</p>
-
-                <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
-                    <select
-                        aria-label="Project for invitation"
-                        value={inviteProjectId}
-                        onChange={event => setInviteProjectId(event.target.value)}
-                        style={{ flex: 1, padding: 10, background: '#222', border: '1px solid #444', color: 'white', borderRadius: 6 }}
-                    >
-                        <option value="">Select a project</option>
-                        {workspaces.map(project => (
-                            <option key={project.project_id} value={String(project.project_id)}>
-                                {project.organization_name} / {project.project_name}
-                            </option>
-                        ))}
-                    </select>
-                    <select
-                        aria-label="Project role"
-                        value={inviteRole}
-                        onChange={event => setInviteRole(event.target.value)}
-                        style={{ padding: 10, background: '#222', border: '1px solid #444', color: 'white', borderRadius: 6 }}
-                    >
-                        <option value="analyst">Analyst</option>
-                        <option value="viewer">Viewer</option>
-                    </select>
+                    <ShieldCheck size={18} />
                 </div>
-
-                <button onClick={handleGenerateInvite} disabled={inviteLoading || !inviteProjectId}
-                    style={{ padding: '10px 20px', background: 'linear-gradient(90deg, #4facfe 0%, #00f2fe 100%)', color: 'white', border: 'none', borderRadius: '6px', cursor: 'pointer', fontWeight: 'bold' }}>
-                    {inviteLoading ? 'Generating...' : 'Generate Invite Link'}
-                </button>
-
-                {inviteLink && (
-                    <div style={{ marginTop: '20px', padding: '15px', background: '#222', border: '1px dashed #555', borderRadius: '6px', display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <LinkIcon size={16} color="#00f2fe" />
-                        <input type="text" readOnly value={inviteLink} style={{ flex: 1, background: 'transparent', border: 'none', color: '#00f2fe', outline: 'none' }} />
-                        <button onClick={() => navigator.clipboard.writeText(inviteLink)} style={{ background: '#333', color: 'white', border: 'none', padding: '5px 10px', borderRadius: '4px', cursor: 'pointer', fontSize: '12px' }}>
-                            Copy
+                <form onSubmit={handlePasswordChange} className="account-form">
+                    <label htmlFor="current-password">Current password</label>
+                    <input id="current-password" type="password" autoComplete="current-password" required
+                        value={currentPassword} onChange={event => setCurrentPassword(event.target.value)} />
+                    <label htmlFor="new-password">New password</label>
+                    <input id="new-password" type="password" autoComplete="new-password" required minLength={8}
+                        value={newPassword} onChange={event => setNewPassword(event.target.value)} />
+                    <div className="account-form-actions">
+                        <button type="submit" className="btn btn-primary" disabled={loading}>
+                            {loading ? 'Updating…' : 'Update password'}
                         </button>
                     </div>
-                )}
-            </div>}
-            {/* Logout */}
-            <div style={{ marginTop: 30 }}>
-                <button
-                    onClick={handleLogout}
-                    style={{
-                        display: 'flex', alignItems: 'center', gap: 8,
-                        padding: '11px 20px', borderRadius: 8, border: '1px solid rgba(239,68,68,0.3)',
-                        background: 'rgba(239,68,68,0.08)', color: '#f87171',
-                        cursor: 'pointer', fontSize: 14, fontWeight: 600, transition: 'all 0.2s'
-                    }}
-                    onMouseEnter={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.18)'; }}
-                    onMouseLeave={e => { e.currentTarget.style.background = 'rgba(239,68,68,0.08)'; }}
-                >
-                    <LogOut size={15} />
-                    Sign Out
-                </button>
-            </div>
+                </form>
+            </section>
+
+            {isAdmin && (
+                <>
+                    <section className="account-card">
+                        <div className="account-card-heading">
+                            <div>
+                                <h2>Organizations and projects</h2>
+                                <p>Projects separate investigation work and member access.</p>
+                            </div>
+                            <Building2 size={18} />
+                        </div>
+                        <form onSubmit={handleCreateOrganization} className="account-inline-form">
+                            <label className="account-field">
+                                <span>New organization</span>
+                                <input required maxLength={200} value={organizationName}
+                                    onChange={event => setOrganizationName(event.target.value)}
+                                    placeholder="Organization name" />
+                            </label>
+                            <button type="submit" className="btn btn-secondary" disabled={workspaceLoading}>
+                                Create organization
+                            </button>
+                        </form>
+                        <form onSubmit={handleCreateProject} className="account-inline-form">
+                            <label className="account-field">
+                                <span>Organization</span>
+                                <select required value={organizationId} onChange={event => setOrganizationId(event.target.value)}>
+                                    <option value="">Select an organization</option>
+                                    {organizations.map(organization => (
+                                        <option key={organization.id} value={String(organization.id)}>{organization.name}</option>
+                                    ))}
+                                </select>
+                            </label>
+                            <label className="account-field">
+                                <span>New project</span>
+                                <input required maxLength={200} value={projectName}
+                                    onChange={event => setProjectName(event.target.value)}
+                                    placeholder="Project name" />
+                            </label>
+                            <button type="submit" className="btn btn-primary" disabled={workspaceLoading || !organizationId}>
+                                Create project
+                            </button>
+                        </form>
+                    </section>
+
+                    <section className="account-card">
+                        <div className="account-card-heading">
+                            <div>
+                                <h2>Invite a project member</h2>
+                                <p>Invitations grant access to one project and expire after seven days.</p>
+                            </div>
+                            <LinkIcon size={18} />
+                        </div>
+                        <div className="account-inline-form">
+                            <label className="account-field">
+                                <span>Project</span>
+                                <select value={inviteProjectId} onChange={event => setInviteProjectId(event.target.value)}>
+                                    <option value="">Select a project</option>
+                                    {workspaces.map(project => (
+                                        <option key={project.project_id} value={String(project.project_id)}>
+                                            {project.organization_name} / {project.project_name}
+                                        </option>
+                                    ))}
+                                </select>
+                            </label>
+                            <label className="account-field role-field">
+                                <span>Access</span>
+                                <select value={inviteRole} onChange={event => setInviteRole(event.target.value)}>
+                                    <option value="analyst">Analyst</option>
+                                    <option value="viewer">Viewer</option>
+                                </select>
+                            </label>
+                            <button onClick={handleGenerateInvite} className="btn btn-primary"
+                                disabled={inviteLoading || !inviteProjectId}>
+                                {inviteLoading ? 'Creating link…' : 'Create invite link'}
+                            </button>
+                        </div>
+                        {inviteLink && (
+                            <div className="account-invite-link">
+                                <input aria-label="Invitation link" readOnly value={inviteLink} />
+                                <button type="button" className="btn btn-secondary" onClick={handleCopyInvite}>
+                                    <Copy size={14} /> {inviteCopied ? 'Copied' : 'Copy link'}
+                                </button>
+                            </div>
+                        )}
+                    </section>
+                </>
+            )}
         </div>
     );
 }

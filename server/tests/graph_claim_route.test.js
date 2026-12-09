@@ -262,6 +262,111 @@ test('captured source endpoint can return the original transcript separately fro
   assert.equal(res.headers['X-Document-Text-Origin'], 'SPEECH_TO_TEXT');
 });
 
+test('project contradictions are limited to the selected investigation', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/contradictions' && layer.route.methods.get
+  );
+  assert.ok(route);
+  const calls = [];
+  const req = {
+    query: {},
+    user: { role: 'analyst' },
+    projectContext: { projectId: 7, organizationId: 3 },
+    investigationContext: { investigationId: 41 },
+    app: {
+      locals: {
+        pgPool: {
+          async query(query, params) {
+            calls.push({ query, params });
+            return calls.length === 1
+              ? { rows: [], rowCount: 0 }
+              : { rows: [{ total: '0' }], rowCount: 1 };
+          },
+        },
+      },
+    },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  const handler = route.route.stack.find(layer => layer.method === 'get').handle;
+
+  await handler(req, res);
+
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.match(call.query, /ru\.investigation_id = \$3/);
+    assert.deepEqual(call.params.slice(0, 3), [7, 3, 41]);
+  }
+  assert.deepEqual(calls[0].params.slice(3), [0, 50]);
+  assert.equal(res.body.total, 0);
+});
+
+test('project contradictions require an explicitly selected investigation', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/contradictions' && layer.route.methods.get
+  );
+  const req = {
+    query: {},
+    user: { role: 'analyst' },
+    projectContext: { projectId: 7, organizationId: 3 },
+    app: { locals: { pgPool: { query() { throw new Error('must not query'); } } } },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  const handler = route.route.stack.find(layer => layer.method === 'get').handle;
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.error, /Select an investigation/);
+});
+
+test('project review queue is limited to the selected investigation', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/human-review' && layer.route.methods.get
+  );
+  assert.ok(route);
+  const calls = [];
+  const client = {
+    async query(query, params) {
+      calls.push({ query, params });
+      return calls.length === 1
+        ? { rows: [], rowCount: 0 }
+        : { rows: [{ count: '0' }], rowCount: 1 };
+    },
+    release() {},
+  };
+  const req = {
+    query: { page: '1', limit: '10' },
+    user: { role: 'analyst' },
+    projectContext: { projectId: 7, organizationId: 3 },
+    investigationContext: { investigationId: 41 },
+    app: { locals: { pgPool: { connect: async () => client } } },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  const handler = route.route.stack.find(layer => layer.method === 'get').handle;
+
+  await handler(req, res);
+
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.match(call.query, /ru\.investigation_id = \$3/);
+    assert.deepEqual(call.params.slice(0, 3), [7, 3, 41]);
+  }
+  assert.deepEqual(calls[0].params.slice(3), [10, 0]);
+  assert.equal(res.body.total, 0);
+});
+
 test('project graph search reads only committed rows from the selected investigation', async () => {
   const route = graphRouter.stack.find(
     layer => layer.route?.path === '/search' && layer.route.methods.get

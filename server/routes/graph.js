@@ -1671,6 +1671,7 @@ router.get('/contradictions', async (req, res) => {
     const skip = parseInt(req.query.skip || '0');
     const limit = parseInt(req.query.limit || '50');
     if (!isSystemAdmin(req)) {
+        if (!requireInvestigationScope(req, res)) return;
         if (!Number.isInteger(skip) || skip < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
             return res.status(400).json({ error: 'Invalid pagination' });
         }
@@ -1693,10 +1694,11 @@ router.get('/contradictions', async (req, res) => {
                    AND cp.neo4j_stance = 'CONTRADICTS'
                    AND ec.lifecycle = 'DISPUTED'
                    AND ${PROJECT_SOURCE_SCOPE}
+                   AND ru.investigation_id = $3
                  GROUP BY ec.subject, ec.predicate
                  ORDER BY MAX(ec.created_at) DESC
-                 OFFSET $3 LIMIT $4`,
-                [...projectScopeParams(req), skip, limit]
+                 OFFSET $4 LIMIT $5`,
+                [...projectScopeParams(req), req.investigationContext.investigationId, skip, limit]
             );
             const count = await pgPool(req).query(
                 `SELECT COUNT(*) AS total
@@ -1710,9 +1712,10 @@ router.get('/contradictions', async (req, res) => {
                        AND cp.neo4j_stance = 'CONTRADICTS'
                        AND ec.lifecycle = 'DISPUTED'
                        AND ${PROJECT_SOURCE_SCOPE}
+                       AND ru.investigation_id = $3
                      GROUP BY ec.subject, ec.predicate
                  ) controversies`,
-                projectScopeParams(req)
+                [...projectScopeParams(req), req.investigationContext.investigationId]
             );
             return res.json({
                 skip, limit, total: Number(count.rows[0].total),
@@ -1828,11 +1831,17 @@ router.get('/human-review', async (req, res) => {
     const limit = parseInt(req.query.limit || '20');
     const offset = (page - 1) * limit;
 
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
+
     try {
         const client = await pgPool(req).connect();
         try {
-            const scopeParams = isSystemAdmin(req) ? [] : projectScopeParams(req);
-            const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
+            const scopeParams = isSystemAdmin(req)
+                ? []
+                : [...projectScopeParams(req), req.investigationContext.investigationId];
+            const scopeSql = isSystemAdmin(req)
+                ? ''
+                : `AND ${PROJECT_SOURCE_SCOPE} AND ru.investigation_id = $3`;
             const limitParam = scopeParams.length + 1;
             const { rows } = await client.query(`
         SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
@@ -1864,8 +1873,9 @@ router.get('/human-review', async (req, res) => {
                      JOIN raw_articles ra ON ra.id = ec.article_id
                      JOIN raw_urls ru ON ru.id = ra.url_id
                      WHERE ec.status = 'HUMAN_REVIEW'
-                       AND ${PROJECT_SOURCE_SCOPE}`,
-                    projectScopeParams(req)
+                       AND ${PROJECT_SOURCE_SCOPE}
+                       AND ru.investigation_id = $3`,
+                    [...projectScopeParams(req), req.investigationContext.investigationId]
                 );
 
             if (isSystemAdmin(req)) {
@@ -1926,13 +1936,18 @@ router.post('/human-review/:id/resolve', async (req, res) => {
 
     if (!['APPROVE', 'REJECT', 'RETRACT'].includes(decision))
         return res.status(400).json({ error: 'decision must be APPROVE, REJECT, or RETRACT' });
+    if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
     const client = await pgPool(req).connect();
 
     try {
         await client.query('BEGIN');
-        const scopeSql = isSystemAdmin(req) ? '' : `AND ${PROJECT_SOURCE_SCOPE}`;
-        const scopeParams = isSystemAdmin(req) ? [] : projectScopeParams(req);
+        const scopeSql = isSystemAdmin(req)
+            ? ''
+            : `AND ${PROJECT_SOURCE_SCOPE} AND ru.investigation_id = $3`;
+        const scopeParams = isSystemAdmin(req)
+            ? []
+            : [...projectScopeParams(req), req.investigationContext.investigationId];
         const idParam = scopeParams.length + 1;
         const existingClaim = await client.query(`
             SELECT ec.id, ec.subject, ec.claim_statement, ec.predicate, ec.object_entity,

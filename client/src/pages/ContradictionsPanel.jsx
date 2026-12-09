@@ -1,24 +1,46 @@
 import React, { useState, useEffect } from 'react';
 import { GitMerge, ArrowRight, ShieldAlert, GitCommit, FileText, CheckCircle2 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import { api } from '../api';
 import { formatDistanceToNow } from 'date-fns';
 
 export default function ContradictionsPanel() {
     const [controversies, setControversies] = useState([]);
     const [loading, setLoading] = useState(true);
+    const [error, setError] = useState('');
 
-    useEffect(() => {
-        api.getControversies()
-            .then(data => setControversies(Array.isArray(data) ? data : data?.items ?? []))
-            .catch(console.error)
-            .finally(() => setLoading(false));
-    }, []);
+    const loadControversies = async () => {
+        setLoading(true);
+        setError('');
+        try {
+            const data = await api.getControversies();
+            setControversies(Array.isArray(data) ? data : data?.items ?? []);
+        } catch (loadError) {
+            console.error('Failed to load investigation conflicts:', loadError);
+            setError(loadError.message || 'Unable to load conflicts for this investigation.');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    useEffect(() => { loadControversies(); }, []);
 
     if (loading) {
         return (
-            <div className="state-container" style={{opacity: 0.5}}>
-                <GitMerge size={64} style={{color: 'var(--color-warning)', animation: 'spin 1s linear infinite', marginBottom: '8px'}} />
-                <p>Loading Epistemic Disputes...</p>
+            <div className="state-container" role="status">
+                <GitMerge size={30} style={{color: 'var(--color-warning)', animation: 'spin 1s linear infinite', marginBottom: '8px'}} />
+                <p>Loading conflicts…</p>
+            </div>
+        );
+    }
+
+    if (error) {
+        return (
+            <div className="state-container">
+                <ShieldAlert size={30} style={{color: 'var(--color-danger)', marginBottom: '8px'}} />
+                <h2 className="app-title">Conflicts unavailable</h2>
+                <p role="alert">{error}</p>
+                <button className="btn btn-secondary" type="button" onClick={loadControversies}>Try again</button>
             </div>
         );
     }
@@ -26,9 +48,9 @@ export default function ContradictionsPanel() {
     if (controversies.length === 0) {
         return (
             <div className="state-container">
-                <CheckCircle2 size={64} style={{color: 'var(--color-success)', opacity: 0.5, marginBottom: '8px'}} />
-                <h2 className="app-title" style={{color: 'var(--text-primary)', marginBottom: '8px'}}>Consensus Reached</h2>
-                <p>No open contradictions detected in the graph.</p>
+                <CheckCircle2 size={30} style={{color: 'var(--color-success)', marginBottom: '8px'}} />
+                <h2 className="app-title">No conflicts found</h2>
+                <p>There are no conflicting claims in this investigation.</p>
             </div>
         );
     }
@@ -38,12 +60,11 @@ export default function ContradictionsPanel() {
             <div className="page-content">
                 <div className="page-header">
                     <div>
-                        <h2 className="page-title" style={{backgroundImage: 'var(--grad-amber)', WebkitBackgroundClip: 'text', color: 'transparent'}}>
-                            <GitMerge size={64} style={{color: 'var(--color-warning)'}} /> Active Controversies
+                        <h2 className="page-title">
+                            <GitMerge /> Conflicts
                         </h2>
                         <p className="page-subtitle">
-                            Truth does not collapse reality into a single answer. These are entities where
-                            high-signal sources have asserted conflicting facts in the same temporal window.
+                            Claims from sources in this investigation that disagree with one another.
                         </p>
                     </div>
                     <div className="stat-box glass">
@@ -68,7 +89,6 @@ function ControversyCard({ data }) {
 
     return (
         <div className="glass-panel controversy-card">
-            {/* Header */}
             <div className="cv-header">
                 <div className="cv-header-left">
                     <div className="cv-icon-wrap">
@@ -76,7 +96,7 @@ function ControversyCard({ data }) {
                     </div>
                     <div>
                         <div className="cv-meta">
-                            EPISTEMIC FORK <span className="cv-meta-bullet">•</span> Detected {formatDistanceToNow(createdAt)} ago
+                            Conflict found {formatDistanceToNow(createdAt)} ago
                         </div>
                         <h3 className="cv-title">
                             {data.subject} <ArrowRight size={16} style={{color: 'var(--text-muted)'}} /> <span className="cv-title-pred">{data.predicate}</span>
@@ -85,26 +105,25 @@ function ControversyCard({ data }) {
                 </div>
             </div>
 
-            {/* Claims Split View */}
             <div className="cv-split">
                 {claims.map((claim, idx) => (
                     <div key={idx} className="cv-branch" title={claim.id}>
                         <div className="cv-branch-header">
                             <span className="cv-branch-tag">
-                                <GitCommit size={12} /> Branch {idx + 1}
+                                <GitCommit size={12} /> Claim {idx + 1}
                             </span>
                             <span className="cv-branch-signal">
-                                Signal: {Math.round(claim.score * 100)}
+                                Confidence: {Math.round(claim.score * 100)}%
                             </span>
                         </div>
 
                         <div className="cv-branch-text">
-                            "{claim.object}"
+                            {claim.object}
                         </div>
 
-                        <a href={`/claim/${claim.id}`} className="cv-branch-link" target="_blank" rel="noreferrer">
-                            <FileText size={12} /> View Complete Evidence Chain
-                        </a>
+                        <Link to={`/claim/${claim.id}`} className="cv-branch-link">
+                            <FileText size={12} /> View evidence
+                        </Link>
                     </div>
                 ))}
             </div>

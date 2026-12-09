@@ -31,7 +31,7 @@ export const CY_STYLE = [
     { selector: 'node:selected', style: { 'border-width': 4, 'border-color': '#ffffff' } }
 ];
 
-function Investigations({ canWrite = false }) {
+function Investigations({ canWrite = false, canManageSharedSources = false }) {
     const [investigations, setInvestigations] = useState([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
@@ -86,7 +86,7 @@ function Investigations({ canWrite = false }) {
         window.localStorage.setItem('selectedInvestigationId', String(id));
         if (investigation.target) window.localStorage.setItem('selectedInvestigationLabel', investigation.target);
         window.dispatchEvent(new CustomEvent('truth:investigation-changed', {
-            detail: { target: investigation.target || '' },
+            detail: { id, target: investigation.target || '' },
         }));
         setSelectedInvestigation(investigation);
         setSelectedInvId(id);
@@ -146,7 +146,7 @@ function Investigations({ canWrite = false }) {
         } else {
             window.localStorage.removeItem('selectedInvestigationId');
             window.localStorage.removeItem('selectedInvestigationLabel');
-            window.dispatchEvent(new CustomEvent('truth:investigation-changed', { detail: { target: '' } }));
+            window.dispatchEvent(new CustomEvent('truth:investigation-changed', { detail: { id: null, target: '' } }));
             setLeads([]);
             setSelectedInvestigation(null);
         }
@@ -156,7 +156,9 @@ function Investigations({ canWrite = false }) {
         const target = selectedInvestigation?.target || '';
         if (target) window.localStorage.setItem('selectedInvestigationLabel', target);
         else if (!selectedInvId) window.localStorage.removeItem('selectedInvestigationLabel');
-        window.dispatchEvent(new CustomEvent('truth:investigation-changed', { detail: { target } }));
+        window.dispatchEvent(new CustomEvent('truth:investigation-changed', {
+            detail: { id: selectedInvId, target },
+        }));
     }, [selectedInvestigation?.target, selectedInvId]);
 
     useEffect(() => {
@@ -999,7 +1001,12 @@ function Investigations({ canWrite = false }) {
                                             </section>
 
                                             <section style={{ padding: '16px', border: '1px solid #334155', borderRadius: '10px', background: '#0f172a' }}>
-                                                <h3 style={{ margin: '0 0 12px', color: '#f8fafc' }}>Source classification</h3>
+                                                <h3 style={{ margin: '0 0 5px', color: '#f8fafc' }}>Source classification</h3>
+                                                <p className="source-classification-note">
+                                                    {canManageSharedSources
+                                                        ? 'Shared source reference data.'
+                                                        : 'Shared source reference data is managed by workspace administrators.'}
+                                                </p>
                                                 {evidenceSources.length === 0 ? (
                                                     <div style={{ color: '#94a3b8', fontSize: '13px' }}>No sources are attached to this investigation.</div>
                                                 ) : evidenceSources.map(source => {
@@ -1015,12 +1022,14 @@ function Investigations({ canWrite = false }) {
                                                                 value={draft.source_type ?? source.source_type ?? 'UNKNOWN'}
                                                                 onChange={event => setSourceDrafts(current => ({ ...current, [source.id]: { ...current[source.id], source_type: event.target.value.toUpperCase() } }))}
                                                                 placeholder="Source type"
+                                                                disabled={!canManageSharedSources}
                                                                 style={{ minWidth: 0, padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
                                                             />
                                                             <select
                                                                 aria-label={`Anchor type for ${source.name}`}
                                                                 value={draft.anchor_type ?? source.anchor_type ?? 'NONE'}
                                                                 onChange={event => setSourceDrafts(current => ({ ...current, [source.id]: { ...current[source.id], anchor_type: event.target.value } }))}
+                                                                disabled={!canManageSharedSources}
                                                                 style={{ padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
                                                             >
                                                                 {['NONE', 'SOFT', 'REGULATOR', 'COURT', 'REGISTRY'].map(type => <option key={type} value={type}>{type}</option>)}
@@ -1030,9 +1039,12 @@ function Investigations({ canWrite = false }) {
                                                                 value={draft.source_origin_key ?? source.source_origin_key ?? ''}
                                                                 onChange={event => setSourceDrafts(current => ({ ...current, [source.id]: { ...current[source.id], source_origin_key: event.target.value } }))}
                                                                 placeholder="Shared-origin key (optional)"
+                                                                disabled={!canManageSharedSources}
                                                                 style={{ minWidth: 0, padding: '7px', border: '1px solid #334155', borderRadius: '6px', background: '#111827', color: '#f8fafc' }}
                                                             />
-                                                            <button type="button" onClick={() => saveSourceClassification(source)} style={{ padding: '7px 10px', border: '1px solid #334155', borderRadius: '6px', background: '#1d4ed8', color: '#fff', cursor: 'pointer' }}>Save</button>
+                                                            {canManageSharedSources && (
+                                                                <button type="button" onClick={() => saveSourceClassification(source)} style={{ padding: '7px 10px', border: '1px solid #334155', borderRadius: '6px', background: '#1d4ed8', color: '#fff', cursor: 'pointer' }}>Save</button>
+                                                            )}
                                                         </div>
                                                     );
                                                 })}

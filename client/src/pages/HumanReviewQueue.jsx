@@ -33,15 +33,16 @@ export default function HumanReviewQueue({ canResolve = false }) {
             await api.resolveHumanReview(id, decision, 'Manual review via Dashboard');
             setItems(prev => prev.filter(i => i.id !== id));
             setTotal(t => Math.max(0, t - 1));
+            setError('');
         } catch (e) {
-            alert('Failed to resolve claim.');
+            setError(e.message || 'Failed to save the review decision.');
         }
     };
 
     if (loading && items.length === 0) {
         return (
             <div className="state-container">
-                <RefreshCcw size={64} style={{color: 'var(--color-info)', animation: 'spin 1s linear infinite'}} />
+                <RefreshCcw size={30} style={{color: 'var(--color-info)', animation: 'spin 1s linear infinite'}} />
             </div>
         );
     }
@@ -49,7 +50,7 @@ export default function HumanReviewQueue({ canResolve = false }) {
     if (error && items.length === 0) {
         return (
             <div className="state-container">
-                <ShieldAlert size={48} style={{ color: 'var(--color-danger)', marginBottom: 8 }} />
+                <ShieldAlert size={30} style={{ color: 'var(--color-danger)', marginBottom: 8 }} />
                 <h2 className="app-title" style={{ color: 'var(--text-primary)', marginBottom: 8 }}>Review queue unavailable</h2>
                 <p role="alert">{error}</p>
                 <button onClick={loadData} type="button" style={{ marginTop: 16 }}>Retry</button>
@@ -60,9 +61,9 @@ export default function HumanReviewQueue({ canResolve = false }) {
     if (items.length === 0) {
         return (
             <div className="state-container">
-                <ShieldCheck size={64} style={{color: 'var(--color-success)', opacity: 0.5, marginBottom: '8px'}} />
-                <h2 className="app-title" style={{color: 'var(--text-primary)', marginBottom: '8px'}}>Queue is Empty</h2>
-                <p>No claims are currently waiting for review in the selected workspace.</p>
+                <ShieldCheck size={30} style={{color: 'var(--color-success)', marginBottom: '8px'}} />
+                <h2 className="app-title" style={{color: 'var(--text-primary)', marginBottom: '8px'}}>Nothing to review</h2>
+                <p>No claims are waiting for review in this investigation.</p>
             </div>
         );
     }
@@ -72,12 +73,11 @@ export default function HumanReviewQueue({ canResolve = false }) {
             <div className="page-content">
                 <div className="page-header">
                     <div>
-                        <h2 className="page-title" style={{backgroundImage: 'var(--grad-red)', WebkitBackgroundClip: 'text', color: 'transparent'}}>
-                            Needs Review
+                        <h2 className="page-title">
+                            Review queue
                         </h2>
                         <p className="page-subtitle">
-                            These claims triggered high-profile controversies or fell below the required algorithmic confidence thresholds.
-                            Human adjudication dictates the graph's ground truth.
+                            Check the source context and decide whether each claim belongs in the investigation graph.
                         </p>
                     </div>
                     <div className="stat-box">
@@ -143,13 +143,13 @@ function ReviewCard({ item, onResolve, canResolve }) {
             <div className="review-content">
                 <div>
                     <h3 className="review-claim-text">
-                        <span className="review-subject">[ {item.subject} ]</span>
+                        <span className="review-subject">{item.subject}</span>
                         <span className="review-predicate">{item.predicate}</span>
                         <span className="review-object">{item.object_entity}</span>
                     </h3>
                     {item.temporal_anchor && (
                         <span className="review-anchor">
-                            • Temporal anchor: {item.temporal_anchor}
+                            Temporal anchor: {item.temporal_anchor}
                         </span>
                     )}
                 </div>

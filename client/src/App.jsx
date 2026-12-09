@@ -20,6 +20,9 @@ function App() {
     const [user, setUser] = useState(null);
     const [workspaces, setWorkspaces] = useState([]);
     const [selectedProject, setSelectedProject] = useState(() => window.localStorage.getItem('selectedProjectId') || '');
+    const [selectedInvestigationId, setSelectedInvestigationId] = useState(
+        () => window.localStorage.getItem('selectedInvestigationId') || ''
+    );
     const [selectedInvestigationLabel, setSelectedInvestigationLabel] = useState(
         () => window.localStorage.getItem('selectedInvestigationLabel') || ''
     );
@@ -32,6 +35,13 @@ function App() {
         user?.role === 'admin' ||
         ['analyst', 'owner', 'admin'].includes(activeWorkspace?.role)
     ));
+
+    const clearInvestigationSelection = () => {
+        window.localStorage.removeItem('selectedInvestigationId');
+        window.localStorage.removeItem('selectedInvestigationLabel');
+        setSelectedInvestigationId('');
+        setSelectedInvestigationLabel('');
+    };
 
     useEffect(() => {
         if (location.pathname.startsWith('/login') || location.pathname.startsWith('/signup')) {
@@ -51,6 +61,7 @@ function App() {
                 const projectId = available.some(project => String(project.project_id) === stored)
                     ? stored
                     : available.length === 1 ? String(available[0].project_id) : '';
+                if (projectId !== stored) clearInvestigationSelection();
                 if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
                 else window.localStorage.removeItem('selectedProjectId');
                 setSelectedProject(projectId);
@@ -65,7 +76,7 @@ function App() {
                 setWorkspaces([]);
                 setSelectedProject('');
                 window.localStorage.removeItem('selectedProjectId');
-                window.localStorage.removeItem('selectedInvestigationId');
+                clearInvestigationSelection();
             } finally {
                 if (!cancelled) setAuthChecked(true);
             }
@@ -83,6 +94,7 @@ function App() {
                 const projectId = available.some(project => String(project.project_id) === stored)
                     ? stored
                     : available.length === 1 ? String(available[0].project_id) : '';
+                if (projectId !== stored) clearInvestigationSelection();
                 if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
                 else window.localStorage.removeItem('selectedProjectId');
                 setSelectedProject(projectId);
@@ -99,6 +111,7 @@ function App() {
     useEffect(() => {
         const refreshInvestigation = event => {
             setSelectedInvestigationLabel(event.detail?.target || '');
+            setSelectedInvestigationId(event.detail?.id ? String(event.detail.id) : '');
         };
         window.addEventListener('truth:investigation-changed', refreshInvestigation);
         return () => window.removeEventListener('truth:investigation-changed', refreshInvestigation);
@@ -119,8 +132,7 @@ function App() {
 
     const handleProjectChange = event => {
         const projectId = event.target.value;
-        window.localStorage.removeItem('selectedInvestigationId');
-        window.localStorage.removeItem('selectedInvestigationLabel');
+        clearInvestigationSelection();
         if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
         else window.localStorage.removeItem('selectedProjectId');
         setSelectedProject(projectId);
@@ -134,8 +146,7 @@ function App() {
             console.error('Failed to sign out:', error);
         } finally {
             window.localStorage.removeItem('selectedProjectId');
-            window.localStorage.removeItem('selectedInvestigationId');
-            window.localStorage.removeItem('selectedInvestigationLabel');
+            clearInvestigationSelection();
             setUser(null);
             navigate('/login', { replace: true });
         }
@@ -154,7 +165,7 @@ function App() {
 
     const navItems = [
         { id: 'investigations', label: 'Investigations', icon: BriefcaseBusiness, path: '/investigations' },
-        { id: 'graph', label: 'Graph explorer', icon: Network, path: '/graph' },
+        { id: 'graph', label: 'Investigation graph', icon: Network, path: '/graph' },
         { id: 'review', label: 'Review queue', icon: ShieldCheck, path: '/review' },
         { id: 'contradictions', label: 'Conflicts', icon: GitCompare, path: '/contradictions' },
     ];
@@ -177,7 +188,7 @@ function App() {
                 </div>
 
                 <div className="workspace-switcher">
-                    <label htmlFor="project-switcher">Workspace</label>
+                    <label htmlFor="project-switcher">Organization / project</label>
                     {workspaces.length > 0 ? (
                         <select id="project-switcher" value={selectedProject} onChange={handleProjectChange}>
                             <option value="" disabled>Select a project</option>
@@ -193,7 +204,7 @@ function App() {
                     {workspaceError && <p className="workspace-error" role="alert">{workspaceError}</p>}
                 </div>
 
-                <div className="sidebar-section-label">Workspace</div>
+                <div className="sidebar-section-label">Investigation workspace</div>
                 <nav className="workspace-nav" aria-label="Primary navigation">
                     {navItems.map(item => (
                         <button
@@ -210,7 +221,7 @@ function App() {
                 </nav>
 
                 <div className="sidebar-spacer" />
-                <div className="privacy-indicator"><ShieldCheck size={15} /> Private project data</div>
+                <div className="privacy-indicator"><ShieldCheck size={15} /> Project-scoped data</div>
                 {user && (
                     <div className="sidebar-account">
                         <div className="account-avatar">{accountLabel.slice(0, 1).toUpperCase()}</div>
@@ -252,7 +263,22 @@ function App() {
                 </header>
 
                 <main className="app-main">
-                    {user && workspaces.length > 1 && !selectedProject ? (
+                    {user && workspaces.length === 0 && location.pathname !== '/account' ? (
+                        <div className="workspace-gate">
+                            <div className="gate-icon"><BriefcaseBusiness size={22} /></div>
+                            <h1>No project access</h1>
+                            <p>
+                                {user.role === 'admin'
+                                    ? 'Set up an organization and project before starting an investigation.'
+                                    : 'Ask your organization administrator to add you to a project.'}
+                            </p>
+                            {user.role === 'admin' && (
+                                <button className="btn btn-primary" onClick={() => navigateTo('/account')}>
+                                    Open account setup
+                                </button>
+                            )}
+                        </div>
+                    ) : user && workspaces.length > 1 && !selectedProject ? (
                         <div className="workspace-gate">
                             <div className="gate-icon"><BriefcaseBusiness size={22} /></div>
                             <h1>Select a project</h1>
@@ -269,7 +295,14 @@ function App() {
                     ) : (
                         <Routes>
                             <Route path="/" element={<Navigate to="/investigations" replace />} />
-                            <Route path="/investigations" element={<ProtectedRoute><Investigations canWrite={canWriteProject} /></ProtectedRoute>} />
+                            <Route path="/investigations" element={(
+                                <ProtectedRoute>
+                                    <Investigations
+                                        canWrite={canWriteProject}
+                                        canManageSharedSources={user?.role === 'admin'}
+                                    />
+                                </ProtectedRoute>
+                            )} />
                             <Route path="/graph" element={(
                                 <ProtectedRoute>
                                     {window.localStorage.getItem('selectedInvestigationId')
@@ -291,8 +324,20 @@ function App() {
                                         : <Navigate to="/investigations" replace />}
                                 </ProtectedRoute>
                             )} />
-                            <Route path="/review" element={<ProtectedRoute><HumanReviewQueue canResolve={canWriteProject} /></ProtectedRoute>} />
-                            <Route path="/contradictions" element={<ProtectedRoute><ContradictionsPanel /></ProtectedRoute>} />
+                            <Route path="/review" element={(
+                                <ProtectedRoute>
+                                    {selectedInvestigationId
+                                        ? <HumanReviewQueue canResolve={canWriteProject} />
+                                        : <Navigate to="/investigations" replace />}
+                                </ProtectedRoute>
+                            )} />
+                            <Route path="/contradictions" element={(
+                                <ProtectedRoute>
+                                    {selectedInvestigationId
+                                        ? <ContradictionsPanel />
+                                        : <Navigate to="/investigations" replace />}
+                                </ProtectedRoute>
+                            )} />
                             <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
                             <Route path="/articles" element={<Navigate to="/investigations" replace />} />
                             <Route path="/developer" element={<Navigate to="/investigations" replace />} />

@@ -2273,6 +2273,328 @@ input {
     text-decoration: underline;
   }
 
+  .account-page {
+    display: grid;
+    gap: 16px;
+    width: min(840px, 100%);
+    margin: 0 auto;
+    padding: 30px clamp(18px, 3vw, 36px) 48px;
+  }
+
+  .account-page-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 13px;
+    margin-bottom: 5px;
+  }
+
+  .account-page-icon {
+    display: grid;
+    width: 38px;
+    height: 38px;
+    color: #42658f;
+    background: #eaf0f7;
+    border-radius: 11px;
+    place-items: center;
+  }
+
+  .account-eyebrow {
+    margin-bottom: 4px;
+    color: #78808c;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.045em;
+    text-transform: uppercase;
+  }
+
+  .account-page-header h1 {
+    color: #24272c;
+    font-size: 21px;
+    font-weight: 650;
+  }
+
+  .account-page-header p:last-child {
+    margin-top: 5px;
+    color: #737882;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .account-card {
+    display: grid;
+    gap: 17px;
+    padding: 20px;
+    background: #fff;
+    border: 1px solid #e6e8ec;
+    border-radius: 12px;
+    box-shadow: 0 3px 12px rgba(30, 40, 60, 0.025);
+  }
+
+  .account-card-heading {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    padding-bottom: 13px;
+    border-bottom: 1px solid #eff0f2;
+  }
+
+  .account-card-heading h2 {
+    color: #30343a;
+    font-size: 13px;
+    font-weight: 620;
+  }
+
+  .account-card-heading p {
+    margin-top: 5px;
+    color: #858992;
+    font-size: 11px;
+    line-height: 1.5;
+  }
+
+  .account-card-heading > svg {
+    flex: 0 0 auto;
+    color: #73839a;
+  }
+
+  .account-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    align-items: center;
+    gap: 9px 14px;
+  }
+
+  .account-form label,
+  .account-field > span {
+    color: #535963;
+    font-size: 11px;
+    font-weight: 560;
+  }
+
+  .account-form input,
+  .account-field input,
+  .account-field select,
+  .account-invite-link input {
+    width: 100%;
+    min-width: 0;
+    min-height: 37px;
+    padding: 8px 10px;
+    color: #30343a;
+    background: #fff;
+    border: 1px solid #dfe2e7;
+    border-radius: 7px;
+    font-size: 11px;
+  }
+
+  .account-form-actions {
+    grid-column: 1 / -1;
+    margin-top: 5px;
+  }
+
+  .account-inline-form {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+  }
+
+  .account-field {
+    display: grid;
+    flex: 1;
+    min-width: 0;
+    gap: 7px;
+  }
+
+  .account-field.role-field {
+    flex: 0 0 150px;
+  }
+
+  .account-inline-form > .btn {
+    flex: 0 0 auto;
+    min-height: 37px;
+  }
+
+  .account-invite-link {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 9px;
+    background: #f7f8fa;
+    border: 1px solid #e6e8ec;
+    border-radius: 8px;
+  }
+
+  .account-invite-link input {
+    background: transparent;
+    border: 0;
+  }
+
+  .account-message {
+    padding: 11px 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .account-message.error {
+    color: #a33a38;
+    background: #fbefee;
+    border: 1px solid #f2dbd9;
+  }
+
+  .account-message.success {
+    color: #236a4b;
+    background: #edf5f0;
+    border: 1px solid #d7e9dd;
+  }
+
+  .app-main .page-container {
+    min-height: 100%;
+    padding: 30px clamp(18px, 3vw, 42px) 42px;
+    background: transparent;
+  }
+
+  .app-main .page-content {
+    max-width: 1060px;
+  }
+
+  .app-main .page-header {
+    align-items: center;
+    margin-bottom: 20px;
+  }
+
+  .app-main .page-title {
+    gap: 9px;
+    color: #25282d !important;
+    background: none !important;
+    font-size: 21px;
+    font-weight: 650;
+  }
+
+  .app-main .page-title svg {
+    width: 19px !important;
+    height: 19px !important;
+  }
+
+  .app-main .page-subtitle {
+    max-width: 600px;
+    color: #737882;
+    font-size: 12px;
+  }
+
+  .app-main .state-container {
+    min-height: 320px;
+    padding: 30px;
+    color: #737882;
+  }
+
+  .app-main .state-container > svg {
+    width: 30px !important;
+    height: 30px !important;
+    margin-bottom: 10px !important;
+  }
+
+  .app-main .state-container .app-title {
+    color: #30343a !important;
+    font-size: 16px;
+  }
+
+  .app-main .review-card,
+  .app-main .controversy-card {
+    background: #fff;
+    border: 1px solid #e6e8ec;
+    border-radius: 11px;
+    box-shadow: 0 3px 14px rgba(30, 40, 60, 0.035);
+  }
+
+  .app-main .review-card {
+    gap: 14px;
+    padding: 17px;
+  }
+
+  .app-main .review-card:hover {
+    transform: translateY(-1px);
+  }
+
+  .app-main .review-header,
+  .app-main .review-content {
+    gap: 14px;
+  }
+
+  .app-main .review-time,
+  .app-main .review-trust,
+  .app-main .review-confidence,
+  .app-main .review-anchor {
+    color: #737882;
+    font-size: 11px;
+  }
+
+  .app-main .review-claim-text {
+    color: #33373e;
+    font-size: 15px;
+  }
+
+  .app-main .review-source {
+    padding: 12px;
+    background: #f7f8fa;
+    border: 1px solid #eceef1;
+    border-radius: 8px;
+  }
+
+  .app-main .review-actions {
+    gap: 8px;
+  }
+
+  .app-main .action-btn {
+    min-height: 34px;
+    padding: 8px 11px;
+    border-radius: 7px;
+    box-shadow: none;
+    font-size: 11px;
+  }
+
+  .app-main .cv-header {
+    padding: 14px 17px;
+    background: #fff;
+    border-color: #eceef1;
+  }
+
+  .app-main .cv-meta {
+    color: #737882;
+    font-family: inherit;
+    font-size: 10px;
+    letter-spacing: 0.025em;
+  }
+
+  .app-main .cv-title {
+    color: #30343a;
+    font-size: 14px;
+  }
+
+  .app-main .cv-title-pred {
+    color: #52657d;
+    font-family: inherit;
+    font-size: 12px;
+  }
+
+  .app-main .cv-split {
+    background: #fff;
+  }
+
+  .app-main .cv-branch {
+    padding: 16px;
+  }
+
+  .app-main .cv-branch-text {
+    color: #363b43;
+    font-size: 13px;
+    line-height: 1.55;
+  }
+
+  .app-main .cv-branch-link {
+    color: #2867c7;
+    font-size: 11px;
+  }
+
   @media (max-width: 900px) {
     .app-layout {
       grid-template-columns: 220px minmax(0, 1fr);
@@ -2291,6 +2613,47 @@ input {
   @media (max-width: 700px) {
     .auth-card {
       padding: 28px 23px;
+    }
+
+    .account-page {
+      padding: 22px 15px 32px;
+    }
+
+    .account-inline-form {
+      align-items: stretch;
+      flex-direction: column;
+    }
+
+    .account-field.role-field {
+      flex-basis: auto;
+    }
+
+    .account-inline-form > .btn {
+      align-self: flex-start;
+    }
+
+    .account-invite-link {
+      align-items: stretch;
+      flex-direction: column;
+    }
+
+    .app-main .review-header,
+    .app-main .review-content {
+      align-items: stretch;
+      flex-direction: column;
+    }
+
+    .app-main .review-meta {
+      text-align: left;
+    }
+
+    .app-main .cv-split {
+      grid-template-columns: 1fr;
+    }
+
+    .app-main .cv-branch {
+      border-right: 0;
+      border-bottom: 1px solid #eceef1;
     }
 
     .app-layout {
@@ -2460,3 +2823,228 @@ input {
   border-color: rgba(251, 191, 36, 0.3) !important;
   box-shadow: 0 4px 16px rgba(251, 191, 36, 0.05);
 }
+
+.graph-explorer {
+  min-height: 100%;
+  color: #25282d;
+  background: #f5f5f7;
+}
+
+.graph-search-home {
+  display: grid;
+  min-height: min(720px, 100%);
+  padding: clamp(20px, 5vw, 56px);
+  place-items: center;
+}
+
+.graph-home-card {
+  width: min(680px, 100%);
+  padding: clamp(24px, 5vw, 44px);
+  background: #fff;
+  border: 1px solid #e6e8ec;
+  border-radius: 16px;
+  box-shadow: 0 12px 36px rgba(30, 40, 60, 0.055);
+}
+
+.graph-home-icon {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  margin-bottom: 24px;
+  color: #2867c7;
+  background: #eaf1fb;
+  border-radius: 11px;
+  place-items: center;
+}
+
+.graph-home-eyebrow {
+  margin-bottom: 7px;
+  color: #737882;
+  font-size: 11px;
+  font-weight: 620;
+  letter-spacing: 0.055em;
+  text-transform: uppercase;
+}
+
+.graph-home-card h1 {
+  color: #202329;
+  font-size: clamp(24px, 4vw, 32px);
+  font-weight: 650;
+  letter-spacing: -0.04em;
+}
+
+.graph-home-case {
+  overflow: hidden;
+  margin-top: 7px;
+  color: #737882;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.graph-search-form {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  margin-top: 28px;
+  padding: 6px 6px 6px 14px;
+  color: #7a818c;
+  background: #fff;
+  border: 1px solid #dfe2e7;
+  border-radius: 10px;
+  box-shadow: 0 2px 6px rgba(30, 40, 60, 0.025);
+}
+
+.graph-search-form:focus-within {
+  border-color: #8cadd8;
+  box-shadow: 0 0 0 3px rgba(40, 103, 199, 0.1);
+}
+
+.graph-search-form input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  color: #25282d;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  font-size: 13px;
+}
+
+.graph-search-form input::placeholder {
+  color: #969ba4;
+}
+
+.graph-search-form button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-width: 82px;
+  height: 38px;
+  padding: 0 12px;
+  color: #fff;
+  background: #2867c7;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 580;
+}
+
+.graph-search-form button:hover:not(:disabled) {
+  background: #1f58ad;
+}
+
+.graph-search-form button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.graph-scope-note,
+.graph-scope-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #65796c;
+  font-size: 11px;
+}
+
+.graph-scope-note {
+  margin-top: 16px;
+}
+
+.graph-scope-card {
+  align-items: flex-start;
+  margin-top: 18px;
+  padding: 11px 12px;
+  background: #f1f6f2;
+  border-radius: 8px;
+  line-height: 1.4;
+}
+
+.graph-scope-card svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.graph-scope-card span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.graph-scope-card small {
+  display: block;
+  margin-top: 3px;
+  color: #7c8980;
+  font-size: 10px;
+}
+
+.graph-mobile-case {
+  overflow: hidden;
+  margin-bottom: 12px;
+  color: #737882;
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-classification-note {
+  margin-bottom: 10px;
+  color: #858992;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.case-detail-panel input:disabled,
+.case-detail-panel select:disabled {
+  color: #777c85 !important;
+  background: #f7f8fa !important;
+  cursor: not-allowed;
+}
+
+.app-main .graph-search-sidebar {
+  color: #33373e;
+  background: #fff !important;
+  border-right-color: #e6e8ec !important;
+}
+
+.app-main .graph-search-sidebar h2 {
+  color: #25282d !important;
+}
+
+.app-main .graph-search-sidebar p {
+  color: #737882 !important;
+}
+
+.app-main .graph-search-sidebar input {
+  color: #30343a !important;
+}
+
+.app-main .graph-search-sidebar .glass-panel {
+  background: #f8f9fb !important;
+  border-color: #dfe2e7 !important;
+}
+
+.app-main .graph-canvas button.glass-panel {
+  color: #4b5563 !important;
+  background: #fff !important;
+  border: 1px solid #e3e6ea !important;
+  box-shadow: 0 3px 12px rgba(30, 40, 60, 0.08);
+}
+
+.app-main .graph-canvas .legend {
+  color: #5f636b !important;
+  background: rgba(255, 255, 255, 0.94) !important;
+  border: 1px solid #e3e6ea;
+  box-shadow: 0 4px 14px rgba(30, 40, 60, 0.08);
+}
+
+@media (max-width: 700px) {
+  .graph-search-home {
+    min-height: 100%;
+    padding: 18px;
+  }
+
+  .graph-home-card {
+    padding: 24px 20px;
+  }
+}

@@ -3,7 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import CytoscapeComponent from 'react-cytoscapejs';
 import cytoscape from 'cytoscape';
 import fcose from 'cytoscape-fcose';
-import { Search, Loader2, Eye, EyeOff, Sparkles, Link as LinkIcon, FileText, Clock, ChevronLeft, ExternalLink } from 'lucide-react';
+import { Search, Loader2, Eye, EyeOff, Sparkles, Link as LinkIcon, FileText, Clock, ChevronLeft, ExternalLink, ShieldCheck } from 'lucide-react';
 import { api, apiBase } from '../api';
 
 cytoscape.use(fcose);
@@ -40,7 +40,7 @@ const COLORS = {
     edgeContradicts: '#ef4444',
     hierarchyEdge: '#c026d3', // Fuchsia/Purple for universal ontology edges
     labelText: '#e2e8f0',
-    bg: '#121216',
+    bg: '#f5f5f7',
 };
 
 // ── Cytoscape stylesheet ──────────────────────────────────────────────────────
@@ -370,6 +370,8 @@ export default function ExplorerPane() {
     // Raw Facts & Timeline data
     const [entityFacts, setEntityFacts] = useState(null);
     const [factsLoading, setFactsLoading] = useState(false);
+    const investigationLabel = window.localStorage.getItem('selectedInvestigationLabel')
+        || `Investigation #${window.localStorage.getItem('selectedInvestigationId') || ''}`;
 
     const cyRef = useRef(null);
     const searchInputRef = useRef(null);
@@ -553,130 +555,47 @@ export default function ExplorerPane() {
         });
     }, [loadNeighborhood]);
 
-    // ── Initial Clean Screen (Google Style) ──────────────────────────────────
+    // ── Investigation-scoped graph search ────────────────────────────────────
     if (!hasStarted) {
         return (
-            <div style={{
-                height: '100%', width: '100%', display: 'flex', flexDirection: 'column',
-                background: COLORS.bg
-            }}>
-                <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', paddingBottom: '10vh' }}>
-
-                    {/* Branding Logo Area */}
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 16, marginBottom: 36 }}>
-                        <div style={{
-                            width: 60, height: 60, borderRadius: '50%',
-                            background: 'linear-gradient(135deg, #3b82f6, #8b5cf6)',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            boxShadow: '0 8px 32px rgba(59, 130, 246, 0.4)'
-                        }}>
-                            <Search color="white" size={30} strokeWidth={2.5} />
-                        </div>
-                        <h1 style={{
-                            fontSize: 48, fontWeight: 800, margin: 0, letterSpacing: '-1px',
-                            background: 'linear-gradient(90deg, #60a5fa, #c084fc)',
-                            WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent'
-                        }}>
-                            Truth
-                        </h1>
-                    </div>
-
-                    {/* Search Bar Container */}
-                    <form onSubmit={handleSearchSubmit} style={{ width: '100%', maxWidth: 640, position: 'relative', marginBottom: 32 }}>
-                        <div className="glass-panel" style={{
-                            display: 'flex', alignItems: 'center', padding: '12px 20px',
-                            borderRadius: 30, background: 'rgba(255,255,255,0.03)',
-                            border: '1px solid rgba(255,255,255,0.1)',
-                            boxShadow: '0 4px 20px rgba(0,0,0,0.2)',
-                            transition: 'all 0.3s ease'
-                        }}
-                            onMouseEnter={(e) => {
-                                e.currentTarget.style.background = 'rgba(255,255,255,0.06)';
-                                e.currentTarget.style.boxShadow = '0 6px 24px rgba(0,0,0,0.3)';
-                            }}
-                            onMouseLeave={(e) => {
-                                e.currentTarget.style.background = 'rgba(255,255,255,0.03)';
-                                e.currentTarget.style.boxShadow = '0 4px 20px rgba(0,0,0,0.2)';
-                            }}>
-                            {/* Search icon LEFT — only shown when bar is empty */}
-                            {!query && (
-                                <button
-                                    type="button"
-                                    onClick={() => searchInputRef.current?.focus()}
-                                    style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0, display: 'flex', alignItems: 'center', color: '#94a3b8', flexShrink: 0 }}
-                                    aria-label="Focus search"
-                                >
-                                    <Search size={20} />
-                                </button>
-                            )}
-                            <input
-                                id="search-query"
-                                name="query"
-                                ref={searchInputRef}
-                                autoFocus
-                                type="text"
-                                value={query}
-                                onChange={e => setQuery(e.target.value)}
-                                placeholder="Search people, organizations, claims, or sources..."
-                                style={{
-                                    flex: 1, background: 'transparent', border: 'none', color: '#fff',
-                                    padding: query ? '6px 12px 6px 0' : '6px 0 6px 16px', fontSize: 17, outline: 'none'
-                                }}
-                            />
-                            {/* Search icon RIGHT — shown when bar has text, clicking submits */}
-                            {query && (
-                                <button
-                                    type="submit"
-                                    style={{
-                                        background: 'linear-gradient(135deg,#3b82f6,#8b5cf6)', border: 'none', borderRadius: '50%',
-                                        width: 36, height: 36, display: 'flex', alignItems: 'center', justifyContent: 'center',
-                                        cursor: 'pointer', flexShrink: 0, transition: 'transform 0.15s, box-shadow 0.15s',
-                                        boxShadow: '0 2px 12px rgba(59,130,246,0.4)'
-                                    }}
-                                    onMouseEnter={e => { e.currentTarget.style.transform = 'scale(1.1)'; e.currentTarget.style.boxShadow = '0 4px 20px rgba(59,130,246,0.6)'; }}
-                                    onMouseLeave={e => { e.currentTarget.style.transform = 'scale(1)'; e.currentTarget.style.boxShadow = '0 2px 12px rgba(59,130,246,0.4)'; }}
-                                    aria-label="Search"
-                                >
-                                    <Search size={16} color="white" />
-                                </button>
-                            )}
-                        </div>
-                    </form>
-
-                    {/* Action Buttons */}
-                    <div style={{ display: 'flex', gap: 12 }}>
-                        <button
-                            onClick={handleSearchSubmit}
-                            disabled={!query.trim()}
-                            style={{
-                                background: 'rgba(255,255,255,0.05)', color: '#e2e8f0', border: '1px solid transparent',
-                                padding: '10px 24px', borderRadius: 4, fontSize: 14, cursor: query.trim() ? 'pointer' : 'default',
-                                transition: 'all 0.2s', fontFamily: 'Inter, system-ui, sans-serif'
-                            }}
-                            onMouseEnter={(e) => {
-                                if (query.trim()) {
-                                    e.currentTarget.style.background = 'rgba(255,255,255,0.1)';
-                                    e.currentTarget.style.border = '1px solid rgba(255,255,255,0.1)';
-                                }
-                            }}
-                            onMouseLeave={(e) => {
-                                e.currentTarget.style.background = 'rgba(255,255,255,0.05)';
-                                e.currentTarget.style.border = '1px solid transparent';
-                            }}
-                        >
-                            Graph Search
+            <div className="graph-explorer graph-search-home">
+                <section className="graph-home-card">
+                    <span className="graph-home-icon"><Search size={19} /></span>
+                    <p className="graph-home-eyebrow">Investigation graph</p>
+                    <h1>Explore this investigation</h1>
+                    <p className="graph-home-case">{investigationLabel}</p>
+                    <form className="graph-search-form" onSubmit={handleSearchSubmit}>
+                        <Search size={17} aria-hidden="true" />
+                        <input
+                            id="search-query"
+                            name="query"
+                            ref={searchInputRef}
+                            autoFocus
+                            type="search"
+                            value={query}
+                            onChange={event => setQuery(event.target.value)}
+                            placeholder="Search people, claims, or sources"
+                            aria-label="Search this investigation"
+                        />
+                        <button type="submit" disabled={!query.trim() || isAsking}>
+                            {isAsking ? <Loader2 size={16} className="spin" /> : 'Search'}
                         </button>
+                    </form>
+                    <div className="graph-scope-note">
+                        <ShieldCheck size={15} />
+                        Results are limited to this investigation
                     </div>
-                </div>
+                </section>
             </div>
         );
     }
 
     if (isMobile && !showMobileGraph) {
         return (
-            <div style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', overflow: 'hidden', background: COLORS.bg }}>
+            <div className="graph-explorer" style={{ display: 'flex', flexDirection: 'column', height: '100%', width: '100%', overflow: 'hidden', background: COLORS.bg }}>
                 <div style={{ padding: 16, borderBottom: '1px solid rgba(255,255,255,0.05)', background: 'rgba(15, 23, 42, 0.8)' }}>
-                    <div style={{ marginBottom: 14, fontWeight: 700, fontSize: 16, color: '#f8fafc' }}>Truth Investigations</div>
+                    <div style={{ marginBottom: 4, fontWeight: 650, fontSize: 15, color: '#f8fafc' }}>Investigation graph</div>
+                    <div className="graph-mobile-case">{investigationLabel}</div>
                     <form onSubmit={handleSearchSubmit} style={{ margin: 0 }}>
                         <div style={{ display: 'flex', alignItems: 'center', padding: '8px 12px', borderRadius: 24, background: 'rgba(0,0,0,0.3)', border: '1px solid rgba(255,255,255,0.1)' }}>
                             <Search size={16} color="#64748b" style={{ marginRight: 8 }} />
@@ -684,7 +603,7 @@ export default function ExplorerPane() {
                                 type="search"
                                 value={query}
                                 onChange={event => setQuery(event.target.value)}
-                                placeholder="Search people, claims, or sources..."
+                                placeholder="Search this investigation"
                                 disabled={isAsking}
                                 style={{ flex: 1, background: 'transparent', border: 'none', color: '#fff', fontSize: 14, outline: 'none' }}
                             />
@@ -724,19 +643,23 @@ export default function ExplorerPane() {
 
     // ── Investigation graph layout
     return (
-        <div style={{ display: 'flex', height: '100%', width: '100%', overflow: 'hidden', background: COLORS.bg }}>
+        <div className="graph-explorer" style={{ display: 'flex', height: '100%', width: '100%', overflow: 'hidden', background: COLORS.bg }}>
 
             {/* Search panel */}
             {!isMobile && (
-                <div className="glass-panel" style={{
+                <div className="glass-panel graph-search-sidebar" style={{
                     width: 340, height: '100%', display: 'flex', flexDirection: 'column',
                     borderRight: '1px solid rgba(255,255,255,0.05)', backgroundColor: 'rgba(15, 23, 42, 0.6)',
                     padding: 20
                 }}>
-                    <h2 style={{ margin: '0 0 12px', color: '#e2e8f0', fontSize: 15 }}>Graph Search</h2>
+                    <h2 style={{ margin: '0 0 12px', color: '#e2e8f0', fontSize: 15 }}>Investigation graph</h2>
                     <p style={{ color: '#94a3b8', fontSize: 13, lineHeight: 1.6 }}>
-                        Search this workspace for people, organizations, claims, and their linked sources.
+                        Search people, claims, and sources attached to this investigation.
                     </p>
+                    <div className="graph-scope-card">
+                        <ShieldCheck size={15} />
+                        <span>{investigationLabel}<small>Results stay within this investigation</small></span>
+                    </div>
                     <form onSubmit={handleSearchSubmit} style={{ marginTop: 'auto' }}>
                         <div className="glass-panel" style={{
                             display: 'flex', alignItems: 'center', padding: '6px 12px',
@@ -762,7 +685,7 @@ export default function ExplorerPane() {
             )}
 
             {/* ── Center Column: Graph Canvas ──────────────────────────────── */}
-            <div style={{ flex: 1, position: 'relative' }}>
+            <div className="graph-canvas" style={{ flex: 1, position: 'relative' }}>
 
                 {/* Mobile Back Button */}
                 {isMobile && (
