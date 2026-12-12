@@ -298,7 +298,7 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
             
             cur.execute(
                 """
-                SELECT id, target, goal_type, findings, concurrent_agents
+                SELECT id, target, objective, goal_type, findings, concurrent_agents
                 FROM investigations
                 WHERE status = 'ACTIVE'
                   AND organization_id IS NOT NULL
@@ -319,6 +319,7 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
             pg_conn = _ensure_orchestrator_connection(pg_conn)
             inv_id   = inv["id"]
             target   = inv["target"]
+            objective = inv.get("objective") or ""
             findings = inv["findings"] or {}
             max_agents = inv["concurrent_agents"] or 5
 
@@ -329,12 +330,22 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
             if needs_triage:
                 print(f"[Orchestrator] Investigation #{inv_id}: Running triage...")
                 try:
-                    triage = triage_target(target, neo4j_driver=neo4j_driver)
+                    triage = triage_target(
+                        target,
+                        neo4j_driver=neo4j_driver,
+                        pg_conn=pg_conn,
+                        investigation_id=inv_id,
+                        objective=objective,
+                        selected_goal_type=inv["goal_type"] or "PROFILING",
+                        target_type_override=findings.get("target_type_override"),
+                    )
                     persist_triage(inv_id, triage, pg_conn)
                     findings = dict(findings)
                     findings.update({
                         "canonical_target": triage.canonical_target,
                         "target_type": triage.target_type,
+                        "target_type_source": triage._target_type_source,
+                        "target_type_override": triage._target_type_override,
                         "initial_queries": triage.initial_queries,
                         "triage_rationale": triage.rationale,
                     })
@@ -350,9 +361,14 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                 except Exception as e:
                     _checkpoint_investigation_state(pg_conn, inv_id, findings, phase="triage_failed", extra={"error": str(e)})
                     print(f"[Orchestrator] Triage failed for #{inv_id}: {e}")
+                    continue
 
             primary_target = findings.get("canonical_target") or target
             primary_type = findings.get("target_type")
+            primary_subject_type = primary_type or findings.get("target_type_override")
+            primary_subject_type_source = findings.get("target_type_source") or (
+                "ANALYST" if findings.get("target_type_override") else "AUTOMATED_SUGGESTION"
+            )
             primary_target_action = ensure_primary_target_lead(
                 inv_id, primary_target, primary_type, pg_conn
             )
@@ -381,6 +397,9 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                     exhaust_predicate    = findings.get("exhaust_predicate"),
                     pg_conn              = pg_conn,
                     neo4j_driver         = neo4j_driver,
+                    objective            = objective,
+                    primary_subject_type = primary_subject_type or "",
+                    primary_subject_type_source = primary_subject_type_source,
                 )
                 _checkpoint_investigation_state(
                     pg_conn,
@@ -437,11 +456,13 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                 report_conn = psycopg2.connect(DATABASE_URL)
                 report_conn.autocommit = False
                 report_conn = _ensure_orchestrator_connection(report_conn)
+                report_inv_meta = dict(inv)
+                report_inv_meta["findings"] = findings
                 run_report_tick(
                     investigation_id     = inv_id,
                     investigation_target = target,
                     pg_conn              = report_conn,
-                    inv_meta             = dict(inv),
+                    inv_meta             = report_inv_meta,
                 )
                 report_conn.close()
                 pg_conn = _ensure_orchestrator_connection(pg_conn)
@@ -485,6 +506,9 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                 def agent_thread(
                     _inv_id=inv_id,
                     _target=target,
+                    _objective=objective,
+                    _primary_subject_type=primary_subject_type or "",
+                    _primary_subject_type_source=primary_subject_type_source,
                     _goal_type=_goal_type,
                     _src_id=searxng_source_id
                 ):
@@ -496,6 +520,9 @@ def run_orchestrator_tick(neo4j_driver=None) -> None:
                                 investigation_id     = _inv_id,
                                 investigation_target = _target,
                                 goal_type            = _goal_type,
+                                objective            = _objective,
+                                primary_subject_type = _primary_subject_type,
+                                primary_subject_type_source = _primary_subject_type_source,
                                 searxng_url          = SEARXNG_URL,
                                 pg_conn              = agent_conn,
                                 searxng_source_id    = _src_id,

@@ -1234,7 +1234,7 @@ export default function ExplorerPane() {
                                         </div>
                                         {selectedNode.epistemic_conf > 0 && (
                                             <div style={{ fontSize: 13, color: '#cbd5e1' }}>
-                                                <strong style={{ color: '#94a3b8' }}>Confidence:</strong> {Math.round(selectedNode.epistemic_conf * 100)}%
+                                                <strong style={{ color: '#94a3b8' }}>Extraction model confidence (not evidence strength):</strong> {Math.round(selectedNode.epistemic_conf * 100)}%
                                             </div>
                                         )}
                                     </div>

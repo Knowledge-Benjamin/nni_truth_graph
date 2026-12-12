@@ -34,11 +34,11 @@ export default function Login() {
             <section className="auth-card" aria-labelledby="login-title">
                 <div className="auth-brand">
                     <span className="app-logo"><Network size={20} /></span>
-                    <span>Truth Graph</span>
+                    <span>Truth Workbench</span>
                 </div>
-                <p className="auth-eyebrow">Private investigation workspace</p>
+                <p className="auth-eyebrow">Organization OSINT</p>
                 <h1 id="login-title">Sign in</h1>
-                <p className="auth-description">Continue to your organization’s investigations.</p>
+                <p className="auth-description">Investigate organizations, the people connected to them, and related events using source material, lead triage, and evidence review.</p>
 
                 {error && <div className="auth-error" role="alert">{error}</div>}
 
@@ -68,7 +68,7 @@ export default function Login() {
 
                 <div className="auth-privacy-note">
                     <ShieldCheck size={16} />
-                    <span>Access is limited to your organization. Contact your workspace administrator for an invitation.</span>
+                    <span>Case material is available to project members. Contact your project administrator for an invitation.</span>
                 </div>
             </section>
         </main>

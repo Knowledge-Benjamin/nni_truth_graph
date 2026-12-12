@@ -1,25 +1,10 @@
-"""
-World-Class Embedding Inference Server
-======================================
-
-A high-performance, secure FastAPI server for generating embeddings using
-sentence-transformers/all-mpnet-base-v2. Optimized for speed, scalability,
-and deployment on Hugging Face Spaces.
-
-Features:
-- Batch processing for multiple texts
-- GPU acceleration when available
-- Input validation and error handling
-- API key authentication
-- Async endpoints for concurrency
-- Structured logging with loguru
-- Health and version endpoints
-"""
+"""Embedding service used by Truth Workbench's investigation pipeline."""
 
 import os
 import asyncio
-from typing import List, Dict, Any
+from typing import Any, List, Optional
 from contextlib import asynccontextmanager
+from hmac import compare_digest
 
 import torch
 from fastapi import FastAPI, HTTPException, Depends, status, Request
@@ -32,24 +17,29 @@ from loguru import logger
 MODEL_NAME = "sentence-transformers/all-mpnet-base-v2"
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MAX_BATCH_SIZE = 32  # Adjust based on memory
-API_KEY = os.getenv("INFERENCE_API_KEY", "default-key-change-in-production")  # Set in Spaces secrets
+API_KEY = os.getenv("INFERENCE_API_KEY", "").strip()
 VERSION = "1.0.0"
 
 # Global model instance
-model: SentenceTransformer = None
+model: Optional[SentenceTransformer] = None
 
 # Security
 security = HTTPBearer()
 
 class EmbedRequest(BaseModel):
-    texts: List[str] = Field(..., min_items=1, max_items=MAX_BATCH_SIZE,
+    texts: List[str] = Field(..., min_length=1, max_length=MAX_BATCH_SIZE,
                              description="List of texts to embed")
 
 class EmbedResponse(BaseModel):
     embeddings: List[List[float]] = Field(..., description="List of embedding vectors")
 
 def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    if credentials.credentials != API_KEY:
+    if not API_KEY:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Inference API authentication is not configured",
+        )
+    if not compare_digest(credentials.credentials, API_KEY):
         logger.warning("Invalid API key attempt")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -62,6 +52,8 @@ def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)
 async def lifespan(app: FastAPI):
     # Startup: Load model
     global model
+    if not API_KEY:
+        raise RuntimeError("INFERENCE_API_KEY must be configured before startup")
     logger.info(f"Loading model {MODEL_NAME} on {DEVICE}")
     try:
         model = SentenceTransformer(MODEL_NAME, device=DEVICE)
@@ -74,8 +66,8 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down server")
 
 app = FastAPI(
-    title="Embedding Inference Server",
-    description="High-performance embedding service for NNI Truth Graph",
+    title="Truth Workbench Embedding Service",
+    description="Text embedding service for investigation evidence and search.",
     version=VERSION,
     lifespan=lifespan
 )
@@ -88,11 +80,14 @@ async def embed_texts(request: EmbedRequest, _: Any = Depends(verify_api_key)):
     - **texts**: List of strings to embed (1 to 32 items)
     - Returns: List of 768-dimensional float vectors
     """
+    if model is None:
+        raise HTTPException(status_code=503, detail="Embedding model is not loaded")
+
     try:
         logger.info(f"Processing batch of {len(request.texts)} texts")
         # Run encoding in thread pool to avoid blocking
-        embeddings = await asyncio.get_event_loop().run_in_executor(
-            None, model.encode, request.texts, False, False
+        embeddings = await asyncio.get_running_loop().run_in_executor(
+            None, model.encode, request.texts
         )
         logger.info(f"Successfully generated {len(embeddings)} embeddings")
         return EmbedResponse(embeddings=embeddings.tolist())
@@ -117,7 +112,11 @@ async def log_requests(request: Request, call_next):
     logger.info(f"Response: {response.status_code}")
     return response
 
-if __name__ == "__main__":
+def run_server():
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
+
+
+if __name__ == "__main__":
+    run_server()

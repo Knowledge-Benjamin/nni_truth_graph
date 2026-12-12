@@ -52,13 +52,19 @@ class FakeConnection:
 
 def test_harvester_advances_watermark_when_claims_add_no_novel_leads(monkeypatch):
     pg_conn = FakeConnection()
-    monkeypatch.setattr(
-        "ai_engine.orchestrator.harvester.llm_pool.chat_completions_create",
-        lambda **kwargs: HarvestResult(
+    captured_messages = {}
+
+    def fake_chat_completions_create(**kwargs):
+        captured_messages["messages"] = kwargs["messages"]
+        return HarvestResult(
             leads=[],
             goal_progress_summary="No additional entities were identified.",
             goal_achieved=False,
-        ),
+        )
+
+    monkeypatch.setattr(
+        "ai_engine.orchestrator.harvester.llm_pool.chat_completions_create",
+        fake_chat_completions_create,
     )
 
     result = run_harvester(
@@ -67,9 +73,13 @@ def test_harvester_advances_watermark_when_claims_add_no_novel_leads(monkeypatch
         goal_type="PROFILING",
         exhaust_predicate=None,
         pg_conn=pg_conn,
+        primary_subject_type="EVENT",
+        primary_subject_type_source="AI_SUGGESTION",
     )
 
     assert result["new_leads"] == 0
+    assert "Primary subject type: EVENT (provenance: AI_SUGGESTION)" in captured_messages["messages"][1]["content"]
+    assert "Treat automated subject classifications as provisional." in captured_messages["messages"][0]["content"]
     assert pg_conn.commits == 1
     watermark_update = next(
         params for query, params in pg_conn.fake_cursor.executed

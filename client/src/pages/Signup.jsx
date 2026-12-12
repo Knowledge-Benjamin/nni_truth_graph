@@ -92,7 +92,7 @@ export default function Signup() {
             <section className="auth-card" aria-labelledby="invite-title">
                 <div className="auth-brand">
                     <span className="app-logo"><Network size={20} /></span>
-                    <span>Truth Graph</span>
+                    <span>Truth Workbench</span>
                 </div>
                 {tokenError ? (
                     <>
@@ -108,7 +108,7 @@ export default function Signup() {
                         <p className="auth-description">
                             {invitation?.organization_name
                                 ? `Join ${invitation.organization_name}${invitation.project_name ? ` · ${invitation.project_name}` : ''}.`
-                                : 'Create credentials to join your organization’s investigation workspace.'}
+                                : 'Create credentials to join your team’s investigation workspace.'}
                         </p>
                         {error && <div className="auth-error" role="alert">{error}</div>}
                         {error.startsWith('You are signed in as ') ? (

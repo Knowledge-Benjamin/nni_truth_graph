@@ -46,6 +46,15 @@ INVESTIGATION_STAGE_ORDER = [
     "7_cross_reference.py",
     "8_graph_mutation.py",
 ]
+UNTRIAGED_INVESTIGATIONS_QUERY = """
+    SELECT COUNT(*)
+    FROM investigations
+    WHERE status = 'ACTIVE'
+      AND organization_id IS NOT NULL
+      AND project_id IS NOT NULL
+      AND COALESCE(findings->>'initial_queries', '[]') IN ('', '[]', '{}', 'false', '0')
+      AND COALESCE(findings->>'canonical_target', '') IN ('', '[]', '{}', 'false', '0')
+"""
 INVESTIGATION_STAGE_QUEUE_QUERIES = {
     "2_scrape.py": """
         SELECT COUNT(*) FROM raw_urls ru
@@ -116,16 +125,46 @@ INVESTIGATION_STAGE_QUEUE_QUERIES = {
 }
 
 
+def _connect_database(database_url):
+    return psycopg2.connect(
+        database_url,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
 def _has_active_investigations() -> bool:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise RuntimeError("DATABASE_URL is required before running investigation workers")
-    with psycopg2.connect(database_url) as connection:
+    connection = _connect_database(database_url)
+    try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT EXISTS (SELECT 1 FROM investigations WHERE status = 'ACTIVE')")
             row = cursor.fetchone()
+    finally:
+        connection.close()
     if row is None:
         raise RuntimeError("Active investigation check returned no result")
+    return bool(row[0])
+
+
+def _has_untriaged_investigations() -> bool:
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required before checking investigation triage state")
+    connection = _connect_database(database_url)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(UNTRIAGED_INVESTIGATIONS_QUERY)
+            row = cursor.fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        raise RuntimeError("Untriaged investigation check returned no result")
     return bool(row[0])
 
 
@@ -133,7 +172,8 @@ def _next_investigation_stage() -> str | None:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise RuntimeError("DATABASE_URL is required before checking investigation queues")
-    with psycopg2.connect(database_url) as connection:
+    connection = _connect_database(database_url)
+    try:
         with connection.cursor() as cursor:
             for stage in INVESTIGATION_STAGE_ORDER:
                 cursor.execute(INVESTIGATION_STAGE_QUEUE_QUERIES[stage])
@@ -142,6 +182,8 @@ def _next_investigation_stage() -> str | None:
                     raise RuntimeError(f"Queue check returned no result for {stage}")
                 if row[0] > 0:
                     return stage
+    finally:
+        connection.close()
     return None
 
 @shared_task(bind=True)
@@ -155,6 +197,9 @@ def launch_pipeline_stage(self, script_name: str):
     if not _has_active_investigations():
         print(f"[Celery Worker] Skipping {script_name}: no active investigations")
         return f"Skipped {script_name}: no active investigations"
+    if _has_untriaged_investigations():
+        print(f"[Celery Worker] Skipping {script_name}: waiting for investigation triage")
+        return f"Skipped {script_name}: waiting for investigation triage"
     next_stage = _next_investigation_stage()
     if next_stage != script_name:
         reason = "no queued investigation stage" if next_stage is None else f"waiting for {next_stage}"

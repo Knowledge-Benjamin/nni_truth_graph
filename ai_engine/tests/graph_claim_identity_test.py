@@ -32,6 +32,17 @@ def test_graph_claim_and_predicate_relationship_keep_postgres_identity(monkeypat
         "spatial_anchor": None,
         "epistemic_score": 0.5,
         "extraction_confidence": 0.8,
+        "corroborations": [
+            {
+                "source_tier": "tier3",
+                "source_name": "Secondary Source",
+                "source_trust": 0.4,
+                "url": "https://example.test/secondary",
+                "title": "Secondary notice",
+                "date": None,
+                "quote": "A supporting excerpt.",
+            }
+        ],
     }
 
     graph_mutation.write_claim_to_graph(graph_session, claim)
@@ -44,5 +55,10 @@ def test_graph_claim_and_predicate_relationship_keep_postgres_identity(monkeypat
         call.args[0] for call in graph_session.run.call_args_list
         if "MERGE (s)-[r:PREDICATE" in call.args[0]
     )
+    corroboration_call = next(
+        call for call in graph_session.run.call_args_list
+        if "CORROBORATED_BY" in call.args[0]
+    )
     assert "MERGE (c:Claim {id: $claim_id})" in claim_query
     assert "claim_id: $claim_id" in predicate_query
+    assert corroboration_call.kwargs["tier"] == 3

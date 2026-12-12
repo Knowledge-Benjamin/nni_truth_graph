@@ -15,11 +15,25 @@ from ai_engine.migrations import run_migrations
 SUPERVISOR_POLL_INTERVAL = 5
 
 
+def _connect_database(database_url):
+    return psycopg2.connect(
+        database_url,
+        connect_timeout=10,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
 def _has_active_investigations(database_url):
-    with psycopg2.connect(database_url) as connection:
+    connection = _connect_database(database_url)
+    try:
         with connection.cursor() as cursor:
             cursor.execute("SELECT EXISTS (SELECT 1 FROM investigations WHERE status = 'ACTIVE')")
             row = cursor.fetchone()
+    finally:
+        connection.close()
     if row is None:
         raise RuntimeError("Active investigation check returned no result")
     return bool(row[0])
@@ -92,7 +106,7 @@ def _stop_worker_processes(processes):
 
 
 def main():
-    print("=== Starting Truth Graph AI Engine ===")
+    print("=== Starting Truth Workbench AI Engine ===")
     run_migrations()
 
     working_directory = os.path.dirname(os.path.abspath(__file__))
@@ -104,14 +118,18 @@ def main():
         while True:
             try:
                 active_investigations = _has_active_investigations(database_url)
-            except Exception as error:
-                print(f"[AI Engine] Cannot verify active investigations; workers remain stopped: {error}")
-                active_investigations = False
+            except psycopg2.OperationalError as error:
+                print(
+                    "[AI Engine] Database connection failed while checking active investigations; "
+                    f"preserving worker state and retrying in {SUPERVISOR_POLL_INTERVAL}s: {error}"
+                )
+                active_investigations = None
 
-            if active_investigations and not processes:
-                processes = _start_worker_processes(working_directory)
-            elif not active_investigations and processes:
-                _stop_worker_processes(processes)
+            if active_investigations is not None:
+                if active_investigations and not processes:
+                    processes = _start_worker_processes(working_directory)
+                elif not active_investigations and processes:
+                    _stop_worker_processes(processes)
 
             for label, process in processes.items():
                 return_code = process.poll()

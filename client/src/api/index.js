@@ -22,6 +22,12 @@ export const getFetchOptions = (extraHeaders = {}) => {
     };
 };
 
+const readApiResponse = async (response, fallbackMessage) => {
+    const body = await response.json();
+    if (!response.ok) throw new Error(body.error || fallbackMessage);
+    return body;
+};
+
 export const api = {
     // Global stats
     getStats: async () => {
@@ -36,28 +42,30 @@ export const api = {
         if (!r.ok) throw new Error('Failed to fetch quality evaluation');
         return r.json();
     },
-    getEvaluationReviewQueue: async () => {
-        const r = await fetch(`${apiBase}/calibration/review-queue`, getFetchOptions());
-        if (!r.ok) throw new Error('Failed to fetch evaluation review queue');
-        return r.json();
+    getEvaluationReviewQueue: async ({ task = '', stage = 'ALL', page = 1, limit = 10 } = {}) => {
+        const query = new URLSearchParams({ stage, page: String(page), limit: String(limit) });
+        if (task) query.set('task', task);
+        const response = await fetch(
+            `${apiBase}/calibration/review-queue?${query.toString()}`,
+            getFetchOptions(),
+        );
+        return readApiResponse(response, 'Failed to fetch evaluation review queue');
     },
     annotateEvaluationCase: async (id, annotation) => {
-        const r = await fetch(`${apiBase}/calibration/cases/${encodeURIComponent(id)}/annotate`, {
+        const response = await fetch(`${apiBase}/calibration/cases/${encodeURIComponent(id)}/annotate`, {
             ...getFetchOptions(),
             method: 'POST',
             body: JSON.stringify(annotation),
         });
-        if (!r.ok) throw new Error('Failed to annotate evaluation case');
-        return r.json();
+        return readApiResponse(response, 'Failed to annotate evaluation case');
     },
     adjudicateEvaluationCase: async (id, adjudication) => {
-        const r = await fetch(`${apiBase}/calibration/cases/${encodeURIComponent(id)}/adjudicate`, {
+        const response = await fetch(`${apiBase}/calibration/cases/${encodeURIComponent(id)}/adjudicate`, {
             ...getFetchOptions(),
             method: 'POST',
             body: JSON.stringify(adjudication),
         });
-        if (!r.ok) throw new Error('Failed to adjudicate evaluation case');
-        return r.json();
+        return readApiResponse(response, 'Failed to adjudicate evaluation case');
     },
 
     // Natural Language Graph Chat (Conversational)
@@ -108,20 +116,26 @@ export const api = {
     },
 
     // Get Human Review queue
-    getHumanReview: async (page = 1, limit = 20) => {
-        const r = await fetch(`${apiBase}/human-review?page=${page}&limit=${limit}`, getFetchOptions());
+    getHumanReview: async (page = 1, limit = 20, category = 'ALL') => {
+        const r = await fetch(
+            `${apiBase}/human-review?page=${page}&limit=${limit}&category=${encodeURIComponent(category)}`,
+            getFetchOptions()
+        );
         if (!r.ok) throw new Error('Human review fetch failed');
         return r.json();
     },
 
-    // Resolve a Human Review conflict
+    // Resolve or retry a claim held for human review
     resolveHumanReview: async (id, decision, note = '') => {
         const r = await fetch(`${apiBase}/human-review/${id}/resolve`, {
             ...getFetchOptions(),
             method: 'POST',
             body: JSON.stringify({ decision, note })
         });
-        if (!r.ok) throw new Error('Resolution failed');
+        if (!r.ok) {
+            const body = await r.json();
+            throw new Error(body.error || `Resolution failed (${r.status})`);
+        }
         return r.json();
     },
 

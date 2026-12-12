@@ -155,6 +155,7 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
                       AND ec.spo_fingerprint IS NOT NULL
                       AND sub.status IN ('GRAPH_COMMITTED', 'AUTO_APPROVE')
                       AND COALESCE(sub.lifecycle, 'ACTIVE') NOT IN ('RETRACTED', 'REJECTED')
+                      AND (sub_ru.metadata->>'investigation_id')::int = %s
                 ), 1) AS corroboration_count,
                 ra.title         AS article_title,
                 ra.publish_date,
@@ -196,7 +197,7 @@ def _fetch_investigation_claims(pg_conn, investigation_id: int) -> list[dict]:
               AND COALESCE(ec.lifecycle, 'ACTIVE') NOT IN ('RETRACTED', 'REJECTED')
             ORDER BY corroboration_count DESC, ec.epistemic_score DESC
             LIMIT 5000
-        """, (investigation_id,))
+        """, (investigation_id, investigation_id))
         cols = [d[0] for d in cur.description]
         return [dict(zip(cols, row)) for row in cur.fetchall()]
 
@@ -920,6 +921,22 @@ def _generate_chapter(
         "21. OUTPUT: Return only raw JSON matching the schema. No code blocks. No commentary.",
     ]
 
+    objective = (support_metrics or {}).get("investigation_objective")
+    goal_type = (support_metrics or {}).get("investigation_goal_type")
+    subject_type = (support_metrics or {}).get("investigation_subject_type")
+    subject_type_source = (support_metrics or {}).get("subject_type_source")
+    if objective or goal_type or subject_type:
+        parts += [
+            "",
+            "INVESTIGATION SCOPE:",
+            f"- Analyst-selected investigation type: {goal_type or 'Not specified'}",
+            f"- Analyst-stated objective: {objective or 'Not supplied'}",
+            f"- Primary subject type: {subject_type or 'Unspecified'}",
+            f"- Subject type provenance: {subject_type_source or 'Not recorded'}",
+            "Use this scope to prioritize relevant evidence; do not broaden the case or silently redefine its objective.",
+            "Treat an automated subject type as a suggestion, not as a factual finding.",
+        ]
+
     if existing_content:
         parts += ["", "=== EXISTING CONTENT (REVISE IN PLACE; KEEP WHAT IS STILL TRUE, DELETE OR UPDATE WHAT IS OUTDATED) ===", existing_content, ""]
 
@@ -1005,9 +1022,11 @@ def _build_target_profile(target: str, claims: list[dict], existing: Optional[st
     all_claims = profile_claims[:40] or claims[:40]
     facts = [_claim_line(c) for c in all_claims]
     instruction = (
-        "Write a comprehensive profile of the investigation target. "
-        "Cover identity, background, known aliases, affiliations, roles, and key biographical facts. "
-        "This is the 'Who/What is the target?' chapter."
+        "Write an evidence-based profile of the primary investigation subject. "
+        "Describe the subject as an organization, person, event, or technical identifier only when "
+        "the recorded subject classification and source evidence support that framing. Cover the "
+        "relevant identity, background, dates, locations, affiliations, roles, or technical attributes. "
+        "Do not force person-biographical sections onto an organization, event, or identifier."
     )
     return _generate_chapter(target, "Target Profile & Background", instruction, facts, existing, evidence_context=evidence_context, new_facts=new_facts, existing_facts=existing_facts, support_metrics=support_metrics)
 
@@ -1335,6 +1354,16 @@ def run_report_tick(
         leads   = _fetch_investigation_leads(load_conn, investigation_id)
         sources = _fetch_investigation_sources(load_conn, investigation_id)
         evidence_counts = _fetch_investigation_evidence_counts(load_conn, investigation_id)
+        evidence_counts["investigation_objective"] = inv_meta.get("objective") or ""
+        evidence_counts["investigation_goal_type"] = inv_meta.get("goal_type") or ""
+        findings = inv_meta.get("findings") or {}
+        evidence_counts["investigation_subject_type"] = (
+            findings.get("target_type") or findings.get("target_type_override") or ""
+        )
+        evidence_counts["subject_type_source"] = (
+            findings.get("target_type_source")
+            or ("ANALYST" if findings.get("target_type_override") else "AUTOMATED_SUGGESTION")
+        )
         searches, predictions = _fetch_investigation_ledger(load_conn, investigation_id)
         existing_report, existing_hashes = _load_existing_report(load_conn, investigation_id)
         evidence_context = _fetch_evidence_context(load_conn, claims)

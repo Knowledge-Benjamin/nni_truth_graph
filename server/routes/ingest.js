@@ -9,7 +9,7 @@
  * Endpoints:
  *   POST /api/ingest/url        — Queue a private internal URL for scraping
  *   POST /api/ingest/text       — Inject a raw text memo/report directly
- *   POST /api/ingest/document   — Upload a PDF or TXT document
+ *   POST /api/ingest/document   — Upload up to 10 supported documents
  *   GET  /api/ingest/queue      — View the current internal ingestion queue
  *   DELETE /api/ingest/:id      — Remove an item from the queue (before processing)
  */
@@ -77,13 +77,18 @@ const fileFilter = (req, file, cb) => {
         'text/csv',
         'application/msword', // .doc
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document', // .docx
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation', // .pptx
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', // .xlsx
+        'application/vnd.oasis.opendocument.text', // .odt
+        'application/vnd.oasis.opendocument.presentation', // .odp
+        'application/vnd.oasis.opendocument.spreadsheet', // .ods
         'text/markdown',
         'application/json',
     ];
     if (allowed.includes(file.mimetype)) {
         cb(null, true);
     } else {
-        cb(new Error(`Unsupported file type: ${file.mimetype}. Allowed: PDF, TXT, CSV, DOC, DOCX, MD, JSON`), false);
+        cb(new Error(`Unsupported file type: ${file.mimetype}. Allowed: PDF, TXT, CSV, DOC, DOCX, PPTX, XLSX, ODT, ODP, ODS, MD, JSON`), false);
     }
 };
 
@@ -174,11 +179,12 @@ async function injectArticle(pgClient, {
 }
 
 /**
- * Extract text from a PDF buffer using pdf-parse.
- * Falls back to raw buffer.toString() for plain text files.
+ * Extract text from supported documents without decoding binary formats as UTF-8.
  */
 async function extractTextFromFile(filePath, mimeType) {
-    if (mimeType === 'application/pdf') {
+    const extension = path.extname(filePath).toLowerCase();
+
+    if (mimeType === 'application/pdf' || extension === '.pdf') {
         // Lazy-load pdf-parse to avoid top-level require issues in some environments
         const pdfParse = require('pdf-parse');
         const buffer = fs.readFileSync(filePath);
@@ -186,7 +192,7 @@ async function extractTextFromFile(filePath, mimeType) {
         return data.text || '';
     }
 
-    if (mimeType === 'application/json') {
+    if (mimeType === 'application/json' || extension === '.json') {
         const raw = fs.readFileSync(filePath, 'utf8');
         try {
             // Pretty-print JSON so the LLM extractor can parse structured data
@@ -197,8 +203,24 @@ async function extractTextFromFile(filePath, mimeType) {
         }
     }
 
-    // TXT, CSV, MD, DOC fallback — read as utf-8
-    return fs.readFileSync(filePath, 'utf8');
+    if (extension === '.doc') {
+        const WordExtractor = require('word-extractor');
+        const document = await new WordExtractor().extract(filePath);
+        return [document.getBody(), document.getFootnotes(), document.getEndnotes()]
+            .filter(Boolean)
+            .join('\n');
+    }
+
+    if (['.docx', '.pptx', '.xlsx', '.odt', '.odp', '.ods'].includes(extension)) {
+        const officeParser = require('officeparser');
+        return officeParser.parseOfficeAsync(filePath);
+    }
+
+    if (['.txt', '.csv', '.md'].includes(extension)) {
+        return fs.readFileSync(filePath, 'utf8');
+    }
+
+    throw new Error(`Text extraction is not supported for ${extension || 'this file type'}.`);
 }
 
 
@@ -359,7 +381,7 @@ router.post('/text', async (req, res) => {
 
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// ENDPOINT 3: Upload Documents (PDF, TXT, CSV, DOCX, MD, JSON)
+// ENDPOINT 3: Upload Documents (PDF, TXT, CSV, DOC, DOCX, PPTX, XLSX, ODT, ODP, ODS, MD, JSON)
 // POST /api/ingest/document
 // Multipart form data. Supports single or bulk uploads (up to 10 files).
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -619,5 +641,7 @@ router.use((err, req, res, next) => {
     }
     next();
 });
+
+router.extractTextFromFile = extractTextFromFile;
 
 module.exports = router;

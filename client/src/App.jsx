@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
-    BriefcaseBusiness, GitCompare, LogOut, Menu, Network,
+    BriefcaseBusiness, ClipboardCheck, GitCompare, LogOut, Menu, Network,
     Settings, ShieldCheck, UserRound, X,
 } from 'lucide-react';
 import { authApi } from './api/auth';
@@ -13,6 +13,7 @@ import Signup from './pages/Signup';
 import Account from './pages/Account';
 import ProtectedRoute from './components/ProtectedRoute';
 import Investigations from './pages/Investigations';
+import ModelEvaluationReviews from './pages/ModelEvaluationReviews';
 
 function App() {
     const navigate = useNavigate();
@@ -36,6 +37,7 @@ function App() {
     const hasProjectAccess = Boolean(user && activeWorkspace);
     const canWriteProject = Boolean(hasProjectAccess &&
         ['manager', 'analyst'].includes(activeWorkspace?.role));
+    const isPlatformReviewPage = user?.role === 'admin' && location.pathname.startsWith('/evaluation-review');
 
     const clearInvestigationSelection = () => {
         window.localStorage.removeItem('selectedInvestigationId');
@@ -126,6 +128,7 @@ function App() {
     }, []);
 
     const activePage = useMemo(() => {
+        if (location.pathname.startsWith('/evaluation-review')) return 'evaluation';
         if (location.pathname.startsWith('/review')) return 'review';
         if (location.pathname.startsWith('/contradictions')) return 'contradictions';
         if (location.pathname.startsWith('/account')) return 'account';
@@ -195,6 +198,9 @@ function App() {
             { id: 'review', label: 'Review queue', icon: ShieldCheck, path: '/review' },
             { id: 'contradictions', label: 'Conflicts', icon: GitCompare, path: '/contradictions' },
         ] : []),
+        ...(user?.role === 'admin' ? [
+            { id: 'evaluation', label: 'Model evaluation', icon: ClipboardCheck, path: '/evaluation-review' },
+        ] : []),
         ...(user ? [{
             id: 'account',
             label: user.role === 'admin' ? 'Platform administration' : 'Account & access',
@@ -221,8 +227,8 @@ function App() {
                 <div className="sidebar-brand">
                     <div className="app-logo"><Network size={18} /></div>
                     <div>
-                        <div className="app-title">Truth Graph</div>
-                        <div className="brand-subtitle">Investigation workspace</div>
+                        <div className="app-title">Truth Workbench</div>
+                        <div className="brand-subtitle">Organization OSINT</div>
                     </div>
                     <button className="sidebar-close icon-button" aria-label="Close menu" onClick={() => setMenuOpen(false)}>
                         <X size={18} />
@@ -230,7 +236,7 @@ function App() {
                 </div>
 
                 <div className="workspace-switcher">
-                    <label htmlFor="project-switcher">Organization / project</label>
+                    <label htmlFor="project-switcher">{isPlatformReviewPage ? 'Platform administration' : 'Organization / project'}</label>
                     {workspaces.length > 0 ? (
                         <select id="project-switcher" value={selectedProject} onChange={handleProjectChange}>
                             <option value="" disabled>Select a project</option>
@@ -241,7 +247,9 @@ function App() {
                             ))}
                         </select>
                     ) : (
-                        <div className="workspace-empty">{user ? 'No project access' : 'Sign in to continue'}</div>
+                        <div className="workspace-empty">
+                            {isPlatformReviewPage ? 'Admin-only evaluation data' : user ? 'No project access' : 'Sign in to continue'}
+                        </div>
                     )}
                     {workspaceError && <p className="workspace-error" role="alert">{workspaceError}</p>}
                 </div>
@@ -263,7 +271,9 @@ function App() {
                 </nav>
 
                 <div className="sidebar-spacer" />
-                <div className="privacy-indicator"><ShieldCheck size={15} /> Project-scoped data</div>
+                <div className="privacy-indicator">
+                    <ShieldCheck size={15} /> {isPlatformReviewPage ? 'Admin-only evaluation data' : 'Project-scoped data'}
+                </div>
                 {user && (
                     <div className="sidebar-account">
                         <div className="account-avatar">{accountLabel.slice(0, 1).toUpperCase()}</div>
@@ -281,9 +291,11 @@ function App() {
                         <Menu size={19} />
                     </button>
                     <div className="topbar-context">
-                        <span className="context-label">{activeWorkspace?.organization_name || 'Workspace'}</span>
+                        <span className="context-label">
+                            {isPlatformReviewPage ? 'Platform administration' : activeWorkspace?.organization_name || 'Workspace'}
+                        </span>
                         <span className="context-divider">/</span>
-                        <strong>{activeWorkspace?.project_name || 'Select a project'}</strong>
+                        <strong>{isPlatformReviewPage ? 'Model evaluation' : activeWorkspace?.project_name || 'Select a project'}</strong>
                         {selectedInvestigationLabel && (
                             <>
                                 <span className="context-divider">/</span>
@@ -302,7 +314,7 @@ function App() {
                 </header>
 
                 <main className="app-main">
-                    {user && workspaces.length === 0 && location.pathname !== '/account' ? (
+                    {user && workspaces.length === 0 && location.pathname !== '/account' && !isPlatformReviewPage ? (
                         <div className="workspace-gate">
                             <div className="gate-icon"><BriefcaseBusiness size={22} /></div>
                             <h1>No project access</h1>
@@ -315,7 +327,7 @@ function App() {
                                 Open account settings
                             </button>
                         </div>
-                    ) : user && workspaces.length > 1 && !selectedProject ? (
+                    ) : user && workspaces.length > 1 && !selectedProject && !isPlatformReviewPage ? (
                         <div className="workspace-gate">
                             <div className="gate-icon"><BriefcaseBusiness size={22} /></div>
                             <h1>Select a project</h1>
@@ -373,6 +385,13 @@ function App() {
                                     {selectedInvestigationId
                                         ? <ContradictionsPanel />
                                         : investigationPrompt}
+                                </ProtectedRoute>
+                            )} />
+                            <Route path="/evaluation-review" element={(
+                                <ProtectedRoute>
+                                    {user?.role === 'admin'
+                                        ? <ModelEvaluationReviews currentUser={user} />
+                                        : <Navigate to="/investigations" replace />}
                                 </ProtectedRoute>
                             )} />
                             <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />

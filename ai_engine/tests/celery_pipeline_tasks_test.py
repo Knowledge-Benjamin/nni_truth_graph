@@ -5,6 +5,11 @@ import pytest
 from ai_engine import tasks
 
 
+@pytest.fixture(autouse=True)
+def no_untriaged_investigations_by_default(monkeypatch):
+    monkeypatch.setattr(tasks, "_has_untriaged_investigations", lambda: False)
+
+
 def test_video_pipeline_stage_invokes_video_entrypoint(monkeypatch):
     calls = []
     monkeypatch.setattr(tasks, "_has_active_investigations", lambda: True)
@@ -65,6 +70,27 @@ def test_pipeline_stage_is_skipped_when_no_investigation_is_active(monkeypatch):
     result = tasks.launch_pipeline_stage.run("2_scrape.py")
 
     assert result == "Skipped 2_scrape.py: no active investigations"
+    assert calls == []
+
+
+def test_pipeline_stage_waits_for_triage_before_processing(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tasks, "_has_active_investigations", lambda: True)
+    monkeypatch.setattr(tasks, "_has_untriaged_investigations", lambda: True)
+    monkeypatch.setattr(
+        tasks,
+        "_next_investigation_stage",
+        lambda: (_ for _ in ()).throw(AssertionError("queue check must wait for triage")),
+    )
+    monkeypatch.setattr(
+        tasks,
+        "importlib",
+        SimpleNamespace(import_module=lambda _: calls.append("imported")),
+    )
+
+    result = tasks.launch_pipeline_stage.run("2_scrape.py")
+
+    assert result == "Skipped 2_scrape.py: waiting for investigation triage"
     assert calls == []
 
 

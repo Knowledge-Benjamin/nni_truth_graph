@@ -256,6 +256,7 @@ def dedup_worker(worker_id: int):
             while items_processed < __limit:
                 try:
                     claim_id = None
+                    investigation_id = None
                     subj = None
                     pred = None
                     obj = None
@@ -268,7 +269,7 @@ def dedup_worker(worker_id: int):
                         with pg_conn.cursor() as cur:
                             cur.execute(f"""
                                 SELECT ec.id, ec.subject, ec.predicate, ec.object_entity, ec.temporal_anchor, ec.spatial_anchor,
-                                       ec.epistemic_score, ec.article_id
+                                       ec.epistemic_score, ec.article_id, ru.investigation_id
                                 FROM extracted_claims ec
                                 JOIN raw_articles ra ON ec.article_id = ra.id
                                 JOIN raw_urls ru     ON ra.url_id = ru.id
@@ -284,7 +285,7 @@ def dedup_worker(worker_id: int):
                                 pg_conn.rollback()
                                 break
 
-                            claim_id, subj, pred, obj, temporal, spatial, score, art_id = row
+                            claim_id, subj, pred, obj, temporal, spatial, score, art_id, investigation_id = row
                             cur.execute("UPDATE extracted_claims SET pipeline_stage = 'STAGE_6_DEDUP_IN_PROGRESS' WHERE id = %s", (claim_id,))
                             pg_conn.commit()
 
@@ -299,13 +300,16 @@ def dedup_worker(worker_id: int):
                         with pg_conn.cursor() as cur:
                             fingerprint = make_fingerprint(subj, pred, obj)
                             cur.execute("""
-                                SELECT id, epistemic_score, temporal_anchor, spatial_anchor
-                                FROM extracted_claims
-                                WHERE spo_fingerprint = %s
-                                  AND id != %s
-                                  AND status IN ('CANONICAL', 'AUTO_APPROVE', 'HUMAN_REVIEW', 'PROCESSING')
+                                SELECT ec.id, ec.epistemic_score, ec.temporal_anchor, ec.spatial_anchor
+                                FROM extracted_claims ec
+                                JOIN raw_articles ra ON ra.id = ec.article_id
+                                JOIN raw_urls ru ON ru.id = ra.url_id
+                                WHERE ru.investigation_id = %s
+                                  AND ec.spo_fingerprint = %s
+                                  AND ec.id != %s
+                                  AND ec.status IN ('CANONICAL', 'AUTO_APPROVE', 'HUMAN_REVIEW', 'PROCESSING')
                                 LIMIT 1;
-                            """, (fingerprint, claim_id))
+                            """, (investigation_id, fingerprint, claim_id))
                             exact_match = cur.fetchone()
 
                             if exact_match:
@@ -343,12 +347,15 @@ def dedup_worker(worker_id: int):
                                     SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
                                            ec.temporal_anchor, ec.spatial_anchor, ec.epistemic_score, ec.article_id
                                     FROM extracted_claims ec
-                                    WHERE ec.predicate = %s
+                                    JOIN raw_articles candidate_ra ON candidate_ra.id = ec.article_id
+                                    JOIN raw_urls candidate_ru ON candidate_ru.id = candidate_ra.url_id
+                                    WHERE candidate_ru.investigation_id = %s
+                                      AND ec.predicate = %s
                                       AND ec.id != %s
                                       AND ec.status IN ('CANONICAL', 'AUTO_APPROVE', 'HUMAN_REVIEW', 'PROCESSING')
                                       AND ec.article_id != %s
                                     LIMIT 100;
-                                """, (pred, claim_id, art_id))
+                                """, (investigation_id, pred, claim_id, art_id))
                                 candidates = cur.fetchall()
 
                                 for cand in candidates:

@@ -13,12 +13,10 @@ from dotenv import load_dotenv
 
 import cv2
 import yt_dlp
-from groq import Groq
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '../../')))
 from ai_engine.core.logger import get_printer
 from ai_engine.core.vision_client import vision_auth_headers
-from ai_engine.core.llm_router import llm_pool
 
 print = get_printer(1)  # Bright Cyan
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine/.env'))
@@ -27,6 +25,22 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
 SNAPSHOT_DIR = os.path.join(PROJECT_ROOT, 'snapshots')
+
+
+def _transcribe_audio_with_groq(audio_path: str) -> str | None:
+    if not GROQ_API_KEY:
+        print("      -> [Audio] Groq Whisper fallback disabled: GROQ_API_KEY is not configured.")
+        return None
+
+    from groq import Groq
+
+    client = Groq(api_key=GROQ_API_KEY)
+    with open(audio_path, "rb") as audio_file:
+        transcription = client.audio.transcriptions.create(
+            file=(os.path.basename(audio_path), audio_file.read()),
+            model="whisper-large-v3-turbo",
+        )
+    return transcription.text
 
 
 def _archive_video(video_path: str, url: str) -> tuple[str, str]:
@@ -43,6 +57,29 @@ def _archive_video(video_path: str, url: str) -> tuple[str, str]:
     if not os.path.exists(snapshot_path):
         shutil.copy2(video_path, snapshot_path)
     return sha256, os.path.relpath(snapshot_path, PROJECT_ROOT)
+
+
+def _download_video(url: str, output_path: str) -> tuple[dict, str]:
+    ydl_opts = {
+        "format": "worst[ext=mp4]/worst",
+        "outtmpl": output_path,
+        "playlist_items": "1",
+        "quiet": True,
+        "no_warnings": True,
+        "simulate": False,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if info.get("_type") in {"playlist", "multi_video"}:
+            entries = info.get("entries") or []
+            info = next((entry for entry in entries if entry), None)
+            if info is None:
+                raise RuntimeError("No downloadable videos found at URL")
+        actual_filename = ydl.prepare_filename(info)
+
+    return info, actual_filename
+
 
 def extract_keyframes(video_path: str, max_frames: int = 5) -> list[str]:
     """Returns base64 encoded jpeg frames."""
@@ -86,8 +123,7 @@ def process_video():
     
     worker_id = os.getpid()
     items_processed = 0
-    
-    client = Groq(api_key=GROQ_API_KEY)
+    cursor = conn.cursor()
     
     # ── Two-phase queue: investigation items first, background second ──
     phases = [
@@ -97,18 +133,16 @@ def process_video():
         items_processed = 0
         while items_processed < __limit:
             try:
-                with conn.cursor() as cursor:
-                    # 1. Fetch exactly 1 Video URL, locking it
-                    cursor.execute(f"""
-                        SELECT id, url, metadata, COALESCE((metadata->>'retry_count')::int, 0)
-                        FROM raw_urls 
-                        WHERE status IN ('PENDING_VIDEO')
-                          {__filter_clause}
-                        ORDER BY id ASC
-                        LIMIT 1 
-                        FOR UPDATE SKIP LOCKED;
-                    """)
-                
+                # 1. Fetch exactly 1 Video URL, locking it
+                cursor.execute(f"""
+                    SELECT id, url, metadata, COALESCE((metadata->>'retry_count')::int, 0)
+                    FROM raw_urls
+                    WHERE status IN ('PENDING_VIDEO')
+                      {__filter_clause}
+                    ORDER BY id ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED;
+                """)
                 row = cursor.fetchone()
                 if not row:
                     break
@@ -121,19 +155,9 @@ def process_video():
                 os.makedirs(tmp_dir, exist_ok=True)
                 tmp_path = os.path.join(tmp_dir, f"{url_id}_vid.mp4")
                 
-                ydl_opts = {
-                    'format': 'worstvideo[ext=mp4]+worstaudio[ext=m4a]/worst',
-                    'outtmpl': tmp_path,
-                    'quiet': True,
-                    'no_warnings': True,
-                    'simulate': False
-                }
-                
                 actual_filename = None
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
-                        actual_filename = ydl.prepare_filename(info)
+                    info, actual_filename = _download_video(url, tmp_path)
                     
                     if not os.path.exists(actual_filename):
                         raise Exception("Video file not written")
@@ -171,19 +195,17 @@ def process_video():
                             raise Exception("Sunbird STT returned empty text.")
                             
                     except Exception as stt_e:
-                        print(f"      -> [Sunbird STT Failed or Skipped] {stt_e}. Falling back to Whisper...")
+                        print(f"      -> [Sunbird STT Failed or Skipped] {stt_e}.")
                         try:
-                            with open(actual_filename, "rb") as file:
-                                transcription = client.audio.transcriptions.create(
-                                  file=(os.path.basename(actual_filename), file.read()),
-                                  model="whisper-large-v3-turbo"
-                                )
-                            raw_text = transcription.text
-                            source_transcript = raw_text
-                            transcription_provider = "whisper-large-v3-turbo"
+                            raw_text = _transcribe_audio_with_groq(actual_filename)
+                            if raw_text:
+                                source_transcript = raw_text
+                                transcription_provider = "whisper-large-v3-turbo"
+                            else:
+                                raw_text = "[No audio or transcription failed]"
                         except Exception as e:
-                             print(f"      -> [Audio Warning] {e}")
-                             raw_text = "[No audio or transcription failed]"
+                            print(f"      -> [Audio Warning] Groq Whisper fallback failed: {e}")
+                            raw_text = "[No audio or transcription failed]"
                     
                     # 4. Keyframe Extraction
                     frames_b64 = extract_keyframes(actual_filename, max_frames=5)
@@ -297,7 +319,8 @@ def process_video():
                          
             except psycopg2.Error as db_e:
                 print(f"[W-{worker_id}] DB Error: {db_e}")
-                break
+                conn.close()
+                raise
 
     conn.close()
     if items_processed == 0:

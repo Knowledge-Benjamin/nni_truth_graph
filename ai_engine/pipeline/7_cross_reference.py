@@ -217,10 +217,12 @@ def cross_ref_worker(worker_id: int):
                         stances.append("ENRICHES")
                         final_matched_id = str(enrich_target)
                         print(f"      -> [W-{worker_id}] ENRICHMENT pass-through. Target: {enrich_target}")
-                    else:
+                    elif investigation_id is not None:
                         with neo4j_driver.session() as session:
                             records = session.run("""
-                                MATCH (c:Claim)
+                                MATCH (c:Claim)-[:DISCOVERED_DURING]->(
+                                    :Investigation {id: $investigation_id}
+                                )
                                 WHERE (toLower(c.subject) CONTAINS toLower($subject)
                                    OR toLower(c.object) CONTAINS toLower($subject))
                                   AND coalesce(c.epistemic_domain, 'EMPIRICAL') = $domain
@@ -229,7 +231,11 @@ def cross_ref_worker(worker_id: int):
                                        c.epistemic_score AS score
                                 ORDER BY c.epistemic_score DESC
                                 LIMIT 20
-                            """, subject=subj[:50], domain=epistemic_domain).data()
+                            """,
+                                subject=subj[:50],
+                                domain=epistemic_domain,
+                                investigation_id=int(investigation_id),
+                            ).data()
 
                             for rec in records:
                                 if not rec.get("predicate") or rec.get("id") is None:

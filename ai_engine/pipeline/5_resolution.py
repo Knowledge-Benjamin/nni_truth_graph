@@ -334,12 +334,16 @@ STANCE_MODEL_ROUTE = "TIER_HEAVY"
 STANCE_PROMPT_VERSION = "neo4j-claim-relation-v1"
 
 
-def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embedding: list[float]) -> dict:
+def neo4j_cross_reference(
+    subject: str,
+    predicate: str,
+    obj: str,
+    claim_embedding: list[float],
+    investigation_id: int,
+) -> dict:
     """
-    Query Neo4j for existing claims similar to this one.
-    Primary path: Neo4j 5.x vector index (single round-trip HNSW query).
-    Fallback: Python cosine loop over predicate-filtered scan (used if index not yet built).
-    Returns the best matching claim and the classification.
+    Compare against claims attributed to this investigation only, using the
+    vector index when available and a case-scoped scan otherwise.
     """
     result: dict = {
         "stance": "ORIGINAL",
@@ -351,40 +355,48 @@ def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embeddin
         "stance_prompt_version": None,
     }
 
+    if not investigation_id:
+        raise ValueError("investigation_id is required for case-scoped cross-reference")
+
     try:
         with _get_neo4j_driver().session() as session:
-
-            # ── PRIMARY PATH: Neo4j 5.x vector index ──────────────────────────
-            # Requires: CREATE VECTOR INDEX claim_embedding_idx IF NOT EXISTS
-            #   FOR (c:Claim) ON c.embedding
-            #   OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}}
             records = []
             use_vector_index = False
             try:
-                vq = session.run("""
-                    CALL db.index.vector.queryNodes('claim_embedding_idx', 5, $embedding)
+                records = session.run(
+                    """
+                    CALL db.index.vector.queryNodes('claim_embedding_idx', 200, $embedding)
                     YIELD node AS c, score
                     WHERE c.predicate = $predicate
+                    MATCH (c)-[:DISCOVERED_DURING]->(
+                        :Investigation {id: $investigation_id}
+                    )
                     RETURN c.id AS id, c.subject AS subj, c.object AS obj,
                            c.embedding AS emb, c.epistemic_score AS es,
                            score AS vector_score
-                """, embedding=claim_embedding, predicate=predicate).data()
-                if vq:
-                    records = vq
-                    use_vector_index = True
+                    """,
+                    embedding=claim_embedding,
+                    investigation_id=int(investigation_id),
+                    predicate=predicate,
+                ).data()
+                use_vector_index = bool(records)
             except Exception:
-                # Index not yet created — fall back to full Python cosine scan
-                pass
+                records = []
 
-            # ── FALLBACK: predicate-filtered Python cosine loop ───────────────
-            if not use_vector_index:
-                records = session.run("""
-                    MATCH (c:Claim)
+            if not records:
+                records = session.run(
+                    """
+                    MATCH (c:Claim)-[:DISCOVERED_DURING]->(
+                        :Investigation {id: $investigation_id}
+                    )
                     WHERE c.predicate = $predicate AND c.embedding IS NOT NULL
                     RETURN c.id AS id, c.subject AS subj, c.object AS obj,
                            c.embedding AS emb, c.epistemic_score AS es
                     LIMIT 200
-                """, predicate=predicate).data()
+                    """,
+                    investigation_id=int(investigation_id),
+                    predicate=predicate,
+                ).data()
 
             best_sim = 0.0
             best_id  = None
@@ -392,16 +404,16 @@ def neo4j_cross_reference(subject: str, predicate: str, obj: str, claim_embeddin
             best_rec = None
 
             for rec in records:
-                # Vector index already gives us score; fallback computes cosine manually
-                if use_vector_index:
-                    sim = float(rec.get("vector_score", 0.0))
-                else:
-                    if rec.get("emb") is None:
-                        continue
-                    neo_emb = rec["emb"]
-                    if len(neo_emb) != len(claim_embedding):
-                        continue
-                    sim = cosine_similarity(claim_embedding, neo_emb)
+                if rec.get("emb") is None:
+                    continue
+                neo_emb = rec["emb"]
+                if len(neo_emb) != len(claim_embedding):
+                    continue
+                sim = (
+                    float(rec["vector_score"])
+                    if use_vector_index
+                    else cosine_similarity(claim_embedding, neo_emb)
+                )
 
                 if sim > best_sim:
                     best_sim = sim
@@ -750,7 +762,13 @@ def resolution_worker(worker_id: int):
             }
             if not claim_embed:
                 raise RuntimeError("Embedding unavailable; claim remains queued for retry")
-            neo4j_result = neo4j_cross_reference(subject, predicate, obj, list(claim_embed))
+            neo4j_result = neo4j_cross_reference(
+                subject,
+                predicate,
+                obj,
+                list(claim_embed),
+                investigation_id,
+            )
             final_stance = neo4j_result["stance"]
             if not is_our_url_original and final_stance == "ORIGINAL":
                 final_stance = "CORROBORATES"

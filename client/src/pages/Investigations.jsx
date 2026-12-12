@@ -68,6 +68,7 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
     const [target, setTarget] = useState('');
     const [objective, setObjective] = useState('');
     const [goalType, setGoalType] = useState('PROFILING');
+    const [targetTypeHint, setTargetTypeHint] = useState('');
     const [maxLeads, setMaxLeads] = useState(100);
     const [showEvidenceModal, setShowEvidenceModal] = useState(false);
     const [evidenceType, setEvidenceType] = useState('url');
@@ -591,11 +592,13 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
             const created = await api.startInvestigation(target, {
                 objective,
                 goal_type: goalType,
+                target_type_hint: targetTypeHint || null,
                 max_leads: parseInt(maxLeads, 10),
             });
             setShowNewModal(false);
             setTarget('');
             setObjective('');
+            setTargetTypeHint('');
             selectInvestigation(created);
             await fetchInvestigations();
         } catch (err) {
@@ -658,7 +661,7 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                         <Plus size={16} /> New case
                     </button>}
                 </div>
-                <p className="workspace-caption">Private to this project. Add evidence to a case before it enters analysis.</p>
+                <p className="workspace-caption">Project members can access these cases. Set a subject and question, collect sources and case material, then triage leads and review evidence.</p>
 
                 {error && <div role="alert" className="notice notice-error">{error}</div>}
 
@@ -669,7 +672,7 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                         <div className="empty-panel">
                             <Crosshair size={30} />
                             <h3>No investigations yet</h3>
-                            <p>Create a case, record its objective, then add sources and working notes.</p>
+                            <p>Investigate an organization, its connected people, and related events. Add source material, follow leads, review conflicting claims, and draft a referenced case report.</p>
                         </div>
                     ) : investigations.map(inv => (
                         <div 
@@ -767,9 +770,23 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                                             <div className="case-objective">{selectedInvestigation.objective}</div>
                                         )}
                                         <div style={{ marginTop: '8px', color: '#94a3b8', fontSize: '13px' }}>
-                                            {selectedInvestigation?.goal_type} · {selectedInvestigation?.status}
+                                            {{
+                                                PROFILING: 'Subject research',
+                                                EXHAUSTIVE_COLLECTION: 'Defined-category mapping',
+                                                INFRASTRUCTURE: 'Infrastructure mapping',
+                                                FINANCIAL: 'Financial flows',
+                                            }[selectedInvestigation?.goal_type] || selectedInvestigation?.goal_type} · {selectedInvestigation?.status}
                                             {selectedInvestigation?.goal_achieved === 'true' && ' · Goal Achieved'}
                                         </div>
+                                        {selectedInvestigation?.findings?.target_type && (
+                                            <div style={{ marginTop: '6px', color: '#94a3b8', fontSize: '12px' }}>
+                                                Primary subject: {selectedInvestigation.findings.target_type.replace('ORGANISATION', 'Organization').replace('QUESTION', 'Unspecified')}
+                                                {' · '}
+                                                {selectedInvestigation.findings.target_type_source === 'ANALYST'
+                                                    ? 'Analyst-selected'
+                                                    : 'Automated suggestion — confirm before relying'}
+                                            </div>
+                                        )}
                                     </div>
                                     <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
                                         <div style={{ padding: '10px 14px', background: '#111827', border: '1px solid #334155', borderRadius: '10px', color: '#f8fafc' }}>
@@ -871,7 +888,7 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', padding: '16px 18px', borderBottom: '1px solid #1e293b', background: 'rgba(15, 23, 42, 0.96)', position: 'sticky', top: 0, zIndex: 5 }}>
                                         <div>
                                             <div style={{ fontSize: '15px', fontWeight: 700, color: '#f8fafc' }}>Investigation Report</div>
-                                            <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '2px' }}>Full chaptered report with live citations and references</div>
+                                            <div style={{ fontSize: '12px', color: '#94a3b8', marginTop: '2px' }}>Structured investigation report with source references</div>
                                         </div>
                                         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                                             <button
@@ -902,7 +919,7 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                                             />
                                         ) : (
                                             <div style={{ color: '#64748b', textAlign: 'center', padding: '40px' }}>
-                                                Report is still generating or no claims have been committed yet.
+                                                No investigation report is available yet.
                                             </div>
                                         )}
                                     </div>
@@ -1219,12 +1236,12 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                                     Documents
                                     <input
                                         type="file"
-                                        accept=".pdf,.txt,.csv,.doc,.docx,.md,.json"
+                                        accept=".pdf,.txt,.csv,.doc,.docx,.pptx,.xlsx,.odt,.odp,.ods,.md,.json"
                                         multiple
                                         required
                                         onChange={event => setEvidenceFiles(Array.from(event.target.files || []))}
                                     />
-                                    <span className="field-hint">PDF, TXT, CSV, DOC, DOCX, Markdown, or JSON. Up to 10 files, 50 MB each.</span>
+                                    <span className="field-hint">PDF, TXT, CSV, DOC, DOCX, PPTX, XLSX, ODT, ODP, ODS, Markdown, or JSON. Up to 10 files, 50 MB each.</span>
                                 </label>
                             )}
                             {intakeError && <div role="alert" className="notice notice-error">{intakeError}</div>}
@@ -1287,27 +1304,41 @@ function Investigations({ canWrite = false, canManageSharedSources = false }) {
                         </div>
                         <form onSubmit={handleStart} className="workspace-form">
                             <label>
-                                Subject
-                                <input type="text" value={target} onChange={e => setTarget(e.target.value)} placeholder="Person, organization, event, or claim" required autoFocus />
+                                Case subject
+                                <input type="text" value={target} onChange={e => setTarget(e.target.value)} placeholder="Organization, person, event, or identifier" required autoFocus />
+                            </label>
+                            <label>
+                                Primary subject type <span className="field-optional">Optional</span>
+                                <select value={targetTypeHint} onChange={e => setTargetTypeHint(e.target.value)}>
+                                    <option value="">Let triage suggest — analyst review required</option>
+                                    <option value="ORGANISATION">Organization</option>
+                                    <option value="PERSON">Person</option>
+                                    <option value="EVENT">Event</option>
+                                    <option value="DOMAIN">Domain</option>
+                                    <option value="IP">IP address</option>
+                                    <option value="EMAIL">Email address</option>
+                                    <option value="WALLET">Cryptocurrency wallet</option>
+                                    <option value="QUESTION">Not yet identified / other</option>
+                                </select>
                             </label>
                             <label>
                                 Objective
-                                <textarea value={objective} onChange={e => setObjective(e.target.value)} placeholder="What are you trying to establish?" rows={3} required />
+                                <textarea value={objective} onChange={e => setObjective(e.target.value)} placeholder="What do you need to establish about the subject or its connections?" rows={3} required />
                             </label>
                             <label>
                                 Investigation type
                                 <select value={goalType} onChange={e => setGoalType(e.target.value)}>
-                                    <option value="PROFILING">General Profiling</option>
-                                    <option value="EXHAUSTIVE_COLLECTION">Exhaustive Collection</option>
-                                    <option value="INFRASTRUCTURE">Cyber Infrastructure</option>
-                                    <option value="FINANCIAL">Financial Tracing</option>
+                                    <option value="PROFILING">Subject research</option>
+                                    <option value="EXHAUSTIVE_COLLECTION">Map a defined category</option>
+                                    <option value="INFRASTRUCTURE">Map technical infrastructure</option>
+                                    <option value="FINANCIAL">Trace financial relationships</option>
                                 </select>
                             </label>
                             <label>
                                 Maximum leads <span className="field-optional">Optional</span>
                                 <input type="number" min="1" max="5000" value={maxLeads} onChange={e => setMaxLeads(e.target.value)} />
                             </label>
-                            <div className="case-paused-note"><ShieldCheck size={16} /> New cases are private and paused. Nothing is collected until you add material or start lead discovery.</div>
+                            <div className="case-paused-note"><ShieldCheck size={16} /> Case access is limited to project members. New cases start paused; add sources or start lead discovery when ready.</div>
                             {createError && <div role="alert" className="notice notice-error">{createError}</div>}
                             <div className="modal-actions">
                                 <button type="button" className="btn btn-secondary" onClick={() => setShowNewModal(false)} disabled={creating}>Cancel</button>

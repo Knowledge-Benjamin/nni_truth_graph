@@ -63,16 +63,48 @@ router.get('/review-queue', requireAdmin, async (req, res) => {
         return res.status(400).json({ error: `task must be one of: ${TASKS.join(', ')}` });
     }
 
-    const limit = Number.parseInt(req.query.limit, 10) || 50;
-    if (limit < 1 || limit > 100) {
+    const stages = {
+        ALL: null,
+        ANNOTATE: 'PENDING',
+        ADJUDICATE: 'NEEDS_ADJUDICATION',
+        UNCERTAIN: 'UNCERTAIN',
+    };
+    const stage = req.query.stage || 'ALL';
+    if (!Object.prototype.hasOwnProperty.call(stages, stage)) {
+        return res.status(400).json({ error: 'stage must be ALL, ANNOTATE, ADJUDICATE, or UNCERTAIN' });
+    }
+
+    const limit = req.query.limit === undefined ? 10 : Number.parseInt(req.query.limit, 10);
+    const page = req.query.page === undefined ? 1 : Number.parseInt(req.query.page, 10);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
         return res.status(400).json({ error: 'limit must be between 1 and 100' });
+    }
+    if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger((page - 1) * limit)) {
+        return res.status(400).json({ error: 'page must be a positive safe integer' });
     }
 
     try {
-        const result = await req.app.locals.pgPool.query(`
+        const pgPool = req.app.locals.pgPool;
+        const countsResult = await pgPool.query(`
+            SELECT status, COUNT(*)::int AS count
+            FROM quality_evaluation_cases
+            WHERE status IN ('PENDING', 'NEEDS_ADJUDICATION', 'UNCERTAIN')
+              AND ($1::text IS NULL OR task = $1)
+            GROUP BY status
+        `, [task || null]);
+        const statusCounts = Object.fromEntries(
+            countsResult.rows.map(row => [row.status, Number(row.count)]),
+        );
+        const counts = {
+            ALL: Object.values(statusCounts).reduce((sum, count) => sum + count, 0),
+            ANNOTATE: statusCounts.PENDING || 0,
+            ADJUDICATE: statusCounts.NEEDS_ADJUDICATION || 0,
+            UNCERTAIN: statusCounts.UNCERTAIN || 0,
+        };
+        const result = await pgPool.query(`
             SELECT id, task, dataset_version, dataset_split, system_version, model_version, source_refs,
                    input, prediction, status, annotation, annotation_note,
-                   annotator_id, created_at,
+                   created_by, annotator_id, created_at,
                    COALESCE((
                        SELECT jsonb_agg(jsonb_build_object(
                            'action', review_event.action,
@@ -87,6 +119,7 @@ router.get('/review-queue', requireAdmin, async (req, res) => {
             FROM quality_evaluation_cases
             WHERE status IN ('PENDING', 'NEEDS_ADJUDICATION', 'UNCERTAIN')
               AND ($1::text IS NULL OR task = $1)
+              AND ($2::text IS NULL OR status = $2)
             ORDER BY
                 CASE status
                     WHEN 'NEEDS_ADJUDICATION' THEN 0
@@ -95,9 +128,15 @@ router.get('/review-queue', requireAdmin, async (req, res) => {
                 END,
                 created_at ASC,
                 id ASC
-            LIMIT $2
-        `, [task || null, limit]);
-        res.json({ cases: result.rows });
+            LIMIT $3 OFFSET $4
+        `, [task || null, stages[stage], limit, (page - 1) * limit]);
+        res.json({
+            cases: result.rows,
+            counts,
+            total: counts[stage],
+            page,
+            limit,
+        });
     } catch (error) {
         console.error('Evaluation review queue error:', error);
         res.status(500).json({ error: 'Failed to fetch evaluation review queue' });

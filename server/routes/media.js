@@ -1,11 +1,15 @@
 const express = require('express');
 const router = express.Router();
 const { authenticateAdmin } = require('./auth');
+const { requireProjectAccess } = require('../middleware/projectAccess');
 const http = require('http');
 const https = require('https');
 const rateLimit = require('express-rate-limit');
 
-router.use(authenticateAdmin);
+router.use(
+    authenticateAdmin,
+    requireProjectAccess({ requireProject: true })
+);
 router.use(rateLimit({
     windowMs: 60 * 1000,
     max: 30,
@@ -49,11 +53,27 @@ function postJSON(url, body, apiKey = null, timeoutMs = 130000) {   // 130s: cov
     });
 }
 
+function parseInvestigationId(value) {
+    if (typeof value !== 'string' && typeof value !== 'number') return null;
+    const text = String(value);
+    if (!/^[1-9]\d*$/.test(text)) return null;
+    const id = Number(text);
+    return Number.isSafeInteger(id) ? id : null;
+}
+
 router.post('/verify', async (req, res) => {
     const { image, intent } = req.body;
 
     if (!image || !intent) {
         return res.status(400).json({ error: 'Missing image or intent' });
+    }
+
+    const requiresInvestigationScope = intent === 'trace' || intent === 'debunk';
+    const investigationId = requiresInvestigationScope
+        ? parseInvestigationId(req.body.investigation_id)
+        : null;
+    if (requiresInvestigationScope && !investigationId) {
+        return res.status(400).json({ error: 'A valid investigation_id is required.' });
     }
 
     const visionUrl = process.env.ALL_INFERENCE_VISION_URL;
@@ -113,20 +133,28 @@ router.post('/verify', async (req, res) => {
             if (!embedding) {
                 return res.status(500).json({ error: 'Failed to generate CLIP embedding' });
             }
-
             const query = `
                 SELECT mp.id, mp.media_url, mp.synthetic_probability, ra.title, ra.author, ra.publish_date,
                        1 - (mp.clip_embedding <=> $1::vector) AS similarity
                 FROM media_provenance mp
                 JOIN raw_articles ra ON mp.raw_article_id = ra.id
-                WHERE (1 - (mp.clip_embedding <=> $1::vector)) > 0.94
+                JOIN raw_urls ru ON ru.id = ra.url_id
+                WHERE ru.organization_id = $2
+                  AND ru.project_id = $3
+                  AND ru.investigation_id = $4
+                  AND (1 - (mp.clip_embedding <=> $1::vector)) > 0.94
                 ORDER BY ra.publish_date ASC
                 LIMIT 5;
             `;
 
             const client = await pgPool.connect();
             try {
-                const results = await client.query(query, [JSON.stringify(embedding)]);
+                const results = await client.query(query, [
+                    JSON.stringify(embedding),
+                    req.projectContext.organizationId,
+                    req.projectContext.projectId,
+                    investigationId,
+                ]);
                 
                 if (results.rows.length === 0) {
                     return res.json({
@@ -158,15 +186,25 @@ router.post('/verify', async (req, res) => {
             // doesn't pass audio transcripts yet, we bind to the Extracted Claims table via the matching article.
             
             if (!embedding) return res.status(500).json({ error: 'Missing CLIP embedding' });
-            
             const client = await pgPool.connect();
             try {
                 // Find nearest media match
                 const matchRes = await client.query(`
-                    SELECT raw_article_id FROM media_provenance 
-                    WHERE (1 - (clip_embedding <=> $1::vector)) > 0.94 
+                    SELECT mp.raw_article_id
+                    FROM media_provenance mp
+                    JOIN raw_articles ra ON ra.id = mp.raw_article_id
+                    JOIN raw_urls ru ON ru.id = ra.url_id
+                    WHERE ru.organization_id = $2
+                      AND ru.project_id = $3
+                      AND ru.investigation_id = $4
+                      AND (1 - (mp.clip_embedding <=> $1::vector)) > 0.94
                     LIMIT 1;
-                `, [JSON.stringify(embedding)]);
+                `, [
+                    JSON.stringify(embedding),
+                    req.projectContext.organizationId,
+                    req.projectContext.projectId,
+                    investigationId,
+                ]);
 
                 if (matchRes.rows.length === 0) {
                      return res.json({
@@ -183,10 +221,21 @@ router.post('/verify', async (req, res) => {
 
                 // Pull the Extracted Claims that were derived from the article where this image was found
                 const claimsRes = await client.query(`
-                    SELECT id, subject, predicate, object_entity, quote_context, epistemic_score, status 
-                    FROM extracted_claims 
-                    WHERE article_id = $1;
-                `, [articleId]);
+                    SELECT ec.id, ec.subject, ec.predicate, ec.object_entity, ec.quote_context,
+                           ec.epistemic_score, ec.status
+                    FROM extracted_claims ec
+                    JOIN raw_articles ra ON ra.id = ec.article_id
+                    JOIN raw_urls ru ON ru.id = ra.url_id
+                    WHERE ec.article_id = $1
+                      AND ru.organization_id = $2
+                      AND ru.project_id = $3
+                      AND ru.investigation_id = $4;
+                `, [
+                    articleId,
+                    req.projectContext.organizationId,
+                    req.projectContext.projectId,
+                    investigationId,
+                ]);
 
                 return res.json({
                     intent: 'debunk',

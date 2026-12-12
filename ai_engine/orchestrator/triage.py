@@ -15,7 +15,7 @@ import json
 import psycopg2
 from psycopg2.extras import Json
 from typing import Optional, Union, Any
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 import os
 import sys
@@ -26,6 +26,9 @@ from ai_engine.core.llm_router import llm_pool
 # ── Pydantic schema for the triage LLM response ─────────────────────────────
 
 class TriageResult(BaseModel):
+    _target_type_source: str = PrivateAttr(default="AI_SUGGESTION")
+    _target_type_override: Optional[str] = PrivateAttr(default=None)
+
     goal_type: str = Field(
         description=(
             "Classify the investigation goal. "
@@ -38,7 +41,8 @@ class TriageResult(BaseModel):
     target_type: str = Field(
         description=(
             "Type of the raw target string. "
-            "One of: EMAIL | IP | DOMAIN | WALLET | PERSON | ORGANISATION | QUESTION"
+            "One of: EMAIL | IP | DOMAIN | WALLET | PERSON | ORGANISATION | EVENT | QUESTION. "
+            "Use QUESTION when evidence is insufficient to identify the subject type."
         )
     )
     canonical_target: str = Field(
@@ -233,12 +237,20 @@ def _expand_person_queries(target: str, queries: list[str]) -> list[str]:
     return expanded[:6]
 
 
-def _build_rule_based_triage(target: str, pre_type: Optional[str], graph_seed_leads: list[dict]) -> "TriageResult":
+def _build_rule_based_triage(
+    target: str,
+    pre_type: Optional[str],
+    graph_seed_leads: list[dict],
+    selected_goal_type: Optional[str] = None,
+    target_type_override: Optional[str] = None,
+) -> "TriageResult":
     """Reliable deterministic triage fallback used when the LLM response is empty or malformed."""
     clean_target = (target or "").strip().strip('"').strip("'")
     cleaned = clean_target.lower()
 
-    if pre_type:
+    if target_type_override:
+        target_type = target_type_override
+    elif pre_type:
         target_type = pre_type
     elif _EMAIL_RE.match(clean_target):
         target_type = "EMAIL"
@@ -248,12 +260,10 @@ def _build_rule_based_triage(target: str, pre_type: Optional[str], graph_seed_le
         target_type = "WALLET"
     elif _DOMAIN_RE.match(clean_target):
         target_type = "DOMAIN"
-    elif any(ch.isspace() for ch in clean_target) or "." not in clean_target and "@" not in clean_target:
-        target_type = "PERSON"
     else:
         target_type = "QUESTION"
 
-    goal_type = "PROFILING"
+    goal_type = selected_goal_type or "PROFILING"
     canonical_target = cleaned
     rationale = f"Deterministic fallback triage generated from the supplied target '{clean_target}'."
 
@@ -288,6 +298,12 @@ def _build_rule_based_triage(target: str, pre_type: Optional[str], graph_seed_le
             f'{clean_target} transaction history',
             f'{clean_target} wallet analytics',
         ]
+    elif target_type == "EVENT":
+        queries = [
+            f'"{clean_target}" event date location',
+            f'"{clean_target}" organizers participants',
+            f'"{clean_target}" event reporting',
+        ]
     else:
         queries = [
             f'"{clean_target}" investigation',
@@ -305,26 +321,68 @@ def _build_rule_based_triage(target: str, pre_type: Optional[str], graph_seed_le
         rationale=rationale,
     )
     result._graph_seed_leads = graph_seed_leads  # type: ignore[attr-defined]
+    result._target_type_source = (
+        "ANALYST" if target_type_override else "RULE_BASED_SUGGESTION"
+    )
+    result._target_type_override = target_type_override
     return result
 
 
 # ── Main triage function ─────────────────────────────────────────────────────
 
-def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult":
-    pre_type = _pre_classify_target_type(target)
+def triage_target(
+    target: str,
+    neo4j_driver=None,
+    pg_conn=None,
+    investigation_id: Optional[int] = None,
+    objective: str = "",
+    selected_goal_type: Optional[str] = None,
+    target_type_override: Optional[str] = None,
+) -> "TriageResult":
+    raw_target_type = _pre_classify_target_type(target)
+    pre_type = target_type_override or raw_target_type
 
     postgres_context = ""
+    scoped_investigation_ids: list[int] = []
     if pg_conn:
         try:
             with pg_conn.cursor() as cur:
+                scope = None
+                if investigation_id is not None:
+                    cur.execute(
+                        """
+                        SELECT organization_id, project_id
+                        FROM investigations
+                        WHERE id = %s
+                        """,
+                        (investigation_id,),
+                    )
+                    scope = cur.fetchone()
+
+                if not scope or scope[0] is None or scope[1] is None:
+                    raise ValueError("Investigation project scope is unavailable")
+
+                organization_id, project_id = scope
+                cur.execute(
+                    """
+                    SELECT id
+                    FROM investigations
+                    WHERE organization_id = %s AND project_id = %s
+                    """,
+                    (organization_id, project_id),
+                )
+                scoped_investigation_ids = [row[0] for row in cur.fetchall()]
+
                 # 1. Sweep investigations
                 cur.execute("""
                     SELECT id, target, findings->>'last_harvest_summary' AS summary
                     FROM investigations
-                    WHERE target ILIKE %s OR findings->>'last_harvest_summary' ILIKE %s
+                    WHERE organization_id = %s
+                      AND project_id = %s
+                      AND (target ILIKE %s OR findings->>'last_harvest_summary' ILIKE %s)
                     ORDER BY created_at DESC
                     LIMIT 3
-                """, (f"%{target}%", f"%{target}%"))
+                """, (organization_id, project_id, f"%{target}%", f"%{target}%"))
                 past_invs = cur.fetchall()
                 if past_invs:
                     postgres_context += "\n\nPAST INVESTIGATIONS MENTIONING TARGET:\n"
@@ -336,11 +394,14 @@ def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult
                 
                 # 2. Sweep raw articles
                 cur.execute("""
-                    SELECT id, title
-                    FROM raw_articles
-                    WHERE title ILIKE %s
+                    SELECT ra.id, ra.title
+                    FROM raw_articles ra
+                    JOIN raw_urls ru ON ru.id = ra.url_id
+                    WHERE ru.organization_id = %s
+                      AND ru.project_id = %s
+                      AND ra.title ILIKE %s
                     LIMIT 5
-                """, (f"%{target}%",))
+                """, (organization_id, project_id, f"%{target}%"))
                 past_arts = cur.fetchall()
                 if past_arts:
                     postgres_context += "\nEXISTING INTERNAL ARTICLES MENTIONING TARGET:\n"
@@ -351,29 +412,33 @@ def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult
 
     graph_context = ""
     graph_seed_leads: list[dict] = []
-    if neo4j_driver and not pre_type:
+    if neo4j_driver and scoped_investigation_ids and not raw_target_type:
         try:
             with neo4j_driver.session() as session:
                 # Fix: was toLower() missing $name — now correctly passes parameter
                 result = session.run(
                     """
-                    MATCH (e:Entity)
+                    MATCH (seed:Claim)-[:DISCOVERED_DURING]->(seed_inv:Investigation)
+                    WHERE seed_inv.id IN $investigation_ids
+                    MATCH (seed)-[:HAS_SUBJECT|HAS_OBJECT]->(e:Entity)
                     WHERE toLower(e.name) = toLower($name)
                        OR toLower(e.name) CONTAINS toLower($name)
-                    WITH e LIMIT 1
-                    OPTIONAL MATCH (e)-[r]-(related:Entity)
-                    WHERE related.name IS NOT NULL
-                    WITH e, related, type(r) AS rel_type,
-                         coalesce(related.mention_count, 0) AS popularity
-                    ORDER BY popularity DESC
-                    RETURN e.name AS name, e.mention_count AS mentions,
-                           collect(DISTINCT {
-                               rel: rel_type,
-                               other: related.name,
-                               pop: coalesce(related.mention_count, 0)
-                           })[..150] AS relations
+                    WITH e, count(DISTINCT seed) AS mentions
+                    ORDER BY mentions DESC
+                    LIMIT 1
+                    OPTIONAL MATCH
+                        (related_claim:Claim)-[:DISCOVERED_DURING]->(related_inv:Investigation),
+                        (related_claim)-[:HAS_SUBJECT|HAS_OBJECT]->(e),
+                        (related_claim)-[:HAS_SUBJECT|HAS_OBJECT]->(related:Entity)
+                    WHERE related_inv.id IN $investigation_ids AND related <> e
+                    WITH e, mentions, related_claim.predicate AS rel_type,
+                         related.name AS other, count(DISTINCT related_claim) AS pop
+                    RETURN e.name AS name, mentions,
+                           collect(DISTINCT CASE WHEN other IS NOT NULL THEN {
+                               rel: rel_type, other: other, pop: pop
+                           } END)[..150] AS relations
                     """,
-                    {"name": target}
+                    {"name": target, "investigation_ids": scoped_investigation_ids}
                 )
                 record = result.single()
                 if record:
@@ -416,14 +481,29 @@ def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult
         except Exception as e:
             print(f"[Triage] Neo4j context lookup failed (non-fatal): {e}")
 
-    type_hint = f"\n\nPRE-CLASSIFIED target type (from regex): {pre_type}" if pre_type else ""
+    type_hint = (
+        f"\n\nANALYST-SELECTED primary subject type: {target_type_override}. "
+        "Use this exact type; do not replace it with an automated classification."
+        if target_type_override
+        else ""
+    )
+    automated_type_hint = (
+        f"\n\nAUTOMATED FORMAT SUGGESTION (not analyst-confirmed): {raw_target_type}"
+        if raw_target_type and not target_type_override
+        else ""
+    )
+    selected_goal_hint = (
+        f"\n\nANALYST-SELECTED investigation type: {selected_goal_type}. "
+        "Use this exact type; do not replace it with an automated classification."
+        if selected_goal_type
+        else ""
+    )
 
     system_prompt = (
-        "You are the Lead Detective of an enterprise OSINT investigation bureau. "
-        "Perform intake triage on a new investigation target. "
-        "Classify the goal type, target type, and generate precise SearXNG search queries "
-        "that will surface actionable intelligence. "
-        "Think like a seasoned OSINT analyst: prefer exact-phrase queries, use one or two high-signal modifiers, "
+        "You are an OSINT intake analyst for Truth Workbench. "
+        "Prepare a scoped investigation plan from the analyst's subject and objective. "
+        "Generate precise SearXNG search queries for the supplied case, and treat any automated subject classification as a suggestion. "
+        "Prefer exact-phrase queries, use one or two high-signal modifiers, "
         "and avoid duplicate terms, long OR-chains, and generic noise. "
         "Every seed query must remain anchored to the supplied investigation target; never emit detached topic terms like 'Parliament' or 'birth certificate leaks' by themselves."
     )
@@ -431,17 +511,19 @@ def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult
     user_prompt = (
         f"New investigation target submitted:\n\n"
         f"  TARGET: {target}\n"
+        f"  OBJECTIVE: {objective.strip() or 'Not supplied'}\n"
+        f"  Investigation type: {selected_goal_type or 'Suggest from the case objective'}\n"
         f"{type_hint}"
+        f"{automated_type_hint}"
+        f"{selected_goal_hint}"
         f"{postgres_context}"
         f"{graph_context}\n\n"
-        "Perform triage. Generate the goal_type, target_type, canonical form, "
+        "Perform triage. Keep the selected investigation type unchanged. Generate the target_type suggestion, canonical form, "
         "3-5 initial SearXNG queries, any seed leads you can derive from the target itself, "
         "and a brief rationale. Keep each query specific and relevant; avoid repeated terms and broad OR-chains."
     )
 
-    print(f"[Triage] Target='{target}'")
-    print(f"[Triage] Prompting LLM with system prompt: {system_prompt}")
-    print(f"[Triage] User prompt: {user_prompt}")
+    print(f"[Triage] Intake started for investigation #{investigation_id or 'unscoped'}")
 
     try:
         result = llm_pool.chat_completions_create(
@@ -455,15 +537,21 @@ def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult
         )
     except Exception as e:
         print(f"[Triage] LLM triage failed: {e}. Falling back to deterministic rule-based triage.")
-        return _build_rule_based_triage(target, pre_type, graph_seed_leads)
+        return _build_rule_based_triage(
+            target, pre_type, graph_seed_leads, selected_goal_type, target_type_override
+        )
 
     if not result or getattr(result, 'goal_type', None) in (None, '') or getattr(result, 'target_type', None) in (None, ''):
         print("[Triage] LLM triage returned an empty or malformed result. Falling back to deterministic rule-based triage.")
-        return _build_rule_based_triage(target, pre_type, graph_seed_leads)
+        return _build_rule_based_triage(
+            target, pre_type, graph_seed_leads, selected_goal_type, target_type_override
+        )
 
     if not getattr(result, 'initial_queries', None):
         print("[Triage] LLM triage returned no queries. Falling back to deterministic rule-based triage.")
-        return _build_rule_based_triage(target, pre_type, graph_seed_leads)
+        return _build_rule_based_triage(
+            target, pre_type, graph_seed_leads, selected_goal_type, target_type_override
+        )
 
     normalized_queries = []
     for q in getattr(result, 'initial_queries', []) or []:
@@ -479,13 +567,24 @@ def triage_target(target: str, neo4j_driver=None, pg_conn=None) -> "TriageResult
 
     if _looks_like_low_signal_queries(target, getattr(result, 'target_type', '') or (pre_type or 'QUESTION'), normalized_queries):
         print("[Triage] LLM queries were low-signal or noisy. Falling back to deterministic rule-based triage.")
-        return _build_rule_based_triage(target, pre_type, graph_seed_leads)
+        return _build_rule_based_triage(
+            target, pre_type, graph_seed_leads, selected_goal_type, target_type_override
+        )
 
-    if getattr(result, 'target_type', '') == 'PERSON':
+    result.target_type = target_type_override or result.target_type
+    result.goal_type = selected_goal_type or result.goal_type
+    result._target_type_source = (
+        "ANALYST" if target_type_override else "AI_SUGGESTION"
+    )
+    result._target_type_override = target_type_override
+    if result.target_type == 'PERSON':
         normalized_queries = _expand_person_queries(target, normalized_queries)
 
     result.initial_queries = normalized_queries
-    print(f"[Triage] LLM triage result: goal={getattr(result, 'goal_type', None)}, target_type={getattr(result, 'target_type', None)}, canonical_target={getattr(result, 'canonical_target', None)}, queries={getattr(result, 'initial_queries', None)}")
+    print(
+        f"[Triage] Completed for investigation #{investigation_id or 'unscoped'}: "
+        f"type_source={result._target_type_source}, query_count={len(normalized_queries)}"
+    )
     # Attach graph neighbors so persist_triage can insert them
     result._graph_seed_leads = graph_seed_leads  # type: ignore[attr-defined]
     return result
@@ -500,15 +599,15 @@ def persist_triage(investigation_id: int, triage: "TriageResult", pg_conn) -> No
         cur.execute(
             """
             UPDATE investigations
-            SET goal_type = %s,
-                findings  = findings || %s::jsonb
+            SET findings = findings || %s::jsonb
             WHERE id = %s
             """,
             (
-                triage.goal_type,
                 Json({
                     "canonical_target":  triage.canonical_target,
                     "target_type":       triage.target_type,
+                    "target_type_source": triage._target_type_source,
+                    "target_type_override": triage._target_type_override,
                     "exhaust_predicate": triage.exhaust_predicate,
                     "triage_rationale":  triage.rationale,
                     "initial_queries":   triage.initial_queries,
@@ -555,7 +654,7 @@ def ensure_primary_target_lead(
     if not entity_name:
         return None
 
-    supported_types = {"EMAIL", "IP", "DOMAIN", "WALLET", "PERSON", "ORGANISATION"}
+    supported_types = {"EMAIL", "IP", "DOMAIN", "WALLET", "PERSON", "ORGANISATION", "EVENT"}
     lead_type = (target_type or "").strip().upper()
     if lead_type not in supported_types:
         lead_type = "GENERAL"

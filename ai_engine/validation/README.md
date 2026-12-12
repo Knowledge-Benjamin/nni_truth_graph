@@ -22,3 +22,5 @@ Initial release targets are: extraction precision at least 98% and recall at lea
 For extraction, `prediction.claims` and `label.referenceClaims` are arrays of `{ "id", "statement" }`; the adjudicated label also maps one-to-one matches as `{ "predictionId", "referenceId" }`. For citation, adjudicated labels are `{ "citationCorrect": true|false, "passageExact": true|false }`. Duplicate labels are `{ "isDuplicate": true|false }`. Stance labels are `{ "stance": "SUPPORTS"|"CONTRADICTS"|"UNRELATED" }`.
 
 The initial reviewer submits a label or marks the case uncertain through `/api/calibration/cases/:id/annotate`. A different reviewer finalizes it through `/api/calibration/cases/:id/adjudicate`. Use the case-creation endpoint to freeze source context and system output before reviewers inspect it; retain source snapshots and model versions in every case.
+
+Platform admins can perform this workflow in the separate **Model evaluation** page. It is intentionally distinct from the project-scoped claim review queue; only adjudicated holdout labels contribute to the displayed quality gates.

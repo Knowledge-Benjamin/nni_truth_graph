@@ -1,100 +1,70 @@
-# Embedding Inference Server
+---
+title: Truth Workbench Embedding Service
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 8000
+pinned: false
+---
 
-A high-performance FastAPI server for generating sentence embeddings using `sentence-transformers/all-mpnet-base-v2`. Designed for the NNI Truth Graph pipeline, optimized for speed, security, and deployment on Hugging Face Spaces.
+# Truth Workbench Embedding Service
 
-## Features
+This service generates MPNet text embeddings for investigation search and entity matching. It is the dedicated embedding service; the `all-inference` image serves the LLM and media APIs, and search runs separately.
 
-- **Batch Processing**: Handles up to 32 texts per request for efficiency
-- **GPU Acceleration**: Automatically uses CUDA if available
-- **Security**: API key authentication
-- **Async**: Concurrent request handling with thread pool execution
-- **Structured Logging**: Loguru for production logging
-- **Health Checks**: `/health` and `/version` endpoints
-- **Production Ready**: Error handling, validation, and middleware
+The service preserves the `POST /embed` contract and listens on port `8000`. Configure `INFERENCE_API_KEY` as a deployment secret before startup. The service refuses to start without it; there is no built-in API key.
 
 ## Endpoints
 
-### POST /embed
-Generate embeddings for texts.
+### `POST /embed`
 
-**Request Body:**
+Request:
+
 ```json
 {
   "texts": ["First text to embed", "Second text"]
 }
 ```
 
-**Response:**
+Response:
+
 ```json
 {
-  "embeddings": [[0.1, 0.2, ...], [0.3, 0.4, ...]]
+  "embeddings": [[0.1, 0.2], [0.3, 0.4]]
 }
 ```
 
-**Headers:** `Authorization: Bearer <INFERENCE_API_KEY>`
+Send `Authorization: Bearer <INFERENCE_API_KEY>`. Requests accept 1-32 texts; vectors use `sentence-transformers/all-mpnet-base-v2` (768 dimensions).
 
-### GET /health
-Health check endpoint.
+### `GET /health` and `GET /version`
 
-**Response:**
-```json
-{
-  "status": "healthy",
-  "model": "sentence-transformers/all-mpnet-base-v2",
-  "device": "cuda",
-  "version": "1.0.0"
-}
+Return service readiness/model information and the service version. Health checks do not require the bearer token.
+
+## Deployment
+
+Deploy this directory as a Docker-based Hugging Face Space or equivalent container service. The Space port is configured as `8000`. Set `INFERENCE_API_KEY` in the hosting platform's secret settings; do not put it in the image or source control.
+
+Configure the AI engine with:
+
+```text
+INFERENCE_SERVER_URL=https://<embedding-service-host>
+INFERENCE_API_KEY=<same secret configured on the embedding service>
 ```
 
-### GET /version
-Get server version.
+This key is separate from the keys used by `all-inference`.
 
-## Deployment on Hugging Face Spaces
+## Local development
 
-1. **Create a separate GitHub repository** for the Inference server (e.g., `InferenceServer`).
-2. **Copy files** from `Inference server/` to the new repo root: `main.py`, `requirements.txt`, `README.md`, `Dockerfile`.
-3. **Add GitHub Actions workflow** (see `.github/workflows/deploy_inference_hf.yml` in the main repo for reference).
-4. **Create a new HF Space** with Docker support.
-5. **Set secrets** in the new repo: `HF_TOKEN` (your Hugging Face token).
-6. **Set environment variables** in the HF Space settings:
-   - `INFERENCE_API_KEY`: A secure API key (generate randomly, e.g., `openssl rand -hex 32`).
-7. **Push to main** in the new repo to trigger deployment.
+Install `requirements.txt`, set a non-production key, and run:
 
-The server will be available at `https://<username>-<space-name>.hf.space`.
-
-## Usage in NNI Truth Graph
-
-The main AI engine uses `inference_pool.py` to call this server. Set these environment variables in the main TruthEngine Space:
-
-- `INFERENCE_SERVER_URL`: The URL of the deployed Inference server.
-- `INFERENCE_API_KEY`: The API key for authentication.
-
-## Local Development
-
-```bash
-pip install -r requirements.txt
-export INFERENCE_API_KEY="your-key"
-uvicorn main:app --reload
+```powershell
+$env:INFERENCE_API_KEY = "local-development-key"
+python -m uvicorn main:app --host 127.0.0.1 --port 8000
 ```
 
-Test with:
-```bash
-curl -X POST "http://localhost:8000/embed" \
-  -H "Authorization: Bearer your-key" \
-  -H "Content-Type: application/json" \
-  -d '{"texts": ["Hello world"]}'
+Example request:
+
+```powershell
+$headers = @{ Authorization = "Bearer $env:INFERENCE_API_KEY" }
+$body = @{ texts = @("Investigation evidence") } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/embed -Headers $headers -ContentType "application/json" -Body $body
 ```
-
-response = requests.post(
-    "https://your-space-name.hf.space/embed",
-    json={"texts": texts},
-    headers={"Authorization": f"Bearer {API_KEY}"}
-)
-embeddings = response.json()["embeddings"]
-```
-
-## Performance Notes
-
-- Model loads in ~20-30s on CPU, faster on GPU.
-- Batch size capped at 32 to prevent OOM.
-- Monitor Spaces logs for resource usage.

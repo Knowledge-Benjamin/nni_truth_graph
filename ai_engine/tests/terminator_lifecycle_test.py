@@ -131,7 +131,13 @@ def test_final_graph_snapshot_binds_predicate_and_target_as_parameters(monkeypat
     complete_investigation(7, "EXHAUSTION", pg_conn, neo4j_driver=graph_driver)
 
     query, params = graph_session.run.call_args.args
-    assert "WHERE r.type = $pred" in query
-    assert "toLower($tgt)" in query
+    assert "DISCOVERED_DURING" in query
+    assert ":Investigation {id: $investigation_id}" in query
+    assert "claim.predicate = $pred" in query
+    assert "toLower(target.name) CONTAINS toLower($tgt)" in query
     assert "HAS_STATUS" not in query
-    assert params == {"pred": "HAS_STATUS]->(malicious)", "tgt": "Example target"}
+    assert params == {
+        "pred": "HAS_STATUS]->(malicious)",
+        "tgt": "Example target",
+        "investigation_id": 7,
+    }

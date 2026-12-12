@@ -76,6 +76,18 @@ function requireInvestigationScope(req, res) {
     return false;
 }
 
+const HUMAN_REVIEW_CATEGORIES = new Set([
+    'ALL', 'EVIDENCE', 'ENTITY', 'CONFLICT', 'ERROR', 'OTHER',
+]);
+
+const HUMAN_REVIEW_CATEGORY_SQL = `CASE
+    WHEN NULLIF(BTRIM(ec.ai_metadata->>'red_team_error'), '') IS NOT NULL THEN 'ERROR'
+    WHEN ec.lifecycle = 'DISPUTED' OR cp.neo4j_stance = 'CONTRADICTS' THEN 'CONFLICT'
+    WHEN ec.ai_metadata->>'human_review_reason' ILIKE 'Named entity type requires human review%' THEN 'ENTITY'
+    WHEN NULLIF(BTRIM(ec.ai_metadata->>'human_review_reason'), '') IS NULL THEN 'EVIDENCE'
+    ELSE 'OTHER'
+END`;
+
 const PROJECT_SOURCE_SCOPE = `(
     ru.project_id = $1
     AND ru.organization_id = $2
@@ -742,13 +754,13 @@ router.post('/chat', async (req, res) => {
                 type: "function",
                 function: {
                     name: "yield_final_answer",
-                    description: "Deliver the final verified answer to the user. ALWAYS call this last. Include UI actions to drive the graph interface.",
+                    description: "Summarize what retrieved graph evidence supports and state important limits. ALWAYS call this last. Include UI actions to drive the graph interface.",
                     parameters: {
                         type: "object",
                         properties: {
                             answer: {
                                 type: "string",
-                                description: "Concise, verified answer. 2-4 sentences. First person. Ground in what the graph says. If no data, be honest: 'Truth does not have verified information on that yet.'"
+                                description: "Concise evidence-based answer in 2-4 sentences. Distinguish recorded claims from inference; do not call graph content verified or proven. If no data, say that no matching evidence is available in this graph context."
                             },
                             focal_entity: {
                                 type: "string",
@@ -795,7 +807,7 @@ router.post('/chat', async (req, res) => {
             : '';
 
         // ── 3. System Prompt ───────────────────────────────────────────────────
-        const systemPrompt = `You are the Truth Intelligence Agent — a precision fact-navigator and verifier built on a real-time Neo4j knowledge graph.
+        const systemPrompt = `You are the Truth Workbench graph evidence navigator. Help analysts locate and inspect recorded claims and sources; the graph is not an independent verifier.
 ${contextBlock}
 
 TOOL STRATEGY:
@@ -812,7 +824,7 @@ STRICT ANSWER RULES — violations are unacceptable:
 - Lead with the core fact in the first sentence.
 - Maximum 3 sentences. Be surgical.
 - Cite inline when from article: "NASA launched Artemis [¹]". Superscript numbers only.
-- If NO data found after 2 tool loops: "Truth does not have verified information on that yet." Then stop.
+- If NO data is found after 2 tool loops, state that no matching evidence is available in this graph context. Then stop.
 - NEVER hallucinate. Every sentence must come from a tool result.
 
 ACTION RULES (always include in yield_final_answer):
@@ -1825,11 +1837,16 @@ router.get('/admin/articles', async (req, res) => {
     }
 });
 
-// ─── GET /api/human-review?page=1&limit=20 ───────────────────────────────────
+// ─── GET /api/human-review?page=1&limit=20&category=ALL ───────────────────────
 router.get('/human-review', async (req, res) => {
     const page = parseInt(req.query.page || '1');
     const limit = parseInt(req.query.limit || '20');
     const offset = (page - 1) * limit;
+    const category = String(req.query.category || 'ALL').toUpperCase();
+
+    if (!HUMAN_REVIEW_CATEGORIES.has(category)) {
+        return res.status(400).json({ error: 'Invalid human review category' });
+    }
 
     if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
@@ -1842,77 +1859,94 @@ router.get('/human-review', async (req, res) => {
             const scopeSql = isSystemAdmin(req)
                 ? ''
                 : `AND ${PROJECT_SOURCE_SCOPE} AND ru.investigation_id = $3`;
-            const limitParam = scopeParams.length + 1;
+            const categoryParams = category === 'ALL' ? [] : [category];
+            const categoryFilterSql = category === 'ALL'
+                ? ''
+                : `AND ${HUMAN_REVIEW_CATEGORY_SQL} = $${scopeParams.length + 1}`;
+            const limitParam = scopeParams.length + categoryParams.length + 1;
+            const matchedScopeSql = isSystemAdmin(req)
+                ? ''
+                : `AND matched_ru.project_id = ru.project_id
+                   AND matched_ru.organization_id = ru.organization_id
+                   AND matched_ru.investigation_id = ru.investigation_id`;
             const { rows } = await client.query(`
         SELECT ec.id, ec.subject, ec.predicate, ec.object_entity,
+               ec.claim_statement, ec.quote_context, ec.created_at,
                ec.temporal_anchor, ec.extraction_confidence,
                ec.epistemic_score, ec.lifecycle,
                ec.valid_from, ec.valid_until,
                ec.ai_metadata->>'subject_entity_type' AS subject_entity_type,
                ec.ai_metadata->>'object_entity_type' AS object_entity_type,
                ec.ai_metadata->>'human_review_reason' AS human_review_reason,
-               ra.title AS article_title, ru.url AS article_url,
+               ec.ai_metadata->>'red_team_error' AS red_team_error,
+               ${HUMAN_REVIEW_CATEGORY_SQL} AS review_category,
+               ra.title AS article_title, ra.publish_date, ra.scraped_at AS source_captured_at,
+               ru.url AS article_url,
                s.name AS source_name, s.epistemic_trust_score,
-               cp.neo4j_stance, cp.internet_original_source
+               cp.neo4j_stance, cp.neo4j_matched_claim_id,
+               matched.id AS matched_claim_id,
+               matched.subject AS matched_subject,
+               matched.predicate AS matched_predicate,
+               matched.object_entity AS matched_object_entity,
+               matched.quote_context AS matched_quote_context,
+               matched.article_title AS matched_article_title,
+               matched.article_url AS matched_article_url,
+               matched.source_name AS matched_source_name,
+               matched.publish_date AS matched_publish_date
         FROM extracted_claims ec
         JOIN raw_articles ra ON ec.article_id = ra.id
         JOIN raw_urls ru     ON ra.url_id = ru.id
         JOIN sources s       ON ru.source_id = s.id
         LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
+        LEFT JOIN LATERAL (
+            SELECT matched_ec.id, matched_ec.subject, matched_ec.predicate,
+                   matched_ec.object_entity, matched_ec.quote_context,
+                   matched_ra.title AS article_title, matched_ru.url AS article_url,
+                   matched_s.name AS source_name, matched_ra.publish_date
+            FROM extracted_claims matched_ec
+            JOIN raw_articles matched_ra ON matched_ec.article_id = matched_ra.id
+            JOIN raw_urls matched_ru ON matched_ra.url_id = matched_ru.id
+            JOIN sources matched_s ON matched_ru.source_id = matched_s.id
+            WHERE matched_ec.id::text = cp.neo4j_matched_claim_id
+              AND matched_ec.status = 'GRAPH_COMMITTED'
+              ${matchedScopeSql}
+            LIMIT 1
+        ) matched ON TRUE
         WHERE ec.status = 'HUMAN_REVIEW'
           ${scopeSql}
-        ORDER BY ec.epistemic_score DESC
+          ${categoryFilterSql}
+        ORDER BY ec.epistemic_score DESC NULLS LAST, ec.created_at, ec.id
         LIMIT $${limitParam} OFFSET $${limitParam + 1}
-      `, [...scopeParams, limit, offset]);
+      `, [...scopeParams, ...categoryParams, limit, offset]);
 
-            const count = isSystemAdmin(req)
-                ? await client.query("SELECT COUNT(*) FROM extracted_claims WHERE status = 'HUMAN_REVIEW'")
-                : await client.query(
-                    `SELECT COUNT(*)
-                     FROM extracted_claims ec
-                     JOIN raw_articles ra ON ra.id = ec.article_id
-                     JOIN raw_urls ru ON ru.id = ra.url_id
-                     WHERE ec.status = 'HUMAN_REVIEW'
-                       AND ${PROJECT_SOURCE_SCOPE}
-                       AND ru.investigation_id = $3`,
-                    [...projectScopeParams(req), req.investigationContext.investigationId]
-                );
-
-            if (isSystemAdmin(req)) {
-                const session = neo4j(req).session();
-                try {
-                    for (const row of rows) {
-                        if (row.lifecycle === 'DISPUTED') {
-                            const result = await session.run(`
-                                MATCH (c1:Claim {id: $id})<-[:INCLUDES]-(cv:Controversy)-[:INCLUDES]->(c2:Claim)
-                                WHERE c1 <> c2
-                                RETURN c2.subject AS subject, c2.predicate AS predicate, c2.object AS object,
-                                       c2.source_name AS source_name, c2.source_url AS source_url,
-                                       c2.epistemic_score AS score
-                            `, { id: String(row.id) });
-                            if (result.records.length > 0) {
-                                const rec = result.records[0];
-                                row.controversy_context = {
-                                    subject: rec.get('subject'),
-                                    predicate: rec.get('predicate'),
-                                    object: rec.get('object'),
-                                    source_name: rec.get('source_name'),
-                                    source_url: rec.get('source_url'),
-                                    score: rec.get('score')
-                                };
-                            }
-                        }
-                    }
-                } catch (err) {
-                    console.error("Neo4j Controversy Fetch Error:", err);
-                } finally {
-                    await session.close();
-                }
+            const groupedCounts = await client.query(`
+                SELECT ${HUMAN_REVIEW_CATEGORY_SQL} AS category, COUNT(*) AS count
+                FROM extracted_claims ec
+                JOIN raw_articles ra ON ec.article_id = ra.id
+                JOIN raw_urls ru ON ra.url_id = ru.id
+                JOIN sources s ON ru.source_id = s.id
+                LEFT JOIN claim_provenance cp ON cp.claim_id = ec.id
+                WHERE ec.status = 'HUMAN_REVIEW'
+                  ${scopeSql}
+                GROUP BY 1
+            `, scopeParams);
+            const counts = {
+                ALL: 0,
+                EVIDENCE: 0,
+                ENTITY: 0,
+                CONFLICT: 0,
+                ERROR: 0,
+                OTHER: 0,
+            };
+            for (const row of groupedCounts.rows) {
+                counts[row.category] = Number.parseInt(row.count, 10);
+                counts.ALL += counts[row.category];
             }
 
             res.json({
-                page, limit,
-                total: parseInt(count.rows[0].count),
+                page, limit, category,
+                total: counts[category],
+                counts,
                 items: rows
             });
         } finally {
@@ -1934,8 +1968,11 @@ router.post('/human-review/:id/resolve', async (req, res) => {
         return res.status(400).json({ error: 'Invalid claim id' });
     }
 
-    if (!['APPROVE', 'REJECT', 'RETRACT'].includes(decision))
-        return res.status(400).json({ error: 'decision must be APPROVE, REJECT, or RETRACT' });
+    if (!['APPROVE', 'REJECT', 'RETRACT', 'RETRY'].includes(decision))
+        return res.status(400).json({ error: 'decision must be APPROVE, REJECT, RETRACT, or RETRY' });
+    if (decision === 'RETRY' && (typeof note !== 'string' || !note.trim())) {
+        return res.status(400).json({ error: 'A reviewer note is required to retry automated review' });
+    }
     if (!isSystemAdmin(req) && !requireInvestigationScope(req, res)) return;
 
     const client = await pgPool(req).connect();
@@ -1963,18 +2000,24 @@ router.post('/human-review/:id/resolve', async (req, res) => {
             await client.query('ROLLBACK');
             return res.status(409).json({ error: 'Claim is not pending human review' });
         }
+        const isRetry = decision === 'RETRY';
+        const reviewMetadata = existingClaim.rows[0].ai_metadata || {};
+        if (isRetry && !String(reviewMetadata.red_team_error || '').trim()) {
+            await client.query('ROLLBACK');
+            return res.status(409).json({ error: 'Only red-team processing failures can be retried' });
+        }
 
         const statusMap = {
             APPROVE: 'PROCESSING', REJECT: 'AUTO_REJECT',
-            RETRACT: 'RETRACTED'
+            RETRACT: 'RETRACTED', RETRY: 'PROCESSING'
         };
         const stageMap = {
             APPROVE: 'STAGE_6_DEDUP', REJECT: 'STAGE_HELD_FOR_REVIEW',
-            RETRACT: 'COMPLETE'
+            RETRACT: 'COMPLETE', RETRY: 'STAGE_8_MUTATION_QUEUE'
         };
         const lifecycleMap = {
             APPROVE: 'ACTIVE', REJECT: 'REJECTED',
-            RETRACT: 'RETRACTED'
+            RETRACT: 'RETRACTED', RETRY: existingClaim.rows[0].lifecycle || 'ACTIVE'
         };
 
         // 1. Update PostgreSQL
@@ -1984,11 +2027,24 @@ router.post('/human-review/:id/resolve', async (req, res) => {
                     pipeline_stage = $2,
                   lifecycle      = $3,
                   ai_metadata    = CASE
+                        WHEN $5::boolean THEN
+                          (COALESCE(ai_metadata, '{}'::jsonb) - 'red_team_error') ||
+                          jsonb_build_object(
+                            'last_red_team_error', ai_metadata->'red_team_error',
+                            'red_team_retry_requested_at', CURRENT_TIMESTAMP,
+                            'red_team_retry_count',
+                              COALESCE(
+                                CASE WHEN ai_metadata->>'red_team_retry_count' ~ '^[0-9]+$'
+                                  THEN (ai_metadata->>'red_team_retry_count')::integer
+                                END,
+                                0
+                              ) + 1
+                          )
                         WHEN $4::boolean THEN
                           COALESCE(ai_metadata, '{}'::jsonb) || '{"human_review_approved": true}'::jsonb
                       ELSE ai_metadata
                   END
-            WHERE id = $5 AND status = 'HUMAN_REVIEW'
+            WHERE id = $6 AND status = 'HUMAN_REVIEW'
             RETURNING id, subject, claim_statement, predicate, object_entity,
                       quote_context, status, lifecycle, ai_metadata
         `, [
@@ -1996,6 +2052,7 @@ router.post('/human-review/:id/resolve', async (req, res) => {
             stageMap[decision],
             lifecycleMap[decision],
             decision === 'APPROVE',
+            isRetry,
             claimId
         ]);
         if (claimUpdate.rowCount === 0) {
@@ -2019,14 +2076,21 @@ router.post('/human-review/:id/resolve', async (req, res) => {
             JSON.stringify(claimUpdate.rows[0])
         ]);
 
-        // 2. Persist the graph update intent with the PostgreSQL decision.
-        await client.query(`
-      INSERT INTO graph_outbox (claim_id, decision, note)
-      VALUES ($1, $2, $3)
-    `, [claimId, decision, note || null]);
+        if (!isRetry) {
+            // 2. Persist the graph update intent with the PostgreSQL decision.
+            await client.query(`
+          INSERT INTO graph_outbox (claim_id, decision, note)
+          VALUES ($1, $2, $3)
+        `, [claimId, decision, note || null]);
+        }
 
         await client.query('COMMIT');
-        res.json({ success: true, claimId, decision, note, message: "Transaction queued for graph outbox." });
+        res.json({
+            success: true, claimId, decision, note,
+            message: isRetry
+                ? 'Automated red-team review queued for retry.'
+                : 'Transaction queued for graph outbox.'
+        });
     } catch (e) {
         await client.query('ROLLBACK');
         console.error(e);

@@ -1430,7 +1430,17 @@ class MultiProviderRouter:
                         "[LLM Router] RunPod returned HTTP 404 after prior successful "
                         f"requests; retrying once without disabling it: {detail}"
                     )
-                elif client_wrapper.provider in {"SELF_HOSTED_OLLAMA", "RUNPOD_VLLM"} and _is_transient_local_network_error(e):
+                    exceptions.append(e)
+                    continue
+                if client_wrapper.provider == "RUNPOD_VLLM":
+                    cooldown = 5 if isinstance(e, (OpenAIRateLimitError, InternalServerError)) else 2
+                    client_wrapper.cooldown_until = time.time() + cooldown
+                    print(
+                        "[LLM Router] RunPod request failed; keeping the configured "
+                        f"provider enabled for subsequent requests: {reason}"
+                    )
+                    raise RuntimeError(f"[LLM Router] RunPod request failed: {detail}") from e
+                if client_wrapper.provider == "SELF_HOSTED_OLLAMA" and _is_transient_local_network_error(e):
                     print(f"[LLM Router] Transient inference provider issue from {client_wrapper.provider}; retrying without disabling provider: {e}")
                     client_wrapper.cooldown_until = time.time() + 5
                 else:
@@ -1441,9 +1451,23 @@ class MultiProviderRouter:
                 err_type = str(type(e)).lower()
                 reason = f"error: {type(e).__name__} {str(e)[:200]}"
 
-                if client_wrapper.provider == "RUNPOD_VLLM" and any(x in err_str for x in ["timeout", "timed out", "connection", "temporarily unavailable", "retry"]):
-                    print(f"[LLM Router] Transient Runpod issue; retrying without disabling provider: {e}")
-                    client_wrapper.cooldown_until = time.time() + 5
+                if client_wrapper.provider == "RUNPOD_VLLM":
+                    if any(
+                        marker in err_str
+                        for marker in ("401", "403", "unauthorized", "forbidden")
+                    ):
+                        client_wrapper.disable(reason)
+                        raise RuntimeError(
+                            f"[LLM Router] RunPod authentication failed: {str(e)[:500]}"
+                        ) from e
+                    client_wrapper.cooldown_until = time.time() + 2
+                    print(
+                        "[LLM Router] RunPod request failed; keeping the configured "
+                        f"provider enabled: {reason}"
+                    )
+                    raise RuntimeError(
+                        f"[LLM Router] RunPod request failed: {str(e)[:500]}"
+                    ) from e
                 elif client_wrapper.provider == "SELF_HOSTED_OLLAMA" and any(x in err_str for x in ["timeout", "timed out", "connection", "temporarily unavailable", "retry", "failed_attempts", "validation", "json", "parse"]):
                     print(f"[LLM Router] Local provider fallback issue from {client_wrapper.provider}; returning safe fallback instead of disabling provider: {e}")
                     client_wrapper.cooldown_until = time.time() + 5

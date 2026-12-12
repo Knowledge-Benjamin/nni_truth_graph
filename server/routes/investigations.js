@@ -263,14 +263,26 @@ router.post('/:id/predictions/:predictionId/verify', async (req, res) => {
 });
 
 // ─── POST /api/investigations ─────────────────────────────────────────────────
-// Body: { target, goal_type?, max_leads?, max_days?, concurrent_agents? }
+// Body: { target, objective, goal_type?, target_type_hint?, max_leads?, max_days?, concurrent_agents? }
 router.post('/', async (req, res) => {
-    const { target, objective, goal_type, max_leads, max_days, concurrent_agents } = req.body;
+    const { target, objective, goal_type, target_type_hint, max_leads, max_days, concurrent_agents } = req.body;
     if (!target || typeof target !== 'string' || !target.trim()) {
         return res.status(400).json({ error: 'target is required' });
     }
     if (typeof objective !== 'string' || !objective.trim()) {
         return res.status(400).json({ error: 'objective is required' });
+    }
+    if (target_type_hint !== undefined && target_type_hint !== null && typeof target_type_hint !== 'string') {
+        return res.status(400).json({ error: 'target_type_hint must be a string' });
+    }
+    const targetTypeHint = typeof target_type_hint === 'string'
+        ? target_type_hint.trim().toUpperCase()
+        : null;
+    const supportedTargetTypes = new Set([
+        'PERSON', 'ORGANISATION', 'EVENT', 'EMAIL', 'IP', 'DOMAIN', 'WALLET', 'QUESTION',
+    ]);
+    if (targetTypeHint && !supportedTargetTypes.has(targetTypeHint)) {
+        return res.status(400).json({ error: 'target_type_hint is not supported' });
     }
     if (!requireSelectedProject(req, res)) return;
 
@@ -279,8 +291,8 @@ router.post('/', async (req, res) => {
         const result = await pgPool.query(
             `INSERT INTO investigations
                  (target, objective, goal_type, max_leads, max_days, concurrent_agents, status,
-                  organization_id, project_id, created_by_user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, 'PAUSED', $7, $8, $9)
+                      organization_id, project_id, created_by_user_id, findings)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'PAUSED', $7, $8, $9, $10::jsonb)
              RETURNING id, target, objective, goal_type, status, created_at`,
             [
                 target.trim(),
@@ -292,6 +304,7 @@ router.post('/', async (req, res) => {
                 req.projectContext.organizationId,
                 req.projectContext.projectId,
                 req.user.id,
+                JSON.stringify(targetTypeHint ? { target_type_override: targetTypeHint } : {}),
             ]
         );
         res.status(201).json(result.rows[0]);

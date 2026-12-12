@@ -327,7 +327,7 @@ test('project contradictions require an explicitly selected investigation', asyn
   assert.match(res.body.error, /Select an investigation/);
 });
 
-test('project review queue is limited to the selected investigation', async () => {
+test('project review queue filters a selected concern and returns scoped category counts', async () => {
   const route = graphRouter.stack.find(
     layer => layer.route?.path === '/human-review' && layer.route.methods.get
   );
@@ -338,12 +338,18 @@ test('project review queue is limited to the selected investigation', async () =
       calls.push({ query, params });
       return calls.length === 1
         ? { rows: [], rowCount: 0 }
-        : { rows: [{ count: '0' }], rowCount: 1 };
+        : {
+          rows: [
+            { category: 'ENTITY', count: '4' },
+            { category: 'CONFLICT', count: '2' },
+          ],
+          rowCount: 2,
+        };
     },
     release() {},
   };
   const req = {
-    query: { page: '1', limit: '10' },
+    query: { page: '1', limit: '10', category: 'ENTITY' },
     user: { role: 'analyst' },
     projectContext: { projectId: 7, organizationId: 3 },
     investigationContext: { investigationId: 41 },
@@ -359,12 +365,159 @@ test('project review queue is limited to the selected investigation', async () =
   await handler(req, res);
 
   assert.equal(calls.length, 2);
-  for (const call of calls) {
-    assert.match(call.query, /ru\.investigation_id = \$3/);
-    assert.deepEqual(call.params.slice(0, 3), [7, 3, 41]);
-  }
-  assert.deepEqual(calls[0].params.slice(3), [10, 0]);
-  assert.equal(res.body.total, 0);
+  assert.match(calls[0].query, /ru\.investigation_id = \$3/);
+  assert.match(calls[0].query, /matched_ru\.investigation_id = ru\.investigation_id/);
+  assert.match(calls[0].query, /red_team_error/);
+  assert.match(calls[0].query, /ILIKE 'Named entity type requires/);
+  assert.match(calls[0].query, /neo4j_stance = 'CONTRADICTS'/);
+  assert.deepEqual(calls[0].params, [7, 3, 41, 'ENTITY', 10, 0]);
+  assert.match(calls[1].query, /ru\.investigation_id = \$3/);
+  assert.deepEqual(calls[1].params, [7, 3, 41]);
+  assert.equal(res.body.total, 4);
+  assert.deepEqual(res.body.counts, {
+    ALL: 6, EVIDENCE: 0, ENTITY: 4, CONFLICT: 2, ERROR: 0, OTHER: 0,
+  });
+  assert.equal(res.body.category, 'ENTITY');
+});
+
+test('human review rejects unsupported concern filters before querying the database', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/human-review' && layer.route.methods.get
+  );
+  let queried = false;
+  const req = {
+    query: { category: 'MUTATION' },
+    user: { role: 'analyst' },
+    projectContext: { projectId: 7, organizationId: 3 },
+    investigationContext: { investigationId: 41 },
+    app: { locals: { pgPool: { connect: async () => { queried = true; } } } },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  const handler = route.route.stack.find(layer => layer.method === 'get').handle;
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 400);
+  assert.match(res.body.error, /Invalid human review category/);
+  assert.equal(queried, false);
+});
+
+test('technical review retry requeues red-team processing without a graph outbox decision', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/human-review/:id/resolve' && layer.route.methods.post
+  );
+  const calls = [];
+  const client = {
+    async query(query, params) {
+      calls.push({ query, params });
+      if (query.trim() === 'BEGIN' || query.trim() === 'COMMIT') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^\s*SELECT ec\.id/.test(query)) {
+        return {
+          rows: [{
+            id: 17,
+            status: 'HUMAN_REVIEW',
+            lifecycle: 'ACTIVE',
+            ai_metadata: { red_team_error: 'temporary inference timeout' },
+          }],
+          rowCount: 1,
+        };
+      }
+      if (/^\s*UPDATE extracted_claims/.test(query)) {
+        return {
+          rows: [{
+            id: 17,
+            status: 'PROCESSING',
+            lifecycle: 'ACTIVE',
+            ai_metadata: { red_team_retry_count: 1 },
+          }],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 1 };
+    },
+    release() {},
+  };
+  const req = {
+    params: { id: '17' },
+    body: { decision: 'RETRY', note: 'Inference service is responding again.' },
+    user: { id: 8, email: 'analyst@example.test', role: 'analyst' },
+    projectContext: { projectId: 7, organizationId: 3 },
+    investigationContext: { investigationId: 41 },
+    app: { locals: { pgPool: { connect: async () => client } } },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  const handler = route.route.stack.find(layer => layer.method === 'post').handle;
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.decision, 'RETRY');
+  assert.match(res.body.message, /queued for retry/);
+  const update = calls.find(call => /^\s*UPDATE extracted_claims/.test(call.query));
+  assert.match(update.query, /'red_team_error'/);
+  assert.deepEqual(update.params, [
+    'PROCESSING', 'STAGE_8_MUTATION_QUEUE', 'ACTIVE', false, true, '17',
+  ]);
+  assert.ok(calls.some(call => /INSERT INTO claim_review_events/.test(call.query)));
+  assert.ok(!calls.some(call => /INSERT INTO graph_outbox/.test(call.query)));
+});
+
+test('technical review retry cannot be used to bypass a factual review hold', async () => {
+  const route = graphRouter.stack.find(
+    layer => layer.route?.path === '/human-review/:id/resolve' && layer.route.methods.post
+  );
+  const calls = [];
+  const client = {
+    async query(query) {
+      calls.push(query);
+      if (query.trim() === 'BEGIN' || query.trim() === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (/^\s*SELECT ec\.id/.test(query)) {
+        return {
+          rows: [{
+            id: 17,
+            status: 'HUMAN_REVIEW',
+            lifecycle: 'ACTIVE',
+            ai_metadata: { human_review_reason: 'Named entity type requires human review' },
+          }],
+          rowCount: 1,
+        };
+      }
+      throw new Error('Unexpected query');
+    },
+    release() {},
+  };
+  const req = {
+    params: { id: '17' },
+    body: { decision: 'RETRY', note: 'Try again.' },
+    user: { id: 8, email: 'analyst@example.test', role: 'analyst' },
+    projectContext: { projectId: 7, organizationId: 3 },
+    investigationContext: { investigationId: 41 },
+    app: { locals: { pgPool: { connect: async () => client } } },
+  };
+  const res = {
+    statusCode: 200,
+    status(code) { this.statusCode = code; return this; },
+    json(body) { this.body = body; return this; },
+  };
+  const handler = route.route.stack.find(layer => layer.method === 'post').handle;
+
+  await handler(req, res);
+
+  assert.equal(res.statusCode, 409);
+  assert.match(res.body.error, /Only red-team processing failures/);
+  assert.equal(calls.some(query => /^\s*UPDATE extracted_claims/.test(query)), false);
 });
 
 test('project graph search reads only committed rows from the selected investigation', async () => {

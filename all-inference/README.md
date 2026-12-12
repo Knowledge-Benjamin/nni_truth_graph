@@ -1,6 +1,13 @@
-# Combined inference image
+# Combined LLM and media inference image
 
-This is the single supported inference deployment. It runs the OpenAI-compatible Gemma 4 API and the media API in one GPU container. The media API provides SigLIP vectors, perceptual hashes, and separately identified, uncalibrated classifier scores. It does not produce an authenticity verdict or a combined synthetic probability. MPNet text embeddings remain on the existing HF service.
+This is the supported combined LLM/media inference image. It runs the OpenAI-compatible Gemma 4 API and the media API in one GPU container. The media API provides SigLIP vectors, perceptual hashes, and separately identified, uncalibrated classifier scores. It does not produce an authenticity verdict or a combined synthetic probability.
+
+The active deployment topology is:
+
+- `Inference server/`: MPNet text embeddings through `POST /embed` on port `8000`.
+- `all-inference/` (this image): Gemma chat on port `8000` and media analysis on port `7860`.
+- Search: a separate service.
+- `VisionInferenceServer`: retired; do not deploy it as a parallel vision service.
 
 The current video pipeline extracts keyframes before sending them to the VLM. The vLLM endpoint therefore accepts up to four images per chat request; native video and audio inputs are disabled. Sunbird STT/translation and Groq Whisper remain external, as selected.
 
@@ -52,7 +59,7 @@ ALL_INFERENCE_VISION_URL=https://<pod-id>-7860.proxy.runpod.net
 VISION_API_KEY=<same value as the Pod's VISION_API_KEY>
 ```
 
-Runpod's HTTP proxy is public and imposes a 100-second request limit. Both APIs require bearer authentication. Drain inference work before stopping the Pod; the MPNet embedding URL and key remain unchanged. Set `ALL_INFERENCE_VISION_URL` in both the API server and AI-engine environments. Retire the former standalone VisionInferenceServer/Cloud Run or Hugging Face deployment and remove its credentials after the combined endpoint is verified.
+Runpod's HTTP proxy is public and imposes a 100-second request limit. Both APIs require bearer authentication. Drain inference work before stopping the Pod. Set `ALL_INFERENCE_VISION_URL` in both the API server and AI-engine environments. The retired standalone VisionInferenceServer/Cloud Run or Hugging Face deployment is not part of this topology.
 
 ## Local image build limitation
 

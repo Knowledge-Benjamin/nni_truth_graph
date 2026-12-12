@@ -280,6 +280,50 @@ test('evaluation metrics and queue counts use one consistent database snapshot',
   assert.equal(citationMetrics.metrics.citationAccuracy, 1);
 });
 
+test('evaluation review queue filters by workflow stage and paginates', async () => {
+  const route = calibrationRouter.stack.find(
+    layer => layer.route?.path === '/review-queue' && layer.route.methods.get
+  );
+  const queries = [];
+  const req = {
+    query: { task: 'CITATION_ACCURACY', stage: 'ADJUDICATE', page: '2', limit: '5' },
+    app: {
+      locals: {
+        pgPool: {
+          async query(statement, parameters) {
+            queries.push({ statement, parameters });
+            if (statement.includes('GROUP BY status')) {
+              return { rows: [{ status: 'NEEDS_ADJUDICATION', count: 8 }] };
+            }
+            return { rows: [{ id: 21, status: 'NEEDS_ADJUDICATION', created_by: 3, annotator_id: 4 }] };
+          },
+        },
+      },
+    },
+  };
+  const res = {
+    json(body) {
+      this.body = body;
+      return this;
+    },
+    status(code) {
+      this.statusCode = code;
+      return this;
+    },
+  };
+  const handler = route.route.stack[route.route.stack.length - 1].handle;
+
+  await handler(req, res);
+
+  assert.equal(queries.length, 2);
+  assert.match(queries[1].statement, /created_by, annotator_id/);
+  assert.deepEqual(queries[1].parameters, ['CITATION_ACCURACY', 'NEEDS_ADJUDICATION', 5, 5]);
+  assert.equal(res.body.total, 8);
+  assert.equal(res.body.counts.ANNOTATE, 0);
+  assert.equal(res.body.page, 2);
+  assert.equal(res.body.cases[0].created_by, 3);
+});
+
 test('evaluation case creation requires a frozen system version', async () => {
   const route = calibrationRouter.stack.find(
     layer => layer.route?.path === '/cases' && layer.route.methods.post

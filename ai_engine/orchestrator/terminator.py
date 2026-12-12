@@ -182,13 +182,22 @@ def complete_investigation(investigation_id: int, reason: str, pg_conn, neo4j_dr
                 with neo4j_driver.session() as session:
                     result = session.run(
                         """
-                        MATCH (e:Entity)-[r]->(target:Entity)
-                        WHERE r.type = $pred
+                        MATCH (claim:Claim)-[:DISCOVERED_DURING]->(
+                            :Investigation {id: $investigation_id}
+                        )
+                        MATCH (claim)-[:HAS_SUBJECT]->(e:Entity)
+                        MATCH (claim)-[:HAS_OBJECT]->(target:Entity)
+                        WHERE claim.predicate = $pred
                           AND toLower(target.name) CONTAINS toLower($tgt)
-                        RETURN e.name AS entity, type(r) AS relation, target.name AS target_entity
+                        RETURN e.name AS entity, claim.predicate AS relation,
+                               target.name AS target_entity
                         LIMIT 500
                         """,
-                        {"pred": pred, "tgt": tgt}
+                        {
+                            "pred": pred,
+                            "tgt": tgt,
+                            "investigation_id": investigation_id,
+                        }
                     )
                     records = [{"entity": r["entity"], "relation": r["relation"], "target": r["target_entity"]}
                                for r in result]

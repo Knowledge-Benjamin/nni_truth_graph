@@ -27,7 +27,7 @@ from typing import Optional
 
 # Configuration
 DEFAULT_URL = os.getenv("INFERENCE_SERVER_URL", "https://knowledgebenji-inferencesever.hf.space")
-API_KEY = os.getenv("INFERENCE_API_KEY", "default-key-change-in-production")
+API_KEY = os.getenv("INFERENCE_API_KEY", "").strip()
 TIMEOUT = 30
 MAX_RETRIES = 3
 RETRY_DELAY = 1  # seconds
@@ -40,12 +40,11 @@ class InferenceEmbedPool:
 
     def __init__(self, base_url: str = DEFAULT_URL, api_key: str = API_KEY):
         self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
+        self.api_key = api_key.strip()
         self.session = requests.Session()  # Connection pooling
-        self.session.headers.update({
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        })
+        self.session.headers["Content-Type"] = "application/json"
+        if self.api_key:
+            self.session.headers["Authorization"] = f"Bearer {self.api_key}"
         self._lock = threading.Lock()
         self.cooldown_until = 0.0
 
@@ -57,6 +56,8 @@ class InferenceEmbedPool:
 
     def _make_request(self, texts: list[str]) -> Optional[list]:
         """Make a single request with retries."""
+        if not self.api_key:
+            raise RuntimeError("INFERENCE_API_KEY must be configured to use the embedding service")
         url = f"{self.base_url}/embed"
         payload = {"texts": texts}
 

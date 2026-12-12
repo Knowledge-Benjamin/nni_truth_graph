@@ -20,6 +20,9 @@ app.conf.update(
     result_serializer='json',
     timezone='UTC',
     enable_utc=True,
+    task_track_started=True,
+    task_expires=300,
+    worker_prefetch_multiplier=1,
     # SQLite broker has a single-writer lock — concurrency above 3 causes
     # "Database Is Locked" errors under load. If you switch to Redis, raise this to 10+.
     worker_concurrency=1,

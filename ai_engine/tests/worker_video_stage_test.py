@@ -118,6 +118,63 @@ def test_case_led_pipeline_dispatches_one_stage_in_forward_order(monkeypatch):
     assert dispatched == ["2_scrape.py"]
 
 
+def test_untriaged_investigation_runs_triage_before_queued_pipeline_stages():
+    pressures = {
+        "active_investigations": (1, 1),
+        "untriaged_investigations": (1, 0),
+        "2_scrape.py": (5, 5),
+        "2a_video_scrape.py": (0, 0),
+        "3_classification.py": (0, 0),
+        "4_extraction.py": (0, 0),
+        "5_resolution.py": (0, 0),
+        "6_deduplication.py": (0, 0),
+        "7_cross_reference.py": (0, 0),
+        "8_graph_mutation.py": (0, 0),
+        "9_truth_evolution.py": (0, 0),
+        "10_revalidation.py": (0, 0),
+    }
+
+    scheduler = StageScheduler()
+    assert scheduler.tick(pressures) == ["orchestrator"]
+    assert "triage required" in scheduler._actions["orchestrator"]
+    assert "WAIT: investigation triage" in scheduler._actions["2_scrape.py"]
+
+
+def test_unreadable_triage_state_holds_pipeline_dispatch(monkeypatch, capsys):
+    class FakeCursor:
+        query = ""
+
+        def execute(self, query):
+            self.query = query
+            if query == PRESSURE_QUERIES["untriaged_investigations"]:
+                raise RuntimeError("triage state query failed")
+
+        def fetchone(self):
+            if self.query == PRESSURE_QUERIES["active_investigations"]:
+                return (1,)
+            return (0, 0)
+
+        def close(self):
+            pass
+
+    class FakeConnection:
+        autocommit = False
+
+        def cursor(self):
+            return FakeCursor()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(worker.psycopg2, "connect", lambda *_args, **_kwargs: FakeConnection())
+
+    pressures = worker.get_pressure_map()
+
+    assert pressures["active_investigations"] == (1, 0)
+    assert pressures["untriaged_investigations"] == (1, 0)
+    assert "holding pipeline dispatch" in capsys.readouterr().out
+
+
 def test_case_led_pipeline_finishes_video_scraping_before_classification(monkeypatch):
     pressures = {
         "active_investigations": (1, 1),
@@ -157,3 +214,19 @@ def test_case_led_pipeline_waits_for_current_stage_before_dispatching_next(monke
     }
 
     assert scheduler.tick(pressures) == []
+
+
+def test_scheduler_keeps_old_pending_tasks_tracked_while_they_wait_in_broker(monkeypatch):
+    monkeypatch.setattr(
+        worker, "AsyncResult", lambda *_args, **_kwargs: SimpleNamespace(state="PENDING")
+    )
+    scheduler = StageScheduler()
+    queued_task = (
+        "queued-task",
+        worker.time.time() - scheduler._TASK_TIMEOUT["2a_video_scrape.py"] - 1,
+    )
+    scheduler._active_tasks["2a_video_scrape.py"] = [queued_task]
+
+    scheduler._prune_completed_tasks()
+
+    assert scheduler._active_tasks["2a_video_scrape.py"] == [queued_task]

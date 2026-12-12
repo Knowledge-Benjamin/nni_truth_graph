@@ -160,6 +160,9 @@ def _generate_grounded_followups(
     lead_type: str,
     lead_context: str,
     grounding: str,
+    objective: str = "",
+    primary_subject_type: str = "",
+    primary_subject_type_source: str = "",
 ) -> list[str]:
     """Generate a small second query batch grounded in observed search evidence."""
     if not grounding:
@@ -180,6 +183,9 @@ def _generate_grounded_followups(
                     "role": "user",
                     "content": (
                         f"Investigation target: {investigation_target}\n"
+                        f"Investigation objective: {objective or 'Not supplied'}\n"
+                        f"Primary subject type: {primary_subject_type or 'Unspecified'} "
+                        f"(provenance: {primary_subject_type_source or 'Not recorded'})\n"
                         f"Goal type: {goal_type}\n"
                         f"Lead entity: {entity} (type: {lead_type})\n"
                         f"Stored lead context: {lead_context or 'None'}\n\n"
@@ -230,6 +236,9 @@ def run_lead_agent(
     searxng_url: str,
     pg_conn,
     searxng_source_id: int,
+    objective: str = "",
+    primary_subject_type: str = "",
+    primary_subject_type_source: str = "",
 ) -> bool:
     """
     Atomically claims one PENDING lead, generates search queries,
@@ -405,6 +414,7 @@ def run_lead_agent(
                     "content": (
                         "You are an expert OSINT analyst generating targeted search queries. "
                         "Given an investigation goal, a specific lead entity, and the lead's stored context, "
+                        "treat an automated primary-subject classification as provisional, not as a confirmed fact. "
                         "produce precise search queries that remain anchored to the investigation target. "
                         "Prefer queries that combine the target name, geography, institution, or known relations "
                         "with the lead entity so the search remains relevant and not generic. "
@@ -417,6 +427,9 @@ def run_lead_agent(
                     "role": "user",
                     "content": (
                         f"Investigation target: {investigation_target}\n"
+                        f"Investigation objective: {objective or 'Not supplied'}\n"
+                        f"Primary subject type: {primary_subject_type or 'Unspecified'} "
+                        f"(provenance: {primary_subject_type_source or 'Not recorded'})\n"
                         f"Goal type: {goal_type}\n"
                         f"Lead entity: {entity} (type: {lead_type})\n"
                         f"Lead context: {lead_context or 'No stored lead context provided.'}\n\n"
@@ -564,6 +577,9 @@ def run_lead_agent(
                     lead_type,
                     lead_context,
                     grounding,
+                    objective,
+                    primary_subject_type,
+                    primary_subject_type_source,
                 )
                 for followup in followups:
                     if followup not in queries:

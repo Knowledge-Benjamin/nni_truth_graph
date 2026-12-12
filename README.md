@@ -1,5 +1,5 @@
 ---
-title: TRUTH AI ENGINE
+title: TRUTH WORKBENCH
 emoji: 🧠
 colorFrom: blue
 colorTo: indigo
@@ -7,15 +7,13 @@ sdk: docker
 pinned: false
 ---
 
-# NNI Truth - AI Engine
+# Truth Workbench — Investigation Service
 
-This is the investigation processing AI Engine for NNI Truth. It starts no Celery or pipeline worker processes until an investigation is active. When active, it processes only investigation-scoped queues in stage order; public-feed ingestion is disabled.
+Truth Workbench is a project-scoped OSINT workbench for investigating organizations, the people connected to them, and related events. Analysts define a case and a question, add public sources and private case material, triage leads, review extracted claims and conflicts against source evidence, explore relationships, and draft a report with available source references. AI-generated claims, scores, and media signals support analyst review; they are not verification verdicts.
 
-**Note:** This space does not have a web frontend. It exposes port 7860 internally to pass Hugging Face health checks while running the Python Celery orchestrator in the background.
+This repository contains the Python investigation-processing service, not the web frontend. It starts no Celery or pipeline worker processes until an investigation is active. When active, it processes only investigation-scoped queues in stage order; public-feed ingestion is disabled. The service exposes port 7860 internally for Hugging Face health checks while the Python Celery orchestrator runs in the background.
 
-## Product workflow
-
-Truth is focused on private, project-based investigations. A platform super-admin provisions an organization and sends its first owner a single-use invitation. Platform administrators do not inherit tenant or project-data access. The owner and organization admins manage the team and projects; project managers manage only their project. Analysts can work within explicitly assigned projects, while viewers are read-only. Organization membership alone never grants access to investigation or graph data.
+## Workspace access
 
 Create the first platform super-admin once, after the database migrations have run. Set `DATABASE_URL`, `PLATFORM_ADMIN_EMAIL`, and a unique `PLATFORM_ADMIN_PASSWORD` of at least 16 characters in the operator environment, then run `npm --prefix server run bootstrap:platform-admin`. The command creates or promotes exactly one first admin; it refuses to create another if a platform admin already exists. Do not store the bootstrap password in source control or leave it configured after use.
 

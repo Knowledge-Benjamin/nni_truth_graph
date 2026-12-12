@@ -9,8 +9,8 @@
  *   GET  /api/timeline/:subject/:predicate — Full truth timeline for a claim type
  *   GET  /api/contradictions              — All open DISPUTED / Controversy nodes
  *   GET  /api/contradiction/:id           — Single controversy with competing claims
- *   GET  /api/human-review                — Queue of HUMAN_REVIEW claims (paginated)
- *   POST /api/human-review/:id/resolve    — Resolve a HUMAN_REVIEW claim
+ *   GET  /api/human-review                — Concern-filtered HUMAN_REVIEW queue (paginated)
+ *   POST /api/human-review/:id/resolve    — Resolve a claim or retry a technical review hold
  *   GET  /api/sources                     — Source trust rankings
  *   GET  /api/stats                       — Graph statistics
  */

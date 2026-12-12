@@ -16,7 +16,7 @@ Signal Pipeline
   3. Wikidata REST API lookup   → free, no key, finds canonical English label
                                    and known aliases from the world knowledge base
                                    (threshold: first result with score ≥ 0.70)
-  4. LLM arbitration (Groq 70B) → final authority when signals disagree or fail.
+  4. LLM arbitration (configured LLM router) → final authority when signals disagree or fail.
                                    Given the raw name + neo4j candidates +
                                    wikidata candidates → returns one word/phrase.
 
@@ -151,7 +151,7 @@ class EntityDisambiguator:
     neo4j_driver : neo4j.GraphDatabase.driver (optional)
         If provided, Signal 2 (Neo4j fuzzy match) is enabled.
     groq_pool : _PoolProxy (optional)
-        If provided, Signal 4 (LLM arbitration) is enabled.
+        Legacy router proxy; if provided, Signal 4 (LLM arbitration) is enabled.
     embed_fn : callable (optional)
         A function embed_fn(text: str) -> list[float] | None.
         Must match the 768-dim HF sentence-transformer used elsewhere.
@@ -411,7 +411,7 @@ class EntityDisambiguator:
 
     def _signal_llm(self, name: str) -> Optional[str]:
         """
-        Use Groq 70B as the final authority.  Asked to return the canonical
+        Use the configured LLM provider as the final authority. Asked to return the canonical
         Wikipedia-style name for the entity.  If the LLM is unavailable,
         returns None so the caller can use the normalised fallback.
         """

@@ -21,6 +21,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 from celery_app import app  # type: ignore
 from tasks import (
     INVESTIGATION_STAGE_QUEUE_QUERIES,
+    UNTRIAGED_INVESTIGATIONS_QUERY,
     launch_pipeline_stage,
 )  # type: ignore
 
@@ -45,6 +46,7 @@ PRESSURE_QUERIES = {
     "active_investigations": """
         SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'
     """,
+    "untriaged_investigations": UNTRIAGED_INVESTIGATIONS_QUERY,
     **{
         stage: query.replace("SELECT COUNT(*)", "SELECT COUNT(*), COUNT(*)", 1)
         for stage, query in INVESTIGATION_STAGE_QUEUE_QUERIES.items()
@@ -95,8 +97,16 @@ def get_pressure_map() -> dict:
                     pressures[script] = (row[0] or 0, row[1] or 0)
                 else:
                     pressures[script] = (row[0] or 0, 0)
-            except Exception:
-                pressures[script] = (0, 0)
+            except Exception as error:
+                if script == "untriaged_investigations":
+                    active_count = pressures.get("active_investigations", (0, 0))[0]
+                    print(
+                        "[Monitor] Cannot verify investigation triage state; "
+                        f"holding pipeline dispatch: {error}"
+                    )
+                    pressures[script] = (max(active_count, 1), 0)
+                else:
+                    pressures[script] = (0, 0)
         cur.close()
         conn.close()
     except Exception as e:
@@ -207,8 +217,8 @@ class StageScheduler:
                     result = AsyncResult(task_id, app=app)
                     if result.state in {"SUCCESS", "FAILURE", "REVOKED", "RETRY"}:
                         continue  # terminal — drop
-                    if result.state in {"PENDING", "STARTED"} and (now - dispatched_at) > timeout:
-                        # Task has been running too long — consider it stale/hung
+                    if result.state == "STARTED" and (now - dispatched_at) > timeout:
+                        # Only a started task can be judged hung; PENDING may still be queued.
                         print(f"  [Scheduler] Evicting stale {script} task {task_id[:8]}… "
                               f"(state={result.state}, age={int(now-dispatched_at)}s > {timeout}s timeout)")
                         continue  # drop so re-dispatch can happen
@@ -300,6 +310,19 @@ class StageScheduler:
             self._actions["10_revalidation.py"] = f"  --  {'':16s}  [IDLE]"
             self._actions["orchestrator"] = f"  --  {'':16s}  [LOCKED: stage running]"
             return []
+
+        untriaged_count = pressures.get("untriaged_investigations", (0, 0))[0]
+        if untriaged_count > 0:
+            for script in PIPELINE_ORDER[1:9]:
+                depth = pressures.get(script, (0, 0))[1]
+                self._actions[script] = (
+                    f"{depth:4d}  {pressure_bar(depth):16s}  [WAIT: investigation triage]"
+                )
+            self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+            self._actions["orchestrator"] = f"  --  {'':16s}  [DISPATCH: triage required]"
+            return ["orchestrator"]
 
         for i in stage_range:
             script = PIPELINE_ORDER[i]

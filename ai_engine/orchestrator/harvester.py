@@ -22,7 +22,7 @@ from ai_engine.core.llm_router import llm_pool
 
 class ScoredLead(BaseModel):
     entity_name: str
-    lead_type: str = Field(description="EMAIL | IP | DOMAIN | WALLET | PERSON | ORGANISATION | GENERAL")
+    lead_type: str = Field(description="EMAIL | IP | DOMAIN | WALLET | PERSON | ORGANISATION | EVENT | GENERAL")
     priority: int  = Field(description="0-100, higher = more relevant to the investigation goal")
     relevance_reason: str = Field(description="One sentence: why this entity is relevant")
 
@@ -61,6 +61,9 @@ def run_harvester(
     exhaust_predicate: str | None,
     pg_conn,
     neo4j_driver=None,
+    objective: str = "",
+    primary_subject_type: str = "",
+    primary_subject_type_source: str = "",
 ) -> dict:
     """
     Reads pipeline-completed claims for this investigation, scores novelty,
@@ -70,8 +73,7 @@ def run_harvester(
     """
 
     # ── Phase 0: Graph-based lead expansion (fast, no LLM needed) ───────────
-    # For every EXPLORED lead, pull its Neo4j neighbors and insert them as
-    # PENDING leads. This uses existing internal knowledge immediately.
+    # Expand leads only from claims already attributed to this investigation.
     graph_inserted = 0
     if neo4j_driver:
         try:
@@ -97,19 +99,26 @@ def run_harvester(
                     with neo4j_driver.session() as session:
                         result = session.run(
                             """
-                            MATCH (e:Entity)
+                            MATCH (seed_claim:Claim)-[:DISCOVERED_DURING]->(
+                                :Investigation {id: $investigation_id}
+                            )
+                            MATCH (seed_claim)-[:HAS_SUBJECT|HAS_OBJECT]->(e:Entity)
                             WHERE toLower(e.name) = toLower($name)
                                OR toLower(e.name) CONTAINS toLower($name)
                             WITH e LIMIT 1
-                            MATCH (e)-[r]-(neighbor:Entity)
-                            WHERE neighbor.name IS NOT NULL
-                            WITH neighbor, type(r) AS rel_type,
-                                 coalesce(neighbor.mention_count, 0) AS pop
+                            MATCH (neighbor_claim:Claim)-[:DISCOVERED_DURING]->(
+                                :Investigation {id: $investigation_id}
+                            )
+                            MATCH (neighbor_claim)-[:HAS_SUBJECT|HAS_OBJECT]->(e)
+                            MATCH (neighbor_claim)-[:HAS_SUBJECT|HAS_OBJECT]->(neighbor:Entity)
+                            WHERE neighbor <> e
+                            WITH neighbor, neighbor_claim.predicate AS rel_type,
+                                 count(DISTINCT neighbor_claim) AS pop
                             ORDER BY pop DESC
                             RETURN neighbor.name AS name, rel_type, pop
                             LIMIT 50
                             """,
-                            {"name": entity_name}
+                            {"name": entity_name, "investigation_id": investigation_id}
                         )
                         neighbors = list(result)
 
@@ -209,16 +218,20 @@ def run_harvester(
             {
                 "role": "system",
                 "content": (
-                    "You are the Lead Detective reviewing freshly extracted intelligence. "
+                    "You are an OSINT analyst reviewing evidence from one investigation. "
                     "Your job is to identify which newly discovered entities are worth "
                     "investigating further as leads. Filter out generic or irrelevant entities "
-                    "(countries, vague phrases, common words). Assign priority 0-100."
+                    "(countries, vague phrases, common words). Treat automated subject classifications as provisional. "
+                    "Assign priority 0-100."
                 ),
             },
             {
                 "role": "user",
                 "content": (
                     f"Investigation goal: {investigation_target}\n"
+                    f"Investigation objective: {objective or 'Not supplied'}\n"
+                    f"Primary subject type: {primary_subject_type or 'Unspecified'} "
+                    f"(provenance: {primary_subject_type_source or 'Not recorded'})\n"
                     f"Goal type: {goal_type}\n"
                     f"Predicate of interest: {exhaust_predicate or 'N/A'}\n\n"
                     f"Recently extracted claims:\n{claims_summary}\n\n"

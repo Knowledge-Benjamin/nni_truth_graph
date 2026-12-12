@@ -1,5 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-only-jwt-secret-not-for-production-123456';
 const ingestRouter = require('../routes/ingest');
@@ -116,4 +119,74 @@ test('analyst notes are stored under the selected investigation', async () => {
     assert.match(insertion.sql, /investigation_id/);
     assert.equal(insertion.params[5], 55);
     assert.match(insertion.params[1], /\/investigation\/55\//);
+});
+
+test('document intake accepts multiple files in one investigation request', async () => {
+    const handler = findHandler('/document', 'post');
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ingest-bulk-'));
+    const filePaths = ['first.txt', 'second.txt'].map((name, index) => {
+        const filePath = path.join(directory, name);
+        fs.writeFileSync(filePath, `This is a sufficiently long test document number ${index + 1}.`);
+        return filePath;
+    });
+    const { req, calls } = makeRequest({ investigation_id: 55 });
+    req.files = filePaths.map((filePath, index) => ({
+        originalname: path.basename(filePath),
+        mimetype: 'text/plain',
+        path: filePath,
+        size: fs.statSync(filePath).size,
+    }));
+    const res = makeResponse();
+
+    try {
+        await handler(req, res);
+
+        assert.equal(res.statusCode, 200);
+        assert.equal(res.body.results.length, 2);
+        assert.equal(res.body.results.every(result => result.status === 'success'), true);
+        assert.equal(calls.filter(call => /INSERT INTO raw_articles/.test(call.sql)).length, 2);
+    } finally {
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
+});
+
+test('DOC, DOCX, and PPTX uploads use document parsers instead of UTF-8 decoding', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'ingest-office-'));
+    const extensions = ['doc', 'docx', 'pptx'];
+    const filePaths = extensions.map(extension => {
+        const filePath = path.join(directory, `sample.${extension}`);
+        fs.writeFileSync(filePath, Buffer.from([0, 1, 2, 255]));
+        return filePath;
+    });
+    const officeParser = require('officeparser');
+    const WordExtractor = require('word-extractor');
+    const originalOfficeParser = officeParser.parseOfficeAsync;
+    const originalWordExtract = WordExtractor.prototype.extract;
+    const parsedOfficeFiles = [];
+    officeParser.parseOfficeAsync = async filePath => {
+        parsedOfficeFiles.push(filePath);
+        return 'Extracted office document content.';
+    };
+    WordExtractor.prototype.extract = async () => ({
+        getBody: () => 'Extracted legacy Word content.',
+        getFootnotes: () => '',
+        getEndnotes: () => '',
+    });
+
+    try {
+        const results = await Promise.all(filePaths.map(filePath =>
+            ingestRouter.extractTextFromFile(filePath, 'application/octet-stream')
+        ));
+
+        assert.equal(results[0], 'Extracted legacy Word content.');
+        assert.deepEqual(results.slice(1), [
+            'Extracted office document content.',
+            'Extracted office document content.',
+        ]);
+        assert.deepEqual(parsedOfficeFiles, filePaths.slice(1));
+    } finally {
+        officeParser.parseOfficeAsync = originalOfficeParser;
+        WordExtractor.prototype.extract = originalWordExtract;
+        fs.rmSync(directory, { recursive: true, force: true });
+    }
 });

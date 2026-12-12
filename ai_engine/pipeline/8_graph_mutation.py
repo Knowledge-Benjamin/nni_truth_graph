@@ -69,6 +69,19 @@ def _coerce_unit_score(value, field_name: str, default: float = 0.5) -> float:
     return number
 
 
+def _coerce_source_tier(value, default: int = 3) -> int:
+    if value is None:
+        return default
+    normalized = str(value).strip().lower()
+    if not normalized:
+        return default
+    if normalized.startswith("tier"):
+        normalized = normalized[4:].strip()
+    if normalized in {"1", "2", "3"}:
+        return int(normalized)
+    raise ValueError(f"source_tier must be 1, 2, or 3; got {value!r}")
+
+
 def _should_run_red_team(inv_id, quote, ai_data: dict) -> bool:
     return bool(
         inv_id
@@ -421,7 +434,7 @@ def write_claim_to_graph(session, claim: dict):
             """, 
                 claim_id=str(claim["id"]),
                 src_name=cor["source_name"] or "Unknown",
-                tier=int(cor["source_tier"] or 3),
+                tier=_coerce_source_tier(cor["source_tier"]),
                 trust=_coerce_unit_score(
                     cor.get("source_trust"), "corroboration source_trust", 0.4
                 ),
