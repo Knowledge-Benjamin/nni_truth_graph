@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Network } from 'lucide-react';
+import { Network, ShieldCheck } from 'lucide-react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { authApi } from '../api/auth';
 
@@ -13,21 +13,32 @@ export default function Signup() {
     const [loading, setLoading] = useState(false);
     const [verifying, setVerifying] = useState(true);
     const [invitation, setInvitation] = useState(null);
+
     const token = new URLSearchParams(window.location.search).get('invite');
 
     useEffect(() => {
+        if (!token) return;
         let cancelled = false;
-        if (token) {
-            authApi.verifyInvite(token).then(async response => {
+
+        authApi
+            .verifyInvite(token)
+            .then(async response => {
                 if (cancelled) return;
                 setInvitation(response.invitation);
                 if (response.invitation?.email) setEmail(response.invitation.email);
+
+                // If user is already signed in, try to auto-accept
                 try {
                     const user = await authApi.getMe();
                     if (cancelled) return;
-                    if (response.invitation?.email &&
-                        user.email.toLowerCase() !== response.invitation.email.toLowerCase()) {
-                        setError(`You are signed in as ${user.email}. Sign out before accepting this invitation.`);
+                    if (
+                        response.invitation?.email &&
+                        user.email.toLowerCase() !==
+                            response.invitation.email.toLowerCase()
+                    ) {
+                        setError(
+                            `You are signed in as ${user.email}. Sign out before accepting this invitation.`
+                        );
                         return;
                     }
                     await authApi.acceptInvite(token);
@@ -36,18 +47,29 @@ export default function Signup() {
                         navigate('/investigations', { replace: true });
                     }
                 } catch (sessionError) {
-                    const unauthenticated = /authentication required|invalid or expired authentication token|invalid authentication subject|account is inactive/i
-                        .test(sessionError.message || '');
+                    const unauthenticated =
+                        /authentication required|invalid or expired authentication token|invalid authentication subject|account is inactive/i.test(
+                            sessionError.message || ''
+                        );
                     if (!cancelled && !unauthenticated) {
-                        setError(sessionError.message || 'Could not verify your account session.');
+                        setError(
+                            sessionError.message ||
+                                'Could not verify your account session.'
+                        );
                     }
                 }
-            }).catch(err => {
-                if (!cancelled) setTokenError(err.message || 'This invitation is invalid or has expired.');
-            }).finally(() => {
+            })
+            .catch(err => {
+                if (!cancelled)
+                    setTokenError(
+                        err.message ||
+                            'This invitation is invalid or has expired.'
+                    );
+            })
+            .finally(() => {
                 if (!cancelled) setVerifying(false);
             });
-        }
+
         return () => { cancelled = true; };
     }, [navigate, token]);
 
@@ -71,9 +93,11 @@ export default function Signup() {
         window.localStorage.setItem('selectedProjectId', String(projectId));
         window.localStorage.removeItem('selectedInvestigationId');
         window.localStorage.removeItem('selectedInvestigationLabel');
-        window.dispatchEvent(new CustomEvent('truth:investigation-changed', {
-            detail: { id: '', target: '' },
-        }));
+        window.dispatchEvent(
+            new CustomEvent('truth:investigation-changed', {
+                detail: { id: '', target: '' },
+            })
+        );
     };
 
     const handleSwitchAccount = async () => {
@@ -91,15 +115,22 @@ export default function Signup() {
         <main className="auth-page">
             <section className="auth-card" aria-labelledby="invite-title">
                 <div className="auth-brand">
-                    <span className="app-logo"><Network size={20} /></span>
+                    <span className="app-logo">
+                        <Network size={16} />
+                    </span>
                     <span>Truth Workbench</span>
                 </div>
+
                 {tokenError ? (
                     <>
                         <p className="auth-eyebrow">Workspace access</p>
                         <h1 id="invite-title">Invitation unavailable</h1>
-                        <div className="auth-error" role="alert">{tokenError}</div>
-                        <a className="auth-secondary-link" href="/login">Return to sign in</a>
+                        <div className="auth-error" role="alert">
+                            {tokenError}
+                        </div>
+                        <a className="auth-secondary-link" href="/login">
+                            Return to sign in
+                        </a>
                     </>
                 ) : (
                     <>
@@ -108,44 +139,89 @@ export default function Signup() {
                         <p className="auth-description">
                             {invitation?.organization_name
                                 ? `Join ${invitation.organization_name}${invitation.project_name ? ` · ${invitation.project_name}` : ''}.`
-                                : 'Create credentials to join your team’s investigation workspace.'}
+                                : 'Create credentials to join your team\'s investigation workspace.'}
                         </p>
-                        {error && <div className="auth-error" role="alert">{error}</div>}
+
+                        {error && (
+                            <div className="auth-error" role="alert">
+                                {error}
+                            </div>
+                        )}
+
                         {error.startsWith('You are signed in as ') ? (
-                            <button className="auth-submit" type="button" onClick={handleSwitchAccount}>
+                            <button
+                                className="auth-submit"
+                                type="button"
+                                onClick={handleSwitchAccount}
+                            >
                                 Sign out and switch account
                             </button>
                         ) : (
                             <>
-                                <form className="auth-form" onSubmit={handleSubmit}>
-                                    <label htmlFor="invite-email">Work email</label>
+                                <form
+                                    className="auth-form"
+                                    onSubmit={handleSubmit}
+                                >
+                                    <label htmlFor="invite-email">
+                                        Work email
+                                    </label>
                                     <input
                                         id="invite-email"
                                         type="email"
                                         autoComplete="email"
                                         value={email}
-                                        onChange={event => setEmail(event.target.value)}
+                                        onChange={event =>
+                                            setEmail(event.target.value)
+                                        }
                                         readOnly={Boolean(invitation?.email)}
                                         required
                                     />
-                                    <label htmlFor="invite-password">Password</label>
+
+                                    <label htmlFor="invite-password">
+                                        Password
+                                    </label>
                                     <input
                                         id="invite-password"
                                         type="password"
                                         autoComplete="new-password"
                                         value={password}
-                                        onChange={event => setPassword(event.target.value)}
+                                        onChange={event =>
+                                            setPassword(event.target.value)
+                                        }
+                                        placeholder="Min. 8 characters"
                                         minLength={8}
                                         required
                                     />
-                                    <button className="auth-submit" type="submit" disabled={loading || verifying}>
-                                        {verifying ? 'Checking invitation…' : loading ? 'Creating account…' : 'Join workspace'}
+
+                                    <button
+                                        className="auth-submit"
+                                        type="submit"
+                                        disabled={loading || verifying}
+                                    >
+                                        {verifying
+                                            ? 'Checking invitation…'
+                                            : loading
+                                                ? 'Creating account…'
+                                                : 'Join workspace'}
                                     </button>
                                 </form>
-                                <p className="auth-description">
-                                    Already have an account?{' '}
-                                    <Link to="/login" state={{ from: location }}>Sign in to accept this invitation</Link>
-                                </p>
+
+                                <div className="auth-privacy-note">
+                                    <ShieldCheck size={15} />
+                                    <span>
+                                        Already have an account?{' '}
+                                        <Link
+                                            to="/login"
+                                            state={{ from: location }}
+                                            style={{
+                                                color: 'var(--color-blue)',
+                                                fontWeight: 540,
+                                            }}
+                                        >
+                                            Sign in to accept this invitation
+                                        </Link>
+                                    </span>
+                                </div>
                             </>
                         )}
                     </>
