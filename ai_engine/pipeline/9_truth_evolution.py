@@ -18,7 +18,7 @@ CONTRADICTS path:
 
 Source Trust Feedback (inline):
   After handling each evolution/contradiction, updates the source's
-  epistemic_trust_score in PostgreSQL based on prediction accuracy.
+  epistemic_trust_score in PostgreSQL and projects the resulting score to Neo4j.
 """
 
 import os
@@ -39,6 +39,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine/.env'))
 
 from ai_engine.core.logger import get_printer  # type: ignore
+from ai_engine.core.graph_projection import enqueue_graph_projection_event
 print = get_printer(9)  # Magenta
 
 DATABASE_URL   = os.getenv("DATABASE_URL")
@@ -58,50 +59,26 @@ SLEEP_INTERVAL = 20  # seconds between sweeps
 # ─────────────────────────────────────────────────────────────────────────────
 
 def handle_evolves(session, pg_cur, new_claim: dict, matched_id: str, similarity: float):
-    """
-    Retire the old claim and link new → old with SUPERSEDES.
-    """
-    now_iso = datetime.now(timezone.utc).isoformat()
-    # 1. Retire old claim in Neo4j
-    session.run("""
-        MATCH (old:Claim {id: $old_id})
-        SET old.valid_until  = datetime($now),
-            old.is_current   = false,
-            old.lifecycle    = 'SUPERSEDED'
-        WITH old
-        MATCH (new:Claim {id: $new_id})
-        MERGE (new)-[r:SUPERSEDES]->(old)
-        ON CREATE SET r.effective_date = datetime($now),
-                      r.similarity = $sim
-    """, old_id=str(matched_id), new_id=str(new_claim["id"]),
-         now=now_iso, sim=float(similarity or 0))
-
-    # 2. Retire only the old claim's PREDICATE edge.
-    session.run("""
-        MATCH (old:Claim {id: $old_id})-[:HAS_SUBJECT]->(s:Entity),
-              (old)-[:HAS_OBJECT]->(o:Entity)
-        MATCH (s)-[r:PREDICATE]->(o)
-        WHERE r.type = old.predicate AND r.is_current = true
-          AND (
-              r.claim_id = old.id
-              OR (r.claim_id IS NULL AND (r.claim_key = old.claim_key OR r.claim_key IS NULL))
-          )
-        SET r.is_current = false, r.valid_until = $now
-    """, old_id=str(matched_id), now=now_iso)
-
-    # 3. Mark old PG claim as SUPERSEDED
+    effective_at = datetime.now(timezone.utc).isoformat()
     pg_cur.execute("""
         UPDATE extracted_claims
         SET lifecycle   = 'SUPERSEDED',
             valid_until = %s
         WHERE id::text = %s
-    """, (datetime.now(timezone.utc), str(matched_id)))
+    """, (effective_at, str(matched_id)))
+    enqueue_graph_projection_event(pg_cur, new_claim["id"], {
+        "event_type": "CLAIM_EVOLUTION",
+        "claim_id": new_claim["id"],
+        "old_claim_id": matched_id,
+        "lifecycle": "SUPERSEDED",
+        "effective_at": effective_at,
+        "similarity": float(similarity or 0),
+    })
 
     print(f"    [EVOLVES] Claim {matched_id} retired. "
           f"Claim {new_claim['id']} is now ACTIVE truth.")
 
-    # 4. Boost source trust (correctly predicted evolution)
-    adjust_source_trust(pg_cur, new_claim.get("source_id"), +0.01)
+    adjust_source_trust(pg_cur, new_claim.get("source_id"), +0.01, new_claim["id"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -109,41 +86,25 @@ def handle_evolves(session, pg_cur, new_claim: dict, matched_id: str, similarity
 # ─────────────────────────────────────────────────────────────────────────────
 
 def handle_enriches(session, pg_cur, new_claim: dict, matched_id: str):
-    now_iso = datetime.now(timezone.utc).isoformat()
-
-    # 1. Retire old claim in Neo4j
-    session.run("""
-        MATCH (old:Claim {id: $old_id})
-        SET old.valid_until  = datetime($now),
-            old.is_current   = false,
-            old.lifecycle    = 'ENRICHED_BY'
-    """, old_id=str(matched_id), now=now_iso)
-
-    # 2. Retire only the old claim's PREDICATE edge.
-    session.run("""
-        MATCH (old:Claim {id: $old_id})-[:HAS_SUBJECT]->(s:Entity),
-              (old)-[:HAS_OBJECT]->(o:Entity)
-        MATCH (s)-[r:PREDICATE]->(o)
-        WHERE r.type = old.predicate AND r.is_current = true
-          AND (
-              r.claim_id = old.id
-              OR (r.claim_id IS NULL AND (r.claim_key = old.claim_key OR r.claim_key IS NULL))
-          )
-        SET r.is_current = false, r.valid_until = datetime($now)
-    """, old_id=str(matched_id), now=now_iso)
-
-    # 3. Mark old PG claim as ENRICHED_BY
+    effective_at = datetime.now(timezone.utc).isoformat()
     pg_cur.execute("""
         UPDATE extracted_claims
         SET lifecycle   = 'ENRICHED_BY',
             valid_until = %s
         WHERE id::text = %s
-    """, (datetime.now(timezone.utc), str(matched_id)))
+    """, (effective_at, str(matched_id)))
+    enqueue_graph_projection_event(pg_cur, new_claim["id"], {
+        "event_type": "CLAIM_EVOLUTION",
+        "claim_id": new_claim["id"],
+        "old_claim_id": matched_id,
+        "lifecycle": "ENRICHED_BY",
+        "effective_at": effective_at,
+        "similarity": 0.0,
+    })
 
     print(f"    [ENRICHES] Claim {matched_id} enriched by {new_claim['id']}. Old retired.")
 
-    # 4. Boost source trust (for providing better detail)
-    adjust_source_trust(pg_cur, new_claim.get("source_id"), +0.01)
+    adjust_source_trust(pg_cur, new_claim.get("source_id"), +0.01, new_claim["id"])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -152,54 +113,16 @@ def handle_enriches(session, pg_cur, new_claim: dict, matched_id: str):
 
 def handle_contradicts(session, pg_cur, new_claim: dict, matched_id: str):
     """Record the conflict; an already approved claim is not sent through review again."""
-    now_iso = datetime.now(timezone.utc).isoformat()
-    session.run("""
-        MATCH (new:Claim {id: $new_id})
-        MATCH (old:Claim {id: $old_id})
-        SET new.lifecycle = 'DISPUTED',
-            old.lifecycle = 'DISPUTED',
-            new.is_current = false,
-            old.is_current = false,
-            new.valid_until = datetime($now),
-            old.valid_until = datetime($now)
-        MERGE (new)-[r:CONTRADICTS]->(old)
-        ON CREATE SET r.detected_at = datetime($now)
-        WITH new, old
-        OPTIONAL MATCH (sn:Entity)<-[:HAS_SUBJECT]-(new)-[:HAS_OBJECT]->(on:Entity)
-        OPTIONAL MATCH (so:Entity)<-[:HAS_SUBJECT]-(old)-[:HAS_OBJECT]->(oo:Entity)
-        OPTIONAL MATCH (sn)-[rn:PREDICATE {type: new.predicate}]->(on)
-        WHERE rn.claim_id = new.id OR rn.claim_id IS NULL
-        OPTIONAL MATCH (so)-[ro:PREDICATE {type: old.predicate}]->(oo)
-        WHERE ro.claim_id = old.id OR ro.claim_id IS NULL
-        SET rn.is_current = false, rn.valid_until = datetime($now),
-            ro.is_current = false, ro.valid_until = datetime($now)
-    """, new_id=str(new_claim["id"]), old_id=str(matched_id), now=now_iso)
-
-    session.run("""
-        MERGE (cv:Controversy {subject: $subject, predicate: $predicate})
-          ON CREATE SET cv.created_at  = datetime($now),
-                        cv.claim_count = 0,
-                        cv.open        = true,
-                        cv.resolved    = false,
-                        cv.verdict     = 'HUMAN_REVIEW_PENDING'
-          ON MATCH  SET cv.updated_at = datetime($now)
-        WITH cv
-        MATCH (new:Claim {id: $new_id})
-        MATCH (old:Claim {id: $old_id})
-        MERGE (cv)-[:INCLUDES {role: 'DISPUTED'}]->(new)
-        MERGE (cv)-[:INCLUDES {role: 'DISPUTED'}]->(old)
-        WITH cv
-        OPTIONAL MATCH (cv)-[:INCLUDES]->(included:Claim)
-        WITH cv, count(DISTINCT included) AS included_count
-        SET cv.claim_count = included_count
-    """, subject=new_claim["subject"], predicate=new_claim["predicate"],
-         now=now_iso, new_id=str(new_claim["id"]), old_id=str(matched_id))
-
+    detected_at = datetime.now(timezone.utc).isoformat()
     pg_cur.execute("""
         UPDATE extracted_claims
         SET status = CASE
                 WHEN id = %s AND %s THEN status
                 ELSE 'HUMAN_REVIEW'
+            END,
+            pipeline_stage = CASE
+                WHEN id = %s AND NOT %s THEN 'STAGE_HELD_FOR_REVIEW'
+                ELSE pipeline_stage
             END,
             lifecycle = 'DISPUTED'
         WHERE id = %s OR id::text = %s
@@ -207,8 +130,18 @@ def handle_contradicts(session, pg_cur, new_claim: dict, matched_id: str):
         new_claim["id"],
         new_claim.get("human_review_approved") is True,
         new_claim["id"],
+        new_claim.get("human_review_approved") is True,
+        new_claim["id"],
         str(matched_id),
     ))
+    enqueue_graph_projection_event(pg_cur, new_claim["id"], {
+        "event_type": "CLAIM_CONTRADICTION",
+        "claim_id": new_claim["id"],
+        "old_claim_id": matched_id,
+        "subject": new_claim["subject"],
+        "predicate": new_claim["predicate"],
+        "detected_at": detected_at,
+    })
     if new_claim.get("human_review_approved") is True:
         print(
             f"    [CONTRADICTS] Claims {new_claim['id']} & {matched_id} → DISPUTED; "
@@ -222,7 +155,7 @@ def handle_contradicts(session, pg_cur, new_claim: dict, matched_id: str):
 # SOURCE TRUST FEEDBACK
 # ─────────────────────────────────────────────────────────────────────────────
 
-def adjust_source_trust(pg_cur, source_id, delta: float):
+def adjust_source_trust(pg_cur, source_id, delta: float, claim_id: int | None = None):
     """
     Clamp trust to [0.0, 1.0] after applying delta.
     Prescribed thresholds:
@@ -235,10 +168,21 @@ def adjust_source_trust(pg_cur, source_id, delta: float):
     pg_cur.execute("""
         UPDATE sources
         SET epistemic_trust_score = LEAST(1.0, GREATEST(0.0,
-              epistemic_trust_score + %s)),
+              COALESCE(epistemic_trust_score, 0.5) + %s)),
             trust_updated_at = CURRENT_TIMESTAMP
         WHERE id = %s
+        RETURNING name, epistemic_trust_score
     """, (delta, source_id))
+    row = pg_cur.fetchone()
+    if row:
+        if claim_id is None:
+            raise ValueError("claim_id is required to project a source trust update")
+        enqueue_graph_projection_event(pg_cur, claim_id, {
+            "event_type": "SOURCE_TRUST",
+            "claim_id": claim_id,
+            "source_name": row[0],
+            "trust": float(row[1]),
+        })
 
 
 def handle_retracted(session, pg_cur, claim_id: int, source_id: int):
@@ -246,24 +190,21 @@ def handle_retracted(session, pg_cur, claim_id: int, source_id: int):
     When a source officially retracts a claim — called externally from
     the Human Review API after a reviewer marks a claim RETRACTED.
     """
-    session.run("""
-        MATCH (c:Claim {id: $claim_id})
-        SET c.lifecycle    = 'RETRACTED',
-            c.is_current   = false,
-            c.valid_until  = datetime()
-        WITH c
-        MERGE (c)-[:RETRACTED {retracted_at: datetime()}]->(:RetractedFlag)
-    """, claim_id=str(claim_id))
-
+    retracted_at = datetime.now(timezone.utc).isoformat()
     pg_cur.execute("""
         UPDATE extracted_claims
-        SET lifecycle = 'RETRACTED', valid_until = CURRENT_TIMESTAMP,
+        SET lifecycle = 'RETRACTED', valid_until = %s,
             status = 'RETRACTED'
         WHERE id = %s
-    """, (claim_id,))
+    """, (retracted_at, claim_id))
+    enqueue_graph_projection_event(pg_cur, claim_id, {
+        "event_type": "CLAIM_RETRACTED",
+        "claim_id": claim_id,
+        "retracted_at": retracted_at,
+    })
 
     # Heavy source trust penalty for retracted content
-    adjust_source_trust(pg_cur, source_id, -0.05)
+    adjust_source_trust(pg_cur, source_id, -0.05, claim_id)
     print(f"    [RETRACTED] Claim {claim_id} retracted. Source trust -0.05.")
 
 
@@ -273,24 +214,35 @@ def handle_confirmed(session, pg_cur, claim_id: int, confirming_source_url: str,
     When a third-party official source confirms a claim.
     At 5+ corroborations, boost source trust by +0.02.
     """
-    session.run("""
-        MERGE (conf:Source {url: $src_url})
-          ON CREATE SET conf.name = $src_url, conf.created_at = datetime()
-        WITH conf
-        MATCH (c:Claim {id: $claim_id})
-        MERGE (c)-[:CONFIRMED_BY {confirmed_at: datetime()}]->(conf)
-    """, claim_id=str(claim_id), src_url=confirming_source_url)
+    confirmed_at = datetime.now(timezone.utc).isoformat()
+    enqueue_graph_projection_event(pg_cur, claim_id, {
+        "event_type": "CLAIM_CONFIRMED",
+        "claim_id": claim_id,
+        "source_url": confirming_source_url,
+        "confirmed_at": confirmed_at,
+    })
 
     if corroboration_count >= 5:
         pg_cur.execute("""
             UPDATE sources s
-            SET epistemic_trust_score = LEAST(1.0, epistemic_trust_score + 0.02),
+            SET epistemic_trust_score = LEAST(
+                    1.0, GREATEST(0.0, COALESCE(epistemic_trust_score, 0.5) + 0.02)
+                ),
                 trust_updated_at = CURRENT_TIMESTAMP
             FROM extracted_claims ec
             JOIN raw_articles ra ON ec.article_id = ra.id
             JOIN raw_urls ru ON ra.url_id = ru.id
             WHERE ru.source_id = s.id AND ec.id = %s
+            RETURNING s.name, s.epistemic_trust_score
         """, (claim_id,))
+        source_row = pg_cur.fetchone()
+        if source_row:
+            enqueue_graph_projection_event(pg_cur, claim_id, {
+                "event_type": "SOURCE_TRUST",
+                "claim_id": claim_id,
+                "source_name": source_row[0],
+                "trust": float(source_row[1]),
+            })
         print(f"    [CONFIRMED x{corroboration_count}] Source trust +0.02.")
 
 
@@ -332,7 +284,7 @@ def process_evolution_claim(
             elif stance == "CONTRADICTS" and matched_id:
                 handle_contradicts(tx, pg_cur, claim, matched_id)
             elif stance == "CORROBORATES":
-                adjust_source_trust(pg_cur, source_id, +0.005)
+                adjust_source_trust(pg_cur, source_id, +0.005, claim["id"])
                 print(
                     f"    [CORROBORATES] Claim {matched_id} acknowledged. "
                     "Source trust +0.005."
@@ -410,7 +362,7 @@ def evolution_sweep():
 
     except Exception as e:
         print(f"  [Stage 9 ERROR] {e}")
-        return 0
+        raise
 
 
 def run_evolution_engine():
@@ -430,6 +382,7 @@ def run_evolution_engine():
         print("Stopping Truth Evolution Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 
 if __name__ == "__main__":

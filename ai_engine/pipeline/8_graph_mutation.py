@@ -1,7 +1,7 @@
 # pyre-ignore-all-errors
 """
-Stage 8: Neo4j Graph Mutation Engine
-Writes fully-resolved, epistemic-scored claims into the Neo4j graph.
+Stage 8: Neo4j Graph Projection Queue
+Queues fully-resolved, epistemic-scored claims for durable Neo4j projection.
 Entity names are canonicalised via the EntityDisambiguator before every MERGE.
 """
 
@@ -30,6 +30,10 @@ from ai_engine.core.groq_pool import groq_pool  # type: ignore
 from ai_engine.core.inference_pool import inference_pool as hf_pool  # type: ignore
 from ai_engine.core.entity_disambiguator import get_disambiguator  # type: ignore
 from ai_engine.core.json_utils import parse_json_object
+from ai_engine.core.graph_projection import (
+    GRAPH_MUTATION_EVENT_TYPES,
+    enqueue_graph_projection_event,
+)
 print = get_printer(8)  # Yellow
 
 DATABASE_URL   = os.getenv("DATABASE_URL")
@@ -152,27 +156,43 @@ _disambiguator = get_disambiguator(
 )
 
 
-def write_claim_to_graph(session, claim: dict):
+def write_claim_to_graph(session, claim: dict, projection_event_id=None):
     """MERGE all nodes and relationships for one atomic claim.
     Entity names are resolved to canonical form before any MERGE.
     """
+    if projection_event_id is not None:
+        prior = session.run("""
+            MATCH (c:Claim {id: $claim_id})
+            RETURN c.last_projection_event_id AS event_id
+        """, claim_id=str(claim["id"])).single()
+        if prior and prior["event_id"] == str(projection_event_id):
+            return
+
     # ── Canonicalise entity names before writing ───────────────────────────
     claim["subject"]       = _disambiguator.resolve(claim["subject"])
     claim["object_entity"] = _disambiguator.resolve(claim["object_entity"])
+    subject_embedding = _disambiguator.embedding_for(claim["subject"])
+    object_embedding = _disambiguator.embedding_for(claim["object_entity"])
     claim_key = _build_claim_key(claim)
 
     # 1. Entity nodes
     session.run("""
         MERGE (s:Entity {name: $subject})
-          ON CREATE SET s.created_at = datetime(), s.mention_count = 1
-          ON MATCH  SET s.mention_count = s.mention_count + 1
-    """, subject=claim["subject"])
+          ON CREATE SET s.created_at = datetime(),
+                        s.mention_count = 1,
+                        s.embedding = $embedding
+          ON MATCH  SET s.mention_count = s.mention_count + 1,
+                        s.embedding = coalesce(s.embedding, $embedding)
+    """, subject=claim["subject"], embedding=subject_embedding)
 
     session.run("""
         MERGE (o:Entity {name: $object})
-          ON CREATE SET o.created_at = datetime(), o.mention_count = 1
-          ON MATCH  SET o.mention_count = o.mention_count + 1
-    """, object=claim["object_entity"])
+          ON CREATE SET o.created_at = datetime(),
+                        o.mention_count = 1,
+                        o.embedding = $embedding
+          ON MATCH  SET o.mention_count = o.mention_count + 1,
+                        o.embedding = coalesce(o.embedding, $embedding)
+    """, object=claim["object_entity"], embedding=object_embedding)
 
     # 2. Source node
     session.run("""
@@ -289,8 +309,15 @@ def write_claim_to_graph(session, claim: dict):
             r.is_current = true,
             r.discovered_by_agent = $agent,
             r.source_sha256 = $sha256,
-            r.verified_by_red_teamer = false,
-            r.red_team_verdict = 'PENDING'
+            r.verified_by_red_teamer = $red_team_validated,
+            r.red_team_verified_at = CASE
+                WHEN $red_team_validated THEN datetime()
+                ELSE null
+            END,
+            r.red_team_verdict = CASE
+                WHEN $red_team_validated THEN 'VALID'
+                ELSE 'PENDING'
+            END
         WITH c
         MATCH (a:Article {url: $article_url})
         MERGE (c)-[:EXTRACTED_FROM]->(a)
@@ -304,6 +331,7 @@ def write_claim_to_graph(session, claim: dict):
         temporal=claim["temporal_anchor"] or "",
         spatial=claim.get("spatial_anchor") or "",
         score=_coerce_unit_score(claim.get("epistemic_score"), "epistemic_score"),
+        red_team_validated=bool(claim.get("red_team_validated")),
         conf=_coerce_unit_score(claim.get("extraction_confidence"), "extraction_confidence"),
         verifiable=bool(claim["is_verifiable"]),
         fingerprint=claim.get("spo_fingerprint") or "",
@@ -491,6 +519,291 @@ def write_claim_to_graph(session, claim: dict):
              inv_id=int(inv_id),
              agent="OSINT_SYNTHETIC_AGENT" if claim.get("synthetic_osint") else "WEB_SCRAPER")
 
+    if projection_event_id is not None:
+        session.run("""
+            MATCH (c:Claim {id: $claim_id})
+            SET c.last_projection_event_id = $event_id
+        """, claim_id=str(claim["id"]), event_id=str(projection_event_id))
+
+
+def _enqueue_graph_projection(cursor, claim: dict) -> None:
+    enqueue_graph_projection_event(cursor, claim["id"], claim)
+    cursor.execute("""
+        UPDATE extracted_claims
+        SET status = 'GRAPH_PENDING',
+            pipeline_stage = 'STAGE_8_GRAPH_PENDING'
+        WHERE id = %s
+          AND pipeline_stage = 'STAGE_8_MUTATION_IN_PROGRESS'
+          AND status IN ('AUTO_APPROVE', 'PROCESSING', 'FAILED_MUTATION')
+    """, (claim["id"],))
+    if cursor.rowcount != 1:
+        raise RuntimeError(
+            f"Claim {claim['id']} is no longer owned by Stage 8"
+        )
+
+
+def apply_graph_mutation_event(tx, payload: dict) -> None:
+    event_type = payload.get("event_type")
+    if event_type not in GRAPH_MUTATION_EVENT_TYPES:
+        raise ValueError(f"Unsupported graph mutation event: {event_type!r}")
+    claim_id = str(payload["claim_id"])
+
+    claim = tx.run(
+        "MATCH (c:Claim {id: $claim_id}) RETURN c.id AS id LIMIT 1",
+        claim_id=claim_id,
+    ).single()
+    if claim is None:
+        raise RuntimeError(f"Claim {claim_id} is missing for {event_type} projection")
+
+    if event_type == "CLAIM_EVOLUTION":
+        old_claim_id = str(payload["old_claim_id"])
+        old_claim = tx.run(
+            "MATCH (c:Claim {id: $claim_id}) RETURN c.id AS id LIMIT 1",
+            claim_id=old_claim_id,
+        ).single()
+        if old_claim is None:
+            raise RuntimeError(
+                f"Claim {old_claim_id} is missing for {event_type} projection"
+            )
+        lifecycle = payload["lifecycle"]
+        if lifecycle not in ("SUPERSEDED", "ENRICHED_BY"):
+            raise ValueError(f"Invalid evolution lifecycle: {lifecycle!r}")
+        now = payload["effective_at"]
+        if lifecycle == "SUPERSEDED":
+            tx.run("""
+                MATCH (old:Claim {id: $old_id})
+                SET old.valid_until = datetime($now),
+                    old.is_current = false,
+                    old.lifecycle = $lifecycle
+                WITH old
+                MATCH (new:Claim {id: $new_id})
+                MERGE (new)-[r:SUPERSEDES]->(old)
+                ON CREATE SET r.effective_date = datetime($now),
+                              r.similarity = $similarity
+            """, old_id=old_claim_id, new_id=claim_id, now=now,
+                 lifecycle=lifecycle, similarity=float(payload["similarity"]))
+        else:
+            tx.run("""
+                MATCH (old:Claim {id: $old_id})
+                SET old.valid_until = datetime($now),
+                    old.is_current = false,
+                    old.lifecycle = $lifecycle
+            """, old_id=old_claim_id, now=now, lifecycle=lifecycle)
+        tx.run("""
+            MATCH (old:Claim {id: $old_id})-[:HAS_SUBJECT]->(s:Entity),
+                  (old)-[:HAS_OBJECT]->(o:Entity)
+            MATCH (s)-[r:PREDICATE]->(o)
+            WHERE r.type = old.predicate AND r.is_current = true
+              AND (
+                  r.claim_id = old.id
+                  OR (r.claim_id IS NULL AND (r.claim_key = old.claim_key OR r.claim_key IS NULL))
+              )
+            SET r.is_current = false, r.valid_until = datetime($now)
+        """, old_id=old_claim_id, now=now)
+    elif event_type == "CLAIM_CONTRADICTION":
+        old_claim_id = str(payload["old_claim_id"])
+        old_claim = tx.run(
+            "MATCH (c:Claim {id: $claim_id}) RETURN c.id AS id LIMIT 1",
+            claim_id=old_claim_id,
+        ).single()
+        if old_claim is None:
+            raise RuntimeError(
+                f"Claim {old_claim_id} is missing for {event_type} projection"
+            )
+        now = payload["detected_at"]
+        tx.run("""
+            MATCH (new:Claim {id: $new_id})
+            MATCH (old:Claim {id: $old_id})
+            SET new.lifecycle = 'DISPUTED',
+                old.lifecycle = 'DISPUTED',
+                new.is_current = false,
+                old.is_current = false,
+                new.valid_until = datetime($now),
+                old.valid_until = datetime($now)
+            MERGE (new)-[r:CONTRADICTS]->(old)
+            ON CREATE SET r.detected_at = datetime($now)
+            WITH new, old
+            OPTIONAL MATCH (sn:Entity)<-[:HAS_SUBJECT]-(new)-[:HAS_OBJECT]->(on:Entity)
+            OPTIONAL MATCH (so:Entity)<-[:HAS_SUBJECT]-(old)-[:HAS_OBJECT]->(oo:Entity)
+            OPTIONAL MATCH (sn)-[rn:PREDICATE {type: new.predicate}]->(on)
+            WHERE rn.claim_id = new.id OR rn.claim_id IS NULL
+            OPTIONAL MATCH (so)-[ro:PREDICATE {type: old.predicate}]->(oo)
+            WHERE ro.claim_id = old.id OR ro.claim_id IS NULL
+            SET rn.is_current = false, rn.valid_until = datetime($now),
+                ro.is_current = false, ro.valid_until = datetime($now)
+        """, new_id=claim_id, old_id=old_claim_id, now=now)
+        tx.run("""
+            MERGE (cv:Controversy {subject: $subject, predicate: $predicate})
+              ON CREATE SET cv.created_at = datetime($now),
+                            cv.claim_count = 0,
+                            cv.open = true,
+                            cv.resolved = false,
+                            cv.verdict = 'HUMAN_REVIEW_PENDING'
+              ON MATCH SET cv.updated_at = datetime($now)
+            WITH cv
+            MATCH (new:Claim {id: $new_id})
+            MATCH (old:Claim {id: $old_id})
+            MERGE (cv)-[:INCLUDES {role: 'DISPUTED'}]->(new)
+            MERGE (cv)-[:INCLUDES {role: 'DISPUTED'}]->(old)
+            WITH cv
+            OPTIONAL MATCH (cv)-[:INCLUDES]->(included:Claim)
+            WITH cv, count(DISTINCT included) AS included_count
+            SET cv.claim_count = included_count
+        """, subject=payload["subject"], predicate=payload["predicate"], now=now,
+             new_id=claim_id, old_id=old_claim_id)
+    elif event_type == "CLAIM_RETRACTED":
+        now = payload["retracted_at"]
+        tx.run("""
+            MATCH (c:Claim {id: $claim_id})
+            SET c.lifecycle = 'RETRACTED',
+                c.is_current = false,
+                c.valid_until = datetime($now)
+            MERGE (c)-[r:RETRACTED]->(:RetractedFlag)
+            ON CREATE SET r.retracted_at = datetime($now)
+        """, claim_id=claim_id, now=now)
+    elif event_type == "CLAIM_CONFIRMED":
+        tx.run("""
+            MERGE (conf:Source {url: $source_url})
+              ON CREATE SET conf.name = $source_url, conf.created_at = datetime()
+            WITH conf
+            MATCH (c:Claim {id: $claim_id})
+            MERGE (c)-[r:CONFIRMED_BY]->(conf)
+            ON CREATE SET r.confirmed_at = datetime($confirmed_at)
+        """, claim_id=claim_id, source_url=payload["source_url"],
+             confirmed_at=payload["confirmed_at"])
+    elif event_type == "CLAIM_REVALIDATION":
+        tx.run("""
+            MATCH (c:Claim {id: $claim_id})
+            SET c.epistemic_score = $score,
+                c.last_revalidated_at = datetime($revalidated_at)
+            FOREACH (_ IN CASE WHEN $lifecycle IS NULL THEN [] ELSE [1] END |
+                SET c.lifecycle = $lifecycle
+            )
+        """, claim_id=claim_id, score=float(payload["score"]),
+             revalidated_at=payload["revalidated_at"],
+             lifecycle=payload.get("lifecycle"))
+    elif event_type == "SOURCE_TRUST":
+        source = tx.run(
+            "MATCH (s:Source {name: $source_name}) RETURN s.name AS name LIMIT 1",
+            source_name=payload["source_name"],
+        ).single()
+        if source is None:
+            raise RuntimeError(
+                f"Source {payload['source_name']!r} is missing for trust projection"
+            )
+        tx.run("""
+            MATCH (s:Source {name: $source_name})
+            SET s.epistemic_trust = $trust
+        """, source_name=payload["source_name"], trust=float(payload["trust"]))
+    else:
+        raise ValueError(f"Unsupported graph mutation event: {event_type!r}")
+
+
+def _record_graph_projection_failure(event_id: int, error: Exception) -> None:
+    connection = psycopg2.connect(DATABASE_URL)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                UPDATE graph_projection_outbox
+                SET attempts = attempts + 1,
+                    last_error = %s,
+                    next_attempt_at = CURRENT_TIMESTAMP + INTERVAL '30 seconds'
+                WHERE id = %s AND processed_at IS NULL
+            """, (str(error)[:1000], event_id))
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def process_graph_projection_outbox() -> bool:
+    connection = psycopg2.connect(DATABASE_URL)
+    event_id = None
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("""
+                SELECT id, claim_id, payload
+                FROM graph_projection_outbox
+                WHERE processed_at IS NULL
+                  AND next_attempt_at <= CURRENT_TIMESTAMP
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM graph_projection_outbox earlier
+                      WHERE earlier.id < graph_projection_outbox.id
+                        AND earlier.processed_at IS NULL
+                        AND (
+                            earlier.claim_id = graph_projection_outbox.claim_id
+                            OR (
+                                graph_projection_outbox.payload->>'event_type' = 'SOURCE_TRUST'
+                                AND earlier.payload->>'event_type' = 'SOURCE_TRUST'
+                                AND earlier.payload->>'source_name' =
+                                    graph_projection_outbox.payload->>'source_name'
+                            )
+                        )
+                  )
+                ORDER BY id
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            """)
+            row = cursor.fetchone()
+            if not row:
+                connection.rollback()
+                return False
+
+            event_id, claim_id, claim = row
+            if isinstance(claim, str):
+                claim = json.loads(claim)
+            if not isinstance(claim, dict):
+                raise ValueError(f"Invalid graph projection payload for event {event_id}")
+            is_mutation_event = "event_type" in claim
+            payload_claim_id = claim.get("claim_id") if is_mutation_event else claim.get("id")
+            if int(payload_claim_id if payload_claim_id is not None else -1) != claim_id:
+                raise ValueError(f"Invalid graph projection payload for event {event_id}")
+
+            with neo4j_driver.session() as graph_session:
+                if is_mutation_event:
+                    graph_session.execute_write(apply_graph_mutation_event, claim)
+                else:
+                    graph_session.execute_write(
+                        write_claim_to_graph, claim, event_id
+                    )
+
+            if not is_mutation_event:
+                cursor.execute("""
+                    UPDATE extracted_claims
+                    SET status = 'GRAPH_COMMITTED',
+                        pipeline_stage = 'COMPLETE'
+                    WHERE id = %s
+                      AND status = 'GRAPH_PENDING'
+                      AND pipeline_stage = 'STAGE_8_GRAPH_PENDING'
+                """, (claim_id,))
+                if cursor.rowcount != 1:
+                    raise RuntimeError(
+                        f"Claim {claim_id} is no longer pending graph projection"
+                    )
+            cursor.execute("""
+                UPDATE graph_projection_outbox
+                SET processed_at = CURRENT_TIMESTAMP,
+                    last_error = NULL
+                WHERE id = %s AND processed_at IS NULL
+            """, (event_id,))
+        connection.commit()
+        return True
+    except Exception as error:
+        connection.rollback()
+        if event_id is not None:
+            try:
+                _record_graph_projection_failure(event_id, error)
+            except Exception as record_error:
+                print(
+                    f"[Graph Projection] Could not record failure for event "
+                    f"{event_id}: {record_error}"
+                )
+        raise
+    finally:
+        connection.close()
 
 def mutation_worker(worker_id: int):
     try:
@@ -651,6 +964,7 @@ def mutation_worker(worker_id: int):
                         extraction_confidence=conf, epistemic_score=score,
                         is_verifiable=verifiable, spo_fingerprint=fingerprint,
                         quote_context=quote,
+                        red_team_validated=False,
                         claim_statement=claim_statement,
                         article_title=art_title, publish_date=pub_date,
                         author=author, captured_at=captured_at,
@@ -755,6 +1069,7 @@ def mutation_worker(worker_id: int):
                                 print(f"      -> [W-{worker_id}] RED TEAM REJECTED. Sanity check failed.")
                                 items_processed += 1
                                 continue
+                            claim["red_team_validated"] = True
                         except Exception as e:
                             with _pg() as review_conn:
                                 with review_conn.cursor() as cur:
@@ -777,32 +1092,15 @@ def mutation_worker(worker_id: int):
                             continue
 
                     try:
-                        with neo4j_driver.session() as session:
-                            session.execute_write(write_claim_to_graph, claim)
-
                         with _pg() as pg_conn:
                             with pg_conn.cursor() as cur:
-                                cur.execute("""
-                                    UPDATE extracted_claims
-                                    SET status = 'GRAPH_COMMITTED',
-                                        pipeline_stage = 'COMPLETE'
-                                    WHERE id = %s
-                                """, (claim_id,))
+                                _enqueue_graph_projection(cur, claim)
                                 pg_conn.commit()
 
-                        if inv_id and quote and len(quote) > 10:
-                            try:
-                                with neo4j_driver.session() as session:
-                                    session.run("""
-                                        MATCH ()-[r:PREDICATE {claim_id: $claim_id}]->()
-                                        SET r.verified_by_red_teamer = true,
-                                            r.red_team_verdict = 'VALID',
-                                            r.red_team_verified_at = datetime()
-                                    """, claim_id=str(claim_id))
-                            except Exception as ve:
-                                print(f"      -> [W-{worker_id}] Red Teamer verdict write failed: {ve}")
-
-                        print(f"      -> [W-{worker_id}] Committed. Score={score:.3f}")
+                        print(
+                            f"      -> [W-{worker_id}] Queued graph projection. "
+                            f"Score={score:.3f}"
+                        )
 
                     except Exception as ne:
                         try:
@@ -844,6 +1142,7 @@ def mutation_worker(worker_id: int):
                     time.sleep(2)
     except Exception as fatal:
         print(f"[FATAL W-{worker_id}] {fatal}")
+        raise
 
 
 def process_mutation_queue():
@@ -891,6 +1190,7 @@ def process_mutation_queue():
             print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Requeued {recovered} interrupted mutation claim(s).")
     except Exception as exc:
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Mutation recovery failed: {exc}")
+        raise
 
     try:
         conn = psycopg2.connect(DATABASE_URL)
@@ -937,6 +1237,7 @@ def process_mutation_queue():
         print("Stopping Graph Mutation Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 
 if __name__ == "__main__":

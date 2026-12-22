@@ -1,4 +1,5 @@
 import importlib
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -8,9 +9,13 @@ from neo4j import GraphDatabase
 class FakeCursor:
     def __init__(self):
         self.executed = []
+        self.row = None
 
     def execute(self, query, params=None):
         self.executed.append((query, params))
+
+    def fetchone(self):
+        return self.row
 
 
 def test_contradictory_claims_are_disputed_not_auto_debunked(monkeypatch):
@@ -27,13 +32,17 @@ def test_contradictory_claims_are_disputed_not_auto_debunked(monkeypatch):
 
     evolution.handle_contradicts(graph_session, pg_cursor, claim, "202")
 
-    cypher = "\n".join(call.args[0] for call in graph_session.run.call_args_list)
-    assert "CONTRADICTS" in cypher
-    assert "DEBUNKS" not in cypher
-    assert "epistemic_score" not in cypher
+    assert graph_session.run.call_count == 0
     assert "HUMAN_REVIEW" in pg_cursor.executed[0][0]
+    assert "pipeline_stage = CASE" in pg_cursor.executed[0][0]
+    assert "STAGE_HELD_FOR_REVIEW" in pg_cursor.executed[0][0]
     assert "DISPUTED" in pg_cursor.executed[0][0]
-    assert "is_current = false" in cypher
+    event_query, event_parameters = pg_cursor.executed[1]
+    assert "INSERT INTO graph_projection_outbox" in event_query
+    event = json.loads(event_parameters[1])
+    assert event["event_type"] == "CLAIM_CONTRADICTION"
+    assert event["claim_id"] == 101
+    assert event["old_claim_id"] == "202"
 
 
 def test_approved_contradictory_claim_stays_graph_committed(monkeypatch):
@@ -52,7 +61,8 @@ def test_approved_contradictory_claim_stays_graph_committed(monkeypatch):
     query, params = pg_cursor.executed[0]
     assert "WHEN id = %s AND %s THEN status" in query
     assert "lifecycle = 'DISPUTED'" in query
-    assert params == (101, True, 101, "202")
+    assert "pipeline_stage = CASE" in query
+    assert params == (101, True, 101, True, 101, "202")
 
 
 def test_human_approval_bypasses_second_red_team_hold(monkeypatch):
@@ -157,15 +167,59 @@ def test_evolution_retires_only_the_matched_claim_predicate_edge(monkeypatch):
     monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
     evolution = importlib.import_module("ai_engine.pipeline.9_truth_evolution")
     graph_session = Mock()
-
+    cursor = FakeCursor()
     evolution.handle_evolves(
-        graph_session,
-        FakeCursor(),
-        {"id": 101, "predicate": "HAS_STATUS"},
-        "202",
-        0.9,
+        graph_session, cursor, {"id": 101, "predicate": "HAS_STATUS"},
+        "202", 0.9,
+    )
+    assert graph_session.run.call_count == 0
+    event = json.loads(cursor.executed[1][1][1])
+    assert event["event_type"] == "CLAIM_EVOLUTION"
+    assert event["old_claim_id"] == "202"
+    assert event["lifecycle"] == "SUPERSEDED"
+
+
+def test_source_trust_update_projects_postgres_value_to_neo4j(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    evolution = importlib.import_module("ai_engine.pipeline.9_truth_evolution")
+    cursor = FakeCursor()
+    cursor.row = ("Example Source", 0.61)
+    evolution.adjust_source_trust(cursor, 12, 0.01, 101)
+
+    assert "RETURNING name, epistemic_trust_score" in cursor.executed[0][0]
+    event = json.loads(cursor.executed[1][1][1])
+    assert event == {
+        "event_type": "SOURCE_TRUST",
+        "claim_id": 101,
+        "source_name": "Example Source",
+        "trust": 0.61,
+    }
+
+
+def test_evolution_runner_surfaces_sweep_failure_to_maintenance_scheduler(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    evolution = importlib.import_module("ai_engine.pipeline.9_truth_evolution")
+    failure = RuntimeError("database unavailable")
+    monkeypatch.setattr(
+        evolution,
+        "evolution_sweep",
+        lambda: (_ for _ in ()).throw(failure),
     )
 
-    edge_query = graph_session.run.call_args_list[1].args[0]
-    assert "MATCH (old:Claim {id: $old_id})-[:HAS_SUBJECT]" in edge_query
-    assert "r.claim_id = old.id" in edge_query
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        evolution.run_evolution_engine()
+
+
+def test_evolution_sweep_does_not_report_database_failure_as_empty(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    evolution = importlib.import_module("ai_engine.pipeline.9_truth_evolution")
+    monkeypatch.setattr(
+        evolution.psycopg2,
+        "connect",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("database unavailable")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        evolution.evolution_sweep()

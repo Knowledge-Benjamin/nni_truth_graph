@@ -174,7 +174,7 @@ router.post('/license/apply', adminOnly, async (req, res) => {
         // Verify token
         let payload;
         try {
-            payload = jwt.verify(token, pubKey, { algorithms: ['HS256', 'RS256'] });
+            payload = jwt.verify(token, pubKey, { algorithms: ['RS256'] });
         } catch (err) {
             return res.status(400).json({ error: 'Invalid or expired license key' });
         }

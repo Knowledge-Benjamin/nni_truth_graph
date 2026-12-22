@@ -22,6 +22,7 @@ import io
 import asyncio
 import base64
 import tempfile
+from hmac import compare_digest
 from typing import List, Optional
 from contextlib import asynccontextmanager
 
@@ -39,6 +40,7 @@ from pydantic import BaseModel, Field
 from transformers import AutoProcessor, AutoModel, AutoImageProcessor, AutoModelForImageClassification
 
 from classifier_results import find_class_index, status_for_scores
+from url_safety import get_public_url
 
 # Model configuration
 SIGLIP_MODEL = "google/siglip-base-patch16-224"
@@ -77,7 +79,7 @@ class VisionEmbedResponse(BaseModel):
     debug: Optional[str] = Field(default=None, description="Exception bridge.")
 
 def verify_api_key(credentials: HTTPAuthorizationCredentials = Depends(security)):
-    if credentials.credentials != API_KEY:
+    if not compare_digest(credentials.credentials, API_KEY):
         logger.warning("Invalid API key attempt")
         raise HTTPException(status_code=401, detail="Invalid API key")
     return credentials
@@ -148,22 +150,32 @@ def _download_video_stream(url: str) -> str:
     """Securely buffer arbitrary video URLs to ephemeral storage. Halts at 50MB."""
     logger.info(f"Opening secure temporal video stream for: {url}")
     try:
-        resp = requests.get(url, impersonate="chrome110", stream=True, timeout=20)
+        resp = get_public_url(
+            url,
+            requests.get,
+            impersonate="chrome110",
+            stream=True,
+            timeout=20,
+        )
         if resp.status_code != 200:
+            resp.close()
             raise ValueError(f"Stream HTTP {resp.status_code}")
         
         # Ephemeral system memory target mapping. (Auto-purges if pod shuts down).
         temp_fd, temp_path = tempfile.mkstemp(suffix=".mp4")
         
         size = 0
-        with os.fdopen(temp_fd, 'wb') as f:
-            for chunk in resp.iter_content(chunk_size=1024*1024):
-                if chunk:
-                    size += len(chunk)
-                    if size > 50 * 1024 * 1024:
-                        logger.warning("50MB DDoS allocation cap engaged.")
-                        break # Halt buffering, process what we have securely.
-                    f.write(chunk)
+        try:
+            with os.fdopen(temp_fd, 'wb') as f:
+                for chunk in resp.iter_content(chunk_size=1024*1024):
+                    if chunk:
+                        size += len(chunk)
+                        if size > 50 * 1024 * 1024:
+                            logger.warning("50MB DDoS allocation cap engaged.")
+                            break # Halt buffering, process what we have securely.
+                        f.write(chunk)
+        finally:
+            resp.close()
         return temp_path
     except Exception as e:
         logger.error(f"Temporal fetch aborted: {e}")
@@ -215,12 +227,21 @@ def _process_media_payloads(urls: List[str], b64s: List[str]) -> List[List[Image
     for url in urls:
         try:
             # Cloudscraper Chrome Impersonation 
-            resp = requests.get(url, impersonate="chrome110", timeout=15)
+            resp = get_public_url(
+                url,
+                requests.get,
+                impersonate="chrome110",
+                timeout=15,
+            )
             if resp.status_code != 200:
-                 raise ValueError(f"HTTP {resp.status_code}")
+                resp.close()
+                raise ValueError(f"HTTP {resp.status_code}")
                  
             # Employ Magic Byte detection to classify payload securely
-            raw_bytes = resp.content
+            try:
+                raw_bytes = resp.content
+            finally:
+                resp.close()
             kind = filetype.guess(raw_bytes)
             
             if kind is not None and kind.mime.startswith("video"):

@@ -422,6 +422,7 @@ def dedup_worker(worker_id: int):
                     time.sleep(10)
     except Exception as fatal:
         print(f"[FATAL W-{worker_id}] {fatal}")
+        raise
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -444,6 +445,7 @@ def process_dedup_queue():
         print("Schema ready (spo_fingerprint column ensured).")
     except Exception as e:
         print(f"Schema error: {e}")
+        raise
 
     try:
         conn = psycopg2.connect(DATABASE_URL)
@@ -493,6 +495,7 @@ def process_dedup_queue():
         print("Stopping Deduplication Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 
 if __name__ == "__main__":

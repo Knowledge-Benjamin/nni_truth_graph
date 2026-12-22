@@ -332,6 +332,22 @@ def load_extraction_json(raw_text: Optional[str]):
             return ast.literal_eval(raw_text_python)
 
 
+def parse_extraction_claims(raw_text: Optional[str]) -> list[AtomicClaim]:
+    parsed_json = load_extraction_json(raw_text)
+    if not isinstance(parsed_json, dict) or not isinstance(parsed_json.get("claims"), list):
+        raise ValueError("Expected extraction JSON object with a claims array")
+    return list(ClaimExtractionList(claims=parsed_json["claims"]).claims)
+
+
+def parse_extraction_response(response_obj) -> list[AtomicClaim]:
+    raw_text = groq_pool.extract_text_from_response(response_obj)
+    if raw_text is None:
+        raise ValueError(
+            f"Unable to extract text from provider response: {type(response_obj)}"
+        )
+    return parse_extraction_claims(raw_text)
+
+
 VAGUE_CLAIM_TERMS = {
     "suspicions", "concerns", "issues", "problems", "matters", "things",
     "allegations", "claims", "support", "opposition", "involvement",
@@ -546,28 +562,17 @@ def extraction_worker(worker_id):
                                 )
                                 if response_model:
                                     used_model_version = str(response_model)
-                                raw_text = groq_pool.extract_text_from_response(response_obj)
-                                if raw_text is None:
-                                    if isinstance(response_obj, dict):
-                                        print(f"      [SKIP] Chunk {chunk_idx+1}: all LLM providers unavailable, skipping chunk.")
-                                        chunk_succeeded = True
-                                        break
-                                    raise ValueError(f"Unable to extract text from provider response: {type(response_obj)}")
+                                parsed_claims = parse_extraction_response(response_obj)
 
-                                parsed_json = load_extraction_json(raw_text)
-                                if "claims" in parsed_json:
-                                    claim_list = ClaimExtractionList(claims=parsed_json["claims"])
-                                    parsed_claims = list(claim_list.claims)
-
-                                    try:
-                                        claims_serializable = [c.dict() if hasattr(c, 'dict') else c for c in parsed_claims]
-                                        claims_preview = json.dumps(claims_serializable, ensure_ascii=False)
-                                        max_preview = int(os.getenv('CLAIM_PREVIEW_MAX', '4000'))
-                                        if len(claims_preview) > max_preview:
-                                            claims_preview = claims_preview[:max_preview] + '...'
-                                        print(f"      [CLAIMS PARSED] Article {article_id} Chunk {chunk_idx+1} Claims: {claims_preview}")
-                                    except Exception:
-                                        pass
+                                try:
+                                    claims_serializable = [c.dict() if hasattr(c, 'dict') else c for c in parsed_claims]
+                                    claims_preview = json.dumps(claims_serializable, ensure_ascii=False)
+                                    max_preview = int(os.getenv('CLAIM_PREVIEW_MAX', '4000'))
+                                    if len(claims_preview) > max_preview:
+                                        claims_preview = claims_preview[:max_preview] + '...'
+                                    print(f"      [CLAIMS PARSED] Article {article_id} Chunk {chunk_idx+1} Claims: {claims_preview}")
+                                except Exception:
+                                    pass
                                 chunk_succeeded = True
                             except Exception as e:
                                 print(f"      [LLM/JSON ERROR Chunk {chunk_idx+1} Attempt {chunk_attempt}] {type(e).__name__}: {str(e)[:200]}...")
@@ -799,6 +804,7 @@ def extraction_worker(worker_id):
         
     except Exception as fatal_e:
         print(f"[FATAL W-{worker_id}] {fatal_e}")
+        raise
 
 def process_extraction_queue():
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Stage 4: Atomic Claim Extraction Engine (Single Pass)")
@@ -843,6 +849,7 @@ def process_extraction_queue():
         _conn.close()
     except Exception as _e:
         print(f"[Stage 4] Schema migration warning: {_e}")
+        raise
     
     try:
         conn = psycopg2.connect(DATABASE_URL)
@@ -887,6 +894,7 @@ def process_extraction_queue():
         print("Stopping Extraction Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 if __name__ == "__main__":
     process_extraction_queue()

@@ -1,8 +1,43 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from ai_engine import migrations
+
+
+def test_neo4j_migration_enforces_graph_identity_and_vector_indexes():
+    migration = json.loads(migrations.NEO4J_MIGRATION_FILE.read_text(encoding="utf-8"))
+
+    assert migration["version"] == "0004_graph_identity_constraints"
+    assert "DROP INDEX claim_epistemic_idx IF EXISTS" in migration["statements"]
+    assert "DROP CONSTRAINT entity_id IF EXISTS" in migration["statements"]
+    assert (
+        "CREATE CONSTRAINT investigation_id IF NOT EXISTS "
+        "FOR (i:Investigation) REQUIRE i.id IS UNIQUE"
+    ) in migration["statements"]
+    assert (
+        "CREATE CONSTRAINT entity_name IF NOT EXISTS "
+        "FOR (e:Entity) REQUIRE e.name IS UNIQUE"
+    ) in migration["statements"]
+    assert not any(
+        "CREATE CONSTRAINT entity_id" in statement
+        for statement in migration["statements"]
+    )
+    assert (
+        "CREATE INDEX claim_epistemic_idx IF NOT EXISTS "
+        "FOR (c:Claim) ON (c.epistemic_score)"
+    ) in migration["statements"]
+    assert not any(
+        "claim_epistemic_idx" in statement and "epistemic_trust" in statement
+        for statement in migration["statements"]
+    )
+    assert (
+        "CREATE VECTOR INDEX entity_embedding_idx IF NOT EXISTS "
+        "FOR (e:Entity) ON (e.embedding) OPTIONS "
+        "{indexConfig: {`vector.dimensions`: 768, "
+        "`vector.similarity_function`: 'cosine'}}"
+    ) in migration["statements"]
 
 
 class FakeCursor:

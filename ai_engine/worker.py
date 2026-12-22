@@ -10,19 +10,17 @@ import os
 import sys
 import time
 import signal
+import subprocess
 import psycopg2  # type: ignore
-from celery.result import AsyncResult
 from dotenv import load_dotenv  # type: ignore
 
 # Force UTF-8 stdout so Unicode box-drawing characters don't crash on Windows
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')  # type: ignore
 
-from celery_app import app  # type: ignore
 from tasks import (
     INVESTIGATION_STAGE_QUEUE_QUERIES,
     UNTRIAGED_INVESTIGATIONS_QUERY,
-    launch_pipeline_stage,
 )  # type: ignore
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '.env'))
@@ -37,7 +35,6 @@ LOW_THRESHOLD      = 10    # queue depth below which we go SLOW
 HIGH_THRESHOLD     = 100   # queue depth above which we BURST
 OVERFLOW_THRESHOLD = 300   # downstream pressure that triggers back-pressure on upstream
 SLOW_COOLDOWN      = 3     # ticks between dispatches when pressure is LOW
-BURST_EXTRA        = 2     # extra Celery tasks dispatched per tick when BURSTing
 
 # ─────────────────────────────────────────────────────────────────────────────
 # QUEUE-DEPTH QUERIES — one per stage
@@ -45,6 +42,15 @@ BURST_EXTRA        = 2     # extra Celery tasks dispatched per tick when BURSTin
 PRESSURE_QUERIES = {
     "active_investigations": """
         SELECT COUNT(*) FROM investigations WHERE status = 'ACTIVE'
+    """,
+    "graph_projection_pending": """
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE i.status = 'ACTIVE')
+        FROM graph_projection_outbox gpo
+        JOIN extracted_claims ec ON ec.id = gpo.claim_id
+        JOIN raw_articles ra ON ra.id = ec.article_id
+        JOIN raw_urls ru ON ru.id = ra.url_id
+        JOIN investigations i ON i.id = ru.investigation_id
+        WHERE gpo.processed_at IS NULL
     """,
     "untriaged_investigations": UNTRIAGED_INVESTIGATIONS_QUERY,
     **{
@@ -84,33 +90,30 @@ PIPELINE_ORDER = [
 def get_pressure_map() -> dict:
     """Return each stage's (total queue depth, investigation queue depth)."""
     pressures = {}
+    conn = psycopg2.connect(DATABASE_URL)
     try:
-        conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cur = conn.cursor()
         for script, query in PRESSURE_QUERIES.items():
             try:
                 cur.execute(query)
                 row = cur.fetchone()
+                if row is None:
+                    raise RuntimeError("queue pressure query returned no row")
                 if len(row) >= 2:
                     # total, inv
                     pressures[script] = (row[0] or 0, row[1] or 0)
                 else:
                     pressures[script] = (row[0] or 0, 0)
+            except psycopg2.OperationalError:
+                raise
             except Exception as error:
-                if script == "untriaged_investigations":
-                    active_count = pressures.get("active_investigations", (0, 0))[0]
-                    print(
-                        "[Monitor] Cannot verify investigation triage state; "
-                        f"holding pipeline dispatch: {error}"
-                    )
-                    pressures[script] = (max(active_count, 1), 0)
-                else:
-                    pressures[script] = (0, 0)
+                raise RuntimeError(
+                    f"Unable to read pipeline queue pressure for {script}"
+                ) from error
         cur.close()
+    finally:
         conn.close()
-    except Exception as e:
-        print(f"[Monitor] DB connection error: {e}")
     return pressures
 
 
@@ -137,6 +140,14 @@ def _normalise_pressure(value) -> tuple[int, int]:
         investigation = value[1] if len(value) > 1 else 0
         return total or 0, investigation or 0
     return value or 0, 0
+
+
+def _launch_stage_process(script: str) -> subprocess.Popen:
+    worker_dir = os.path.dirname(os.path.abspath(__file__))
+    return subprocess.Popen(
+        [sys.executable, os.path.join(worker_dir, "tasks.py"), script],
+        cwd=worker_dir,
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -174,7 +185,7 @@ class StageScheduler:
         self._dispatch_since: dict[str, int] = {s: 0 for s in PIPELINE_ORDER}  # dispatches since last progress
         self._stuck_stages: set[str] = set()   # stages flagged as stuck
         # Refire guard: min ticks before re-dispatching the same stage
-        # (prevents flooding the SQLite queue with redundant tasks)
+        # (prevents starting redundant stage processes)
         self._REFIRE_MIN = {
             "2_scrape.py":         2,   # Scraping is fast per-item, OK to re-dispatch often
             "2a_video_scrape.py":  4,   # yt-dlp + whisper transcription takes a bit longer
@@ -187,10 +198,9 @@ class StageScheduler:
         }
         self._last_fired: dict[str, int] = {s: -999 for s in PIPELINE_ORDER}  # tick of last dispatch
         self._actions: dict[str, str] = {}
-        # active_tasks: script -> list of (task_id, dispatched_wall_time)
+        # active_tasks: script -> list of (process, dispatched_wall_time)
         self._active_tasks: dict[str, list[tuple]] = {s: [] for s in PIPELINE_ORDER}
-        # Max wall-clock seconds a task is allowed to be in STARTED/PENDING before
-        # we consider it stale and allow re-dispatch (prevents permanent lock on hung workers)
+        # Max wall-clock seconds before a stage process is terminated as hung.
         self._TASK_TIMEOUT = {
             "1_ingest.py":          300,
             "2_scrape.py":          120,
@@ -212,19 +222,29 @@ class StageScheduler:
                 continue
             timeout = self._TASK_TIMEOUT.get(script, 300)
             remaining = []
-            for task_id, dispatched_at in entries:
-                try:
-                    result = AsyncResult(task_id, app=app)
-                    if result.state in {"SUCCESS", "FAILURE", "REVOKED", "RETRY"}:
-                        continue  # terminal — drop
-                    if result.state == "STARTED" and (now - dispatched_at) > timeout:
-                        # Only a started task can be judged hung; PENDING may still be queued.
-                        print(f"  [Scheduler] Evicting stale {script} task {task_id[:8]}… "
-                              f"(state={result.state}, age={int(now-dispatched_at)}s > {timeout}s timeout)")
-                        continue  # drop so re-dispatch can happen
-                except Exception:
-                    pass  # if Celery backend is unreachable, keep the entry
-                remaining.append((task_id, dispatched_at))
+            for process, dispatched_at in entries:
+                return_code = process.poll()
+                if return_code is not None:
+                    if return_code != 0:
+                        print(
+                            f"  [Scheduler] {script} process exited with status "
+                            f"{return_code}."
+                        )
+                    continue
+                age = now - dispatched_at
+                if age > timeout:
+                    print(
+                        f"  [Scheduler] Terminating stale {script} process "
+                        f"(age={int(age)}s > {timeout}s timeout)."
+                    )
+                    process.terminate()
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                    continue
+                remaining.append((process, dispatched_at))
             self._active_tasks[script] = remaining
 
     def tick(self, pressures: dict) -> list[str]:
@@ -258,8 +278,7 @@ class StageScheduler:
 
         # ── Stuck-stage detector ─────────────────────────────────────────────
         # A stage is STUCK when it has been dispatched ≥3 times since the last
-        # time its queue depth decreased. This means Celery is consuming the
-        # task but the script itself is failing silently or hung.
+        # time its queue depth decreased, indicating repeated stage failures.
         STUCK_THRESHOLD = 3  # dispatches without progress before alerting
 
         def update_stuck(script, depth, did_dispatch):
@@ -294,6 +313,8 @@ class StageScheduler:
         if not strict_lock:
             for script in PIPELINE_ORDER:
                 self._actions[script] = f"  --  {'':16s}  [IDLE: no active investigation]"
+            for script in ("9_truth_evolution.py", "10_revalidation.py"):
+                self._actions[script] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
             self._actions["orchestrator"] = f"  --  {'':16s}  [IDLE: no active investigation]"
             return []
 
@@ -306,8 +327,8 @@ class StageScheduler:
             for script in PIPELINE_ORDER[1:9]:
                 self._actions[script] = f"  --  {'':16s}  [LOCKED: stage running]"
             self._actions["1_ingest.py"] = f"  --  {'':16s}  [LOCKED]"
-            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [IDLE]"
-            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [IDLE]"
+            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
+            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
             self._actions["orchestrator"] = f"  --  {'':16s}  [LOCKED: stage running]"
             return []
 
@@ -319,8 +340,8 @@ class StageScheduler:
                     f"{depth:4d}  {pressure_bar(depth):16s}  [WAIT: investigation triage]"
                 )
             self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
-            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
-            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+            self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
+            self._actions["10_revalidation.py"] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
             self._actions["orchestrator"] = f"  --  {'':16s}  [DISPATCH: triage required]"
             return ["orchestrator"]
 
@@ -398,7 +419,7 @@ class StageScheduler:
             self._cooldown[script] = base_cd
             if depth >= HIGH_THRESHOLD:
                 # Investigation work advances one stage task at a time.
-                burst_count = 1 if strict_lock else min(1 + BURST_EXTRA, 3)
+                burst_count = 1
                 for _ in range(burst_count):
                     do_dispatch(script)
                 action = (
@@ -418,14 +439,14 @@ class StageScheduler:
                 break
 
         self._actions["1_ingest.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
-        self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
-        self._actions["10_revalidation.py"] = f"  --  {'':16s}  [DISABLED: investigation-only]"
+        self._actions["9_truth_evolution.py"] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
+        self._actions["10_revalidation.py"] = f"  --  {'':16s}  [GLOBAL: separate maintenance]"
 
         # ── Stage 11 — OSINT Orchestrator (run whenever active investigations exist and no run is in flight) ─────────
         pipeline_work = any(
             pressures.get(script, (0, 0))[1] > 0
             for script in PIPELINE_ORDER[1:9]
-        )
+        ) or pressures.get("graph_projection_pending", (0, 0))[1] > 0
         pipeline_running = any(has_active(script) for script in PIPELINE_ORDER)
         if not pipeline_work and not pipeline_running and not self._orchestrator_running:
             to_dispatch.append("orchestrator")
@@ -501,14 +522,24 @@ def _run_osint_orchestrator(neo4j_driver=None):
         print(f"[Orchestrator] Error during tick: {e}")
 
 
+def _stop_stage_processes(scheduler: StageScheduler) -> None:
+    for entries in scheduler._active_tasks.values():
+        for process, _dispatched_at in entries:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+
+
 def _ensure_schema() -> None:
+    conn = psycopg2.connect(DATABASE_URL)
     try:
-        conn = psycopg2.connect(DATABASE_URL)
         conn.autocommit = True
         cur = conn.cursor()
-        print("[Startup] Running auto-migrations...")
-        
-        # Ensure investigation_leads has context column
+        print("[Startup] Verifying scheduler schema...")
         cur.execute("""
             DO $$
             BEGIN
@@ -535,23 +566,22 @@ def _ensure_schema() -> None:
         """)
         
         cur.close()
+    finally:
         conn.close()
-    except Exception as e:
-        print(f"[Startup] Failed to run schema auto-migrations: {e}")
 
 def main():
     print("=== AI Engine Pipeline Orchestrator (Smart Adaptive Dispatcher) ===")
     
     _ensure_schema()
+    scheduler = StageScheduler()
 
     def signal_handler(sig, frame):
-        print("\n[Orchestrator] Stopping. Note: kill Celery workers separately if needed.")
+        print("\n[Orchestrator] Stopping.")
+        _stop_stage_processes(scheduler)
         sys.exit(0)
 
     signal.signal(signal.SIGINT,  signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
-
-    scheduler = StageScheduler()
 
     print(f"[+] Smart dispatcher online. Tick interval: {TICK_INTERVAL}s")
     print(f"[+] Thresholds: LOW={LOW_THRESHOLD} | HIGH={HIGH_THRESHOLD} | OVERFLOW={OVERFLOW_THRESHOLD}")
@@ -562,12 +592,20 @@ def main():
             tick_start = time.time()
 
             # 1. Measure queue depths
-            pressures = get_pressure_map()
+            try:
+                pressures = get_pressure_map()
+            except psycopg2.OperationalError as error:
+                print(
+                    "[Monitor] Database unavailable; skipping dispatch and retrying "
+                    f"next tick: {error}"
+                )
+                time.sleep(TICK_INTERVAL)
+                continue
 
             # 2. Decide what to dispatch
             to_dispatch = scheduler.tick(pressures)
 
-            # 3. Dispatch to Celery (skip orchestrator — runs in-process)
+            # 3. Dispatch each eligible stage in its own supervised process.
             dispatched = []
             
             # The scheduler only releases orchestration when no investigation pipeline stage is queued or running.
@@ -582,10 +620,11 @@ def main():
                 
             for script in to_dispatch:
                 try:
-                    task = launch_pipeline_stage.delay(script)
-                    scheduler._active_tasks.setdefault(script, []).append((task.id, time.time()))
+                    stage_process = _launch_stage_process(script)
+                    scheduler._active_tasks.setdefault(script, []).append(
+                        (stage_process, time.time())
+                    )
                     dispatched.append(script)
-                    time.sleep(0.3)
                 except Exception as e:
                     print(f"  [Dispatch ERROR] {script}: {e}")
 
@@ -603,7 +642,8 @@ def main():
 
     except Exception as e:
         print(f"[Orchestrator] Fatal error: {e}")
-        signal_handler(None, None)
+        _stop_stage_processes(scheduler)
+        raise
 
 
 if __name__ == "__main__":

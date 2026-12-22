@@ -2,6 +2,8 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from worker import PRESSURE_QUERIES, StageScheduler
@@ -76,6 +78,31 @@ def test_public_feed_ingestion_is_not_dispatched_by_default(monkeypatch):
     assert "1_ingest.py" not in dispatched
     assert dispatched == []
     assert "no active investigation" in scheduler._actions["1_ingest.py"]
+    assert "[GLOBAL: separate maintenance]" in scheduler._actions["9_truth_evolution.py"]
+    assert "[GLOBAL: separate maintenance]" in scheduler._actions["10_revalidation.py"]
+
+
+def test_orchestrator_waits_for_active_graph_projection_outbox():
+    pressures = {
+        "active_investigations": (1, 1),
+        "untriaged_investigations": (0, 0),
+        "graph_projection_pending": (1, 1),
+        "2_scrape.py": (0, 0),
+        "2a_video_scrape.py": (0, 0),
+        "3_classification.py": (0, 0),
+        "4_extraction.py": (0, 0),
+        "5_resolution.py": (0, 0),
+        "6_deduplication.py": (0, 0),
+        "7_cross_reference.py": (0, 0),
+        "8_graph_mutation.py": (0, 0),
+        "9_truth_evolution.py": (0, 0),
+        "10_revalidation.py": (0, 0),
+    }
+
+    scheduler = StageScheduler()
+
+    assert scheduler.tick(pressures) == []
+    assert "pipeline work" in scheduler._actions["orchestrator"]
 
 
 def test_only_case_linked_queue_items_are_processed_by_default(monkeypatch):
@@ -140,7 +167,7 @@ def test_untriaged_investigation_runs_triage_before_queued_pipeline_stages():
     assert "WAIT: investigation triage" in scheduler._actions["2_scrape.py"]
 
 
-def test_unreadable_triage_state_holds_pipeline_dispatch(monkeypatch, capsys):
+def test_unreadable_queue_state_fails_closed_instead_of_reporting_empty(monkeypatch):
     class FakeCursor:
         query = ""
 
@@ -168,11 +195,8 @@ def test_unreadable_triage_state_holds_pipeline_dispatch(monkeypatch, capsys):
 
     monkeypatch.setattr(worker.psycopg2, "connect", lambda *_args, **_kwargs: FakeConnection())
 
-    pressures = worker.get_pressure_map()
-
-    assert pressures["active_investigations"] == (1, 0)
-    assert pressures["untriaged_investigations"] == (1, 0)
-    assert "holding pipeline dispatch" in capsys.readouterr().out
+    with pytest.raises(RuntimeError, match="Unable to read pipeline queue pressure"):
+        worker.get_pressure_map()
 
 
 def test_case_led_pipeline_finishes_video_scraping_before_classification(monkeypatch):
@@ -194,11 +218,9 @@ def test_case_led_pipeline_finishes_video_scraping_before_classification(monkeyp
 
 
 def test_case_led_pipeline_waits_for_current_stage_before_dispatching_next(monkeypatch):
-    monkeypatch.setattr(
-        worker, "AsyncResult", lambda *_args, **_kwargs: SimpleNamespace(state="STARTED")
-    )
+    process = SimpleNamespace(poll=lambda: None)
     scheduler = StageScheduler()
-    scheduler._active_tasks["2_scrape.py"] = [("in-flight", worker.time.time())]
+    scheduler._active_tasks["2_scrape.py"] = [(process, worker.time.time())]
     pressures = {
         "active_investigations": (1, 1),
         "2_scrape.py": (5, 5),
@@ -216,17 +238,46 @@ def test_case_led_pipeline_waits_for_current_stage_before_dispatching_next(monke
     assert scheduler.tick(pressures) == []
 
 
-def test_scheduler_keeps_old_pending_tasks_tracked_while_they_wait_in_broker(monkeypatch):
-    monkeypatch.setattr(
-        worker, "AsyncResult", lambda *_args, **_kwargs: SimpleNamespace(state="PENDING")
-    )
+def test_scheduler_terminates_stage_process_after_timeout(monkeypatch):
+    class FakeProcess:
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return None if not self.terminated else -15
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return -15
+
+    process = FakeProcess()
     scheduler = StageScheduler()
-    queued_task = (
-        "queued-task",
+    active_task = (
+        process,
         worker.time.time() - scheduler._TASK_TIMEOUT["2a_video_scrape.py"] - 1,
     )
-    scheduler._active_tasks["2a_video_scrape.py"] = [queued_task]
+    scheduler._active_tasks["2a_video_scrape.py"] = [active_task]
 
     scheduler._prune_completed_tasks()
 
-    assert scheduler._active_tasks["2a_video_scrape.py"] == [queued_task]
+    assert process.terminated
+    assert scheduler._active_tasks["2a_video_scrape.py"] == []
+
+
+def test_stage_process_runs_plain_task_runner_without_broker(monkeypatch):
+    calls = []
+    process = object()
+
+    def fake_popen(args, cwd):
+        calls.append((args, cwd))
+        return process
+
+    monkeypatch.setattr(worker.subprocess, "Popen", fake_popen)
+
+    assert worker._launch_stage_process("2_scrape.py") is process
+    args, cwd = calls[0]
+    assert args[1].endswith(os.path.join("ai_engine", "tasks.py"))
+    assert args[2] == "2_scrape.py"
+    assert cwd.endswith("ai_engine")

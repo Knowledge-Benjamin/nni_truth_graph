@@ -228,7 +228,7 @@ def _expand_person_queries(target: str, queries: list[str]) -> list[str]:
             for suffix in [
                 f'{q} profile',
                 f'{q} site:linkedin.com/in',
-                f'{q} -anitta -anita',
+                f'{q} news',
             ]:
                 if suffix not in seen:
                     expanded.append(suffix)
@@ -272,7 +272,7 @@ def _build_rule_based_triage(
             f'"{clean_target}"',
             f'"{clean_target}" profile',
             f'"{clean_target}" site:linkedin.com/in',
-            f'"{clean_target}" news -anitta -anita',
+            f'"{clean_target}" news',
         ]
     elif target_type == "DOMAIN":
         queries = [

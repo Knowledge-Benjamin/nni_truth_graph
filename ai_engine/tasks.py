@@ -1,9 +1,10 @@
 import os
 import sys
 import importlib
-from celery import shared_task
 from dotenv import load_dotenv
 import psycopg2
+
+INVESTIGATION_PIPELINE_LOCK_KEY = 824502601
 
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -136,6 +137,30 @@ def _connect_database(database_url):
     )
 
 
+def _try_investigation_pipeline_lock():
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        raise RuntimeError("DATABASE_URL is required before running investigation workers")
+
+    connection = _connect_database(database_url)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_try_advisory_xact_lock(%s)",
+                (INVESTIGATION_PIPELINE_LOCK_KEY,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError("Investigation pipeline lock query returned no result")
+        if not row[0]:
+            connection.close()
+            return None
+        return connection
+    except Exception:
+        connection.close()
+        raise
+
+
 def _has_active_investigations() -> bool:
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
@@ -186,27 +211,40 @@ def _next_investigation_stage() -> str | None:
         connection.close()
     return None
 
-@shared_task(bind=True)
-def launch_pipeline_stage(self, script_name: str):
+def launch_pipeline_stage(script_name: str):
     func_name = PIPELINE_ENTRYPOINTS.get(script_name)
     if not func_name:
-        raise ValueError(f"[Celery Worker] Unknown pipeline stage: {script_name}")
+        raise ValueError(f"[Pipeline Worker] Unknown pipeline stage: {script_name}")
     if script_name not in INVESTIGATION_PIPELINE_STAGES:
-        print(f"[Celery Worker] Skipping disabled non-investigation stage: {script_name}")
+        if script_name in {"9_truth_evolution.py", "10_revalidation.py"}:
+            print(
+                f"[Pipeline Worker] Skipping {script_name} from the investigation queue; "
+                "the global maintenance worker owns it."
+            )
+            return f"Skipped {script_name}: handled by global maintenance worker"
+        print(f"[Pipeline Worker] Skipping disabled non-investigation stage: {script_name}")
         return f"Skipped disabled non-investigation stage {script_name}"
     if not _has_active_investigations():
-        print(f"[Celery Worker] Skipping {script_name}: no active investigations")
+        print(f"[Pipeline Worker] Skipping {script_name}: no active investigations")
         return f"Skipped {script_name}: no active investigations"
     if _has_untriaged_investigations():
-        print(f"[Celery Worker] Skipping {script_name}: waiting for investigation triage")
+        print(f"[Pipeline Worker] Skipping {script_name}: waiting for investigation triage")
         return f"Skipped {script_name}: waiting for investigation triage"
     next_stage = _next_investigation_stage()
     if next_stage != script_name:
         reason = "no queued investigation stage" if next_stage is None else f"waiting for {next_stage}"
-        print(f"[Celery Worker] Skipping {script_name}: {reason}")
+        print(f"[Pipeline Worker] Skipping {script_name}: {reason}")
         return f"Skipped {script_name}: {reason}"
 
-    print(f"[Celery Worker] Executing investigation stage: {script_name}")
+    lock_connection = _try_investigation_pipeline_lock()
+    if lock_connection is None:
+        print(
+            f"[Pipeline Worker] Skipping {script_name}: another investigation "
+            "pipeline stage owns the global lock"
+        )
+        return f"Skipped {script_name}: another investigation pipeline stage is running"
+
+    print(f"[Pipeline Worker] Executing investigation stage: {script_name}")
 
     module_name = script_name.replace('.py', '')
     module_path = f"ai_engine.pipeline.{module_name}"
@@ -221,10 +259,13 @@ def launch_pipeline_stage(self, script_name: str):
         process_func()
         return f"Successfully executed {script_name} via {func_name}"
     except Exception as e:
-        print(f"[Celery Worker] Error executing {script_name}: {e}")
+        print(f"[Pipeline Worker] Error executing {script_name}: {e}")
         raise
+    finally:
+        lock_connection.close()
 
-@shared_task(bind=True)
-def run_tier3_ingestion(self):
-    print("[Celery Worker] Tier 3 public ingestion is disabled; investigations are the only work source.")
-    return "Skipped disabled public ingestion"
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: python tasks.py <pipeline-stage.py>")
+    launch_pipeline_stage(sys.argv[1])

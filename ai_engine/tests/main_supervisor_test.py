@@ -4,15 +4,35 @@ from ai_engine import main as main_module
 
 
 def test_main_does_not_start_workers_without_an_active_investigation(monkeypatch):
+    class FakeProcess:
+        args = ["maintenance_worker.py"]
+        returncode = 0
+
+        def __init__(self):
+            self.stopped = False
+
+        def poll(self):
+            return -1 if self.stopped else None
+
+        def terminate(self):
+            self.stopped = True
+
+        def wait(self):
+            return -1 if self.stopped else 0
+
+    processes = []
     popen_calls = []
+    def fake_popen(*args, **kwargs):
+        process = FakeProcess()
+        processes.append(process)
+        popen_calls.append((args, kwargs))
+        return process
+
     monkeypatch.setattr(main_module, "run_migrations", lambda: None)
     monkeypatch.setattr(main_module.os, "environ", dict(os.environ, DATABASE_URL="postgresql://test"))
     monkeypatch.setattr(main_module, "_has_active_investigations", lambda _: False)
-    monkeypatch.setattr(
-        main_module.subprocess,
-        "Popen",
-        lambda *args, **kwargs: popen_calls.append((args, kwargs)),
-    )
+    monkeypatch.setattr(main_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(main_module, "_stream_process", lambda *_: None)
     def interrupt(_):
         raise KeyboardInterrupt()
 
@@ -20,10 +40,12 @@ def test_main_does_not_start_workers_without_an_active_investigation(monkeypatch
 
     main_module.main()
 
-    assert popen_calls == []
+    assert len(popen_calls) == 1
+    assert popen_calls[0][0][0][-1] == "maintenance_worker.py"
+    assert processes[0].stopped
 
 
-def test_main_starts_single_worker_pair_for_active_investigation_then_stops_it(monkeypatch):
+def test_main_keeps_global_maintenance_running_without_investigations(monkeypatch):
     class FakeProcess:
         args = ["process"]
         returncode = 0
@@ -46,7 +68,7 @@ def test_main_starts_single_worker_pair_for_active_investigation_then_stops_it(m
 
     def fake_sleep(_):
         sleep_calls.append(True)
-        if len(sleep_calls) == 4:
+        if len(sleep_calls) == 3:
             raise KeyboardInterrupt()
 
     def fake_popen(args, **kwargs):
@@ -69,7 +91,7 @@ def test_main_starts_single_worker_pair_for_active_investigation_then_stops_it(m
     main_module.main()
 
     assert len(processes) == 2
-    assert processes[0].args[-2:] == ["-c", "1"]
+    assert processes[0].args[-1] == "maintenance_worker.py"
     assert processes[1].args[-1] == "worker.py"
     assert all(process.stopped for process in processes)
 
@@ -102,7 +124,7 @@ def test_main_preserves_workers_during_transient_database_connection_error(monke
 
     def fake_sleep(_):
         sleep_calls.append(True)
-        if len(sleep_calls) == 4:
+        if len(sleep_calls) == 3:
             raise KeyboardInterrupt()
 
     def fake_check(_):

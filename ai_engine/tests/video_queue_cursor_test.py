@@ -63,7 +63,7 @@ def test_video_queue_fetches_row_before_cursor_closes(monkeypatch):
     assert any("No video URLs in queue" in message for message in messages)
 
 
-def test_video_queue_database_errors_are_reported_to_celery(monkeypatch):
+def test_video_queue_database_errors_are_reported_to_process_supervisor(monkeypatch):
     database_error = video_scraper.psycopg2.InterfaceError("database unavailable")
     connection = FakeConnection(FakeCursor(execute_error=database_error))
     monkeypatch.setattr(video_scraper.psycopg2, "connect", lambda *_args, **_kwargs: connection)

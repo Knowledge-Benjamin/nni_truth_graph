@@ -293,7 +293,7 @@ The daily operations of the engineering and business teams correspond directly t
 ```
 
 ### Summary of Daily Tasks:
-1.  **Queue Pressure Tuning (`worker.py`):** Monitor Celery backlog queries across raw URLs, articles, and extraction queues to prevent pipeline bottlenecks.
+1.  **Queue Pressure Tuning (`worker.py`):** Monitor PostgreSQL queue-depth queries across raw URLs, articles, and extraction queues to prevent pipeline bottlenecks.
 2.  **Inference Server Monitoring (`llm_router.py`):** Ensure the self-hosted Ollama backend (`OLLAMA_BASE_URL`) or local vLLM nodes process requests within the 900-second timeout limit.
 3.  **Media & Translation Pipeline Maintenance:** Update scrapers in `2a_video_scrape.py` for social video platforms and check Sunbird AI translation connectivity.
 4.  **Entity Cache Pre-Warming:** Pre-load Neo4j entity names into memory to maintain 99.8% LRU cache hits in `entity_disambiguator.py`.

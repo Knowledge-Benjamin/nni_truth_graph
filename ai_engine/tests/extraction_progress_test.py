@@ -99,3 +99,35 @@ def test_transcripts_and_visual_narratives_are_not_reported_as_verbatim_source()
     assert translated_transcript["origin"] == "TRANSLATED_TRANSCRIPT"
     assert visual_narrative["verbatim"] is False
     assert visual_narrative["origin"] == "MODEL_GENERATED_VISUAL_NARRATIVE"
+
+
+def test_extraction_rejects_empty_or_missing_claims_but_accepts_empty_claim_array():
+    import pytest
+
+    with pytest.raises(ValueError, match="claims array"):
+        MODULE.parse_extraction_claims("{}")
+    with pytest.raises(ValueError, match="claims array"):
+        MODULE.parse_extraction_claims('{"result": "no claims key"}')
+
+    assert MODULE.parse_extraction_claims('{"claims": []}') == []
+
+
+def test_extraction_rejects_provider_fallback_without_text(monkeypatch):
+    monkeypatch.setattr(MODULE.groq_pool, "extract_text_from_response", lambda _response: None)
+
+    import pytest
+
+    with pytest.raises(ValueError, match="Unable to extract text"):
+        MODULE.parse_extraction_response({})
+
+
+def test_extraction_parses_valid_claims():
+    claims = MODULE.parse_extraction_claims(
+        '{"claims": [{"subject": "Riverside Council", '
+        '"claim_statement": "Riverside Council approved the 2024 budget.", '
+        '"predicate": "APPROVED", "is_verifiable": true, '
+        '"extraction_confidence": 0.9, "epistemic_domain": "EMPIRICAL"}]}'
+    )
+
+    assert len(claims) == 1
+    assert claims[0].subject == "Riverside Council"

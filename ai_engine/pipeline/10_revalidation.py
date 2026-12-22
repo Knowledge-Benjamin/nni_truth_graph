@@ -19,7 +19,6 @@ import psycopg2
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 from urllib.parse import urlsplit
-from neo4j import GraphDatabase
 from dotenv import load_dotenv
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
@@ -33,15 +32,12 @@ load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '../../ai_engine
 
 from ai_engine.core.logger import get_printer
 from ai_engine.core.epistemic_trust import EpistemicTrustScorer
+from ai_engine.core.graph_projection import enqueue_graph_projection_event
 print = get_printer(10)  # Green
 
 DATABASE_URL   = os.getenv("DATABASE_URL")
-NEO4J_URI      = os.getenv("NEO4J_URI", "bolt://localhost:7687")
-NEO4J_USER     = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "password")
 SERPER_API_KEY = os.getenv("SERPER_API_KEY")
 
-neo4j_driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
 _scorer = EpistemicTrustScorer()
 
 SERPER_URL                 = "https://google.serper.dev/search"
@@ -236,12 +232,8 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
             last_revalidated_at = CURRENT_TIMESTAMP
         WHERE id = %s
     """, (new_score, claim_id))
-    with neo4j_driver.session() as session:
-        session.run("""
-            MATCH (c:Claim {id: $claim_id})
-            SET c.epistemic_score = $score
-        """, claim_id=str(claim_id), score=new_score)
 
+    lifecycle = None
     if candidate_count:
         print(
             f"      -> {candidate_count} search candidate(s) discovered; snippets remain unverified. "
@@ -262,15 +254,18 @@ def revalidate_claim(pg_cur, claim_id: int, subject: str,
                 SET lifecycle = 'STALE'
                 WHERE id = %s
             """, (claim_id,))
-            with neo4j_driver.session() as session:
-                session.run("""
-                    MATCH (c:Claim {id: $cid})
-                    SET c.lifecycle = 'STALE'
-                """, cid=str(claim_id))
+            lifecycle = "STALE"
             print(f"      -> STALE after {days_old} days with no recent corroboration.")
         else:
             print(f"      -> No search candidates. Evidence/routing score: {new_score:.3f}.")
 
+    enqueue_graph_projection_event(pg_cur, claim_id, {
+        "event_type": "CLAIM_REVALIDATION",
+        "claim_id": claim_id,
+        "score": new_score,
+        "lifecycle": lifecycle,
+        "revalidated_at": datetime.now(timezone.utc).isoformat(),
+    })
     time.sleep(1.5)  # Serper rate limit
 
 
@@ -314,7 +309,7 @@ def revalidation_sweep():
 
     except Exception as e:
         print(f"[Stage 10 ERROR] {e}")
-        return 0
+        raise
 
 
 def run_revalidation_daemon():
@@ -326,10 +321,10 @@ def run_revalidation_daemon():
         print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] "
               f"Revalidation cycle done. {count} claims checked.")
     except KeyboardInterrupt:
-        neo4j_driver.close()
         print("Stopping Revalidation Daemon.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 
 if __name__ == "__main__":

@@ -20,7 +20,8 @@ function createPool(state) {
                         query.startsWith('-- Apply investigation scope') ||
                         query.startsWith('-- Add tenant member roles') ||
                         query.startsWith('-- Add reversible organization') ||
-                        query.startsWith('-- Add technical review retry support')) {
+                        query.startsWith('-- Add technical review retry support') ||
+                        query.startsWith('-- Durable, retryable projection')) {
                         state.postgresSql.push(query);
                     }
                     return { rows: [], rowCount: 0 };
@@ -68,9 +69,10 @@ test('server and AI engine share versioned PostgreSQL and Neo4j migrations', asy
         '0003_organization_roles_and_invites',
         '0004_organization_lifecycle',
         '0005_human_review_retry',
-        'neo4j:0001_core',
+        '0006_graph_projection_outbox',
+        'neo4j:0004_graph_identity_constraints',
     ]);
-    assert.equal(state.postgresSql.length, 5);
+    assert.equal(state.postgresSql.length, 6);
     assert.match(state.postgresSql[1], /ADD COLUMN IF NOT EXISTS objective TEXT/);
     assert.match(state.postgresSql[1], /ADD COLUMN IF NOT EXISTS investigation_id INTEGER/);
     assert.match(state.postgresSql[1], /raw_urls_investigation_scope_fk/);
@@ -81,6 +83,22 @@ test('server and AI engine share versioned PostgreSQL and Neo4j migrations', asy
     assert.match(state.postgresSql[2], /WHERE used = FALSE AND email IS NULL/);
     assert.match(state.postgresSql[3], /status IN \('active', 'suspended', 'archived'\)/);
     assert.match(state.postgresSql[4], /CHECK \(decision IN \('APPROVE', 'REJECT', 'RETRACT', 'RETRY'\)\)/);
-    assert.equal(state.neo4jStatements.length, 11);
+    assert.match(state.postgresSql[5], /CREATE TABLE IF NOT EXISTS graph_projection_outbox/);
+    assert.match(state.postgresSql[5], /next_attempt_at/);
+    assert.equal(state.neo4jStatements.length, 15);
+    assert.ok(state.neo4jStatements.includes('DROP INDEX claim_epistemic_idx IF EXISTS'));
+    assert.ok(state.neo4jStatements.includes('DROP CONSTRAINT entity_id IF EXISTS'));
+    assert.ok(state.neo4jStatements.some((statement) =>
+        statement.startsWith('CREATE CONSTRAINT investigation_id IF NOT EXISTS')
+    ));
+    assert.ok(state.neo4jStatements.some((statement) =>
+        statement.startsWith('CREATE CONSTRAINT entity_name IF NOT EXISTS')
+    ));
+    assert.ok(state.neo4jStatements.includes(
+        'CREATE INDEX claim_epistemic_idx IF NOT EXISTS FOR (c:Claim) ON (c.epistemic_score)'
+    ));
+    assert.ok(state.neo4jStatements.some((statement) =>
+        statement.startsWith('CREATE VECTOR INDEX entity_embedding_idx IF NOT EXISTS')
+    ));
     assert.equal(state.releases, 2);
 });

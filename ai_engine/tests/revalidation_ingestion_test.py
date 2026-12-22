@@ -1,5 +1,6 @@
 import importlib
 import json
+from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
@@ -130,3 +131,86 @@ def test_revalidation_appends_discovery_when_url_is_already_queued(monkeypatch):
     assert discovery["snippet"] == snippet
     assert discovery["url"] == "https://evidence.example/notice"
     assert cursor.parameters[update_index][1] == discovery["url"]
+
+
+def test_revalidation_updates_postgres_and_queues_stale_graph_projection(monkeypatch):
+    revalidation = importlib.import_module("ai_engine.pipeline.10_revalidation")
+
+    class RevalidationCursor(FakeCursor):
+        def __init__(self):
+            super().__init__()
+            self.rows = []
+
+        def execute(self, query, params=None):
+            super().execute(query, params)
+            if "SELECT ec.extraction_confidence" in query:
+                self._row = (0.9, 0.8, datetime.now(timezone.utc) - timedelta(days=100))
+            elif "SELECT cc.discovered_at" in query:
+                self.rows = []
+            elif "SELECT COUNT(*)" in query:
+                self._row = (0,)
+
+        def fetchall(self):
+            return self.rows
+
+    cursor = RevalidationCursor()
+    monkeypatch.setattr(revalidation, "serper_search", lambda _: [])
+    monkeypatch.setattr(revalidation.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        revalidation,
+        "_scorer",
+        Mock(
+            calculate_evidence_routing_score=Mock(return_value=0.42),
+            source_tier_for_reliability=Mock(return_value="HIGH"),
+        ),
+    )
+
+    revalidation.revalidate_claim(
+        cursor,
+        42,
+        "Subject",
+        "HAS_STATUS",
+        "Object",
+        datetime.now(timezone.utc) - timedelta(days=100),
+    )
+
+    assert any("SET epistemic_score = %s" in query for query in cursor.queries)
+    assert any("SET lifecycle = 'STALE'" in query for query in cursor.queries)
+    event_query_index = next(
+        index for index, query in enumerate(cursor.queries)
+        if "INSERT INTO graph_projection_outbox" in query
+    )
+    event = json.loads(cursor.parameters[event_query_index][1])
+    assert event["event_type"] == "CLAIM_REVALIDATION"
+    assert event["claim_id"] == 42
+    assert event["score"] == 0.42
+    assert event["lifecycle"] == "STALE"
+
+
+def test_revalidation_runner_surfaces_sweep_failure_to_maintenance_scheduler(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    revalidation = importlib.import_module("ai_engine.pipeline.10_revalidation")
+    failure = RuntimeError("search provider unavailable")
+    monkeypatch.setattr(
+        revalidation,
+        "revalidation_sweep",
+        lambda: (_ for _ in ()).throw(failure),
+    )
+
+    with pytest.raises(RuntimeError, match="search provider unavailable"):
+        revalidation.run_revalidation_daemon()
+
+
+def test_revalidation_sweep_does_not_report_database_failure_as_empty(monkeypatch):
+    monkeypatch.setattr(GraphDatabase, "driver", lambda *args, **kwargs: Mock())
+    revalidation = importlib.import_module("ai_engine.pipeline.10_revalidation")
+    monkeypatch.setattr(
+        revalidation.psycopg2,
+        "connect",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("database unavailable")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        revalidation.revalidation_sweep()

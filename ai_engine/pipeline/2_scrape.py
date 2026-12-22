@@ -453,6 +453,7 @@ def scraper_worker(worker_id):
         conn.close()
     except Exception as fatal_e:
         print(f"[FATAL W-{worker_id}] {fatal_e}")
+        raise
 
 def process_scraping_queue():
     """
@@ -500,6 +501,7 @@ def process_scraping_queue():
         print("Stopping Scraper Engine.")
     except Exception as e:
         print(f"Fatal orchestration error: {e}")
+        raise
 
 if __name__ == "__main__":
     process_scraping_queue()

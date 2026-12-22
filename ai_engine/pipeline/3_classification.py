@@ -130,6 +130,7 @@ def classification_worker(worker_id):
                     time.sleep(2)
     except Exception as fatal_e:
         print(f"[FATAL W-{worker_id}] {fatal_e}")
+        raise
 
 def process_classification_queue():
     print(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Starting Stage 3: Semantic Classification Engine (Single Pass)")
@@ -192,6 +193,7 @@ def process_classification_queue():
         print("Stopping Classification Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 if __name__ == "__main__":
     process_classification_queue()

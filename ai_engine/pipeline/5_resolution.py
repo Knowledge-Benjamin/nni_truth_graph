@@ -109,6 +109,7 @@ def _close_neo4j_driver() -> None:
 llm_client   = groq_pool
 # Embedding-heavy provenance checks; external APIs may throttle at this concurrency.
 MAX_WORKERS = 10
+RESOLUTION_STALE_AFTER_SECONDS = 540
 
 WAYBACK_CDX = os.getenv(
     "WAYBACK_CDX_URL",
@@ -523,7 +524,6 @@ def _claim_resolution_item():
 def _complete_resolution_item(
     claim_id: int,
     new_score: float,
-    status: str,
     original_url: str | None,
     original_name: str,
     original_date: datetime | None,
@@ -537,12 +537,12 @@ def _complete_resolution_item(
             cur.execute("""
                 UPDATE extracted_claims
                 SET epistemic_score = %s,
-                    status = %s,
+                    status = 'PROCESSING',
                     pipeline_stage = 'STAGE_6_DEDUP',
                     resolution_started_at = NULL
                 WHERE id = %s
                   AND pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
-            """, (new_score, status, claim_id))
+            """, (new_score, claim_id))
             if cur.rowcount != 1:
                 raise RuntimeError(f"Claim {claim_id} is no longer owned by Stage 5")
 
@@ -633,9 +633,10 @@ def _recover_stale_resolution_items() -> int:
                   AND extracted_claims.pipeline_stage = 'STAGE_4_RESOLUTION_IN_PROGRESS'
                   AND (
                     extracted_claims.resolution_started_at IS NULL
-                    OR extracted_claims.resolution_started_at < NOW() - INTERVAL '90 minutes'
+                    OR extracted_claims.resolution_started_at
+                        < NOW() - (%s * INTERVAL '1 second')
                   )
-            """)
+            """, (RESOLUTION_STALE_AFTER_SECONDS,))
             recovered = cur.rowcount
         pg_conn.commit()
         return recovered
@@ -794,7 +795,6 @@ def resolution_worker(worker_id: int):
             _complete_resolution_item(
                 claim_id,
                 new_score,
-                routing if routing != "AUTO_APPROVE" else "PROCESSING",
                 original_url,
                 original_name,
                 original_date,
@@ -870,6 +870,7 @@ def process_resolution_queue():
         print("Stopping Resolution Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
     finally:
         try:
             _close_neo4j_driver()

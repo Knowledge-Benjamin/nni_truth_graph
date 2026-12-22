@@ -466,6 +466,7 @@ def cross_ref_worker(worker_id: int):
                     time.sleep(10)
     except Exception as fatal:
         print(f"[FATAL W-{worker_id}] {fatal}")
+        raise
 
 
 def process_cross_ref_queue():
@@ -523,6 +524,7 @@ def process_cross_ref_queue():
         print("Stopping Cross-Reference Engine.")
     except Exception as e:
         print(f"Fatal error: {e}")
+        raise
 
 
 if __name__ == "__main__":

@@ -1,6 +1,9 @@
 import importlib
+import os
+import sys
 from unittest.mock import patch
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 resolution = importlib.import_module("ai_engine.pipeline.5_resolution")
 
@@ -69,3 +72,52 @@ def test_failed_claim_can_be_released_using_a_fresh_connection(monkeypatch):
     assert "STAGE_4_RESOLUTION'" in connection.cursor_obj.executed[0][0]
     assert connection.commits == 1
     assert connection.closed == 1
+
+
+def test_completed_resolution_advances_as_processing_for_stage_six(monkeypatch):
+    connection = FakeConnection()
+    monkeypatch.setattr(resolution, "DATABASE_URL", "postgresql://test")
+    monkeypatch.setattr(resolution.psycopg2, "connect", lambda _: connection)
+    monkeypatch.setattr(resolution, "record_claim_assessment", lambda *args, **kwargs: None)
+
+    resolution._complete_resolution_item(
+        17,
+        0.9,
+        "https://example.test/article",
+        "Example",
+        None,
+        True,
+        "ORIGINAL",
+        {
+            "matched_claim_id": None,
+            "similarity": 0.0,
+            "stance_method": "test",
+            "stance_model_version": "test",
+            "stance_prompt_version": "test",
+        },
+    )
+
+    query, params = connection.cursor_obj.executed[0]
+    assert "status = 'PROCESSING'" in query
+    assert "pipeline_stage = 'STAGE_6_DEDUP'" in query
+    assert params == (0.9, 17)
+    assert connection.commits == 1
+    assert connection.closed == 1
+
+
+def test_stale_resolution_recovery_precedes_supervisor_process_timeout(monkeypatch):
+    import worker
+
+    connection = FakeConnection()
+    monkeypatch.setattr(resolution, "DATABASE_URL", "postgresql://test")
+    monkeypatch.setattr(resolution.psycopg2, "connect", lambda _: connection)
+
+    recovered = resolution._recover_stale_resolution_items()
+
+    query, params = connection.cursor_obj.executed[0]
+    assert recovered == 1
+    assert "INTERVAL '1 second'" in query
+    assert params == (resolution.RESOLUTION_STALE_AFTER_SECONDS,)
+    assert resolution.RESOLUTION_STALE_AFTER_SECONDS < (
+        worker.StageScheduler()._TASK_TIMEOUT["5_resolution.py"]
+    )

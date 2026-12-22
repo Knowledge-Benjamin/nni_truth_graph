@@ -41,13 +41,8 @@ Graceful degradation
 
 from __future__ import annotations
 
-import os
 import re
-import math
-import time
 import threading
-import queue
-import atexit
 import requests
 from collections import OrderedDict
 from typing import Optional
@@ -105,14 +100,6 @@ _ALIAS_TABLE: dict[str, str] = {
 }
 
 
-# ── Cosine similarity (pure Python, no numpy required) ───────────────────────
-def _cosine(a: list[float], b: list[float]) -> float:
-    dot   = sum(x * y for x, y in zip(a, b))
-    mag_a = math.sqrt(sum(x * x for x in a))
-    mag_b = math.sqrt(sum(y * y for y in b))
-    return dot / (mag_a * mag_b) if mag_a and mag_b else 0.0
-
-
 # ── Thread-safe LRU cache ─────────────────────────────────────────────────────
 class _LRUCache:
     """Thread-safe LRU dict with a fixed max size."""
@@ -162,11 +149,8 @@ class EntityDisambiguator:
         self._groq    = groq_pool
         self._embed   = embed_fn
         self._cache   = _LRUCache(CACHE_MAX_SIZE)
-        self._lock    = threading.Lock()   # guards _neo4j entity snapshot refresh
-
-        # Snapshot of known canonical entities for fast pre-filter
-        self._known_entities: list[str] = []
-        self._known_embeddings: dict[str, list[float]] = {}
+        self._embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._embedding_lock = threading.Lock()
         self._snapshot_loaded = False
 
         print("[EntityDisambiguator] Initialised.")
@@ -218,7 +202,6 @@ class EntityDisambiguator:
             for name in names:
                 norm = self._preprocess(name)
                 self._cache.set(norm, name)   # canonical = existing name
-            self._known_entities = names
             self._snapshot_loaded = True
             print(f"[EntityDisambiguator] Cache warmed with {len(names)} existing entities.")
         except Exception as exc:
@@ -265,47 +248,72 @@ class EntityDisambiguator:
 
     # ── Signal 2: Neo4j embedding similarity ─────────────────────────────────
 
+    def embedding_for(self, name: str) -> Optional[list[float]]:
+        """Return a cached 768-dimensional entity embedding for graph projection."""
+        if not self._embed:
+            return None
+
+        key = self._preprocess(name)
+        with self._embedding_lock:
+            cached = self._embedding_cache.get(key)
+            if cached is not None:
+                self._embedding_cache.move_to_end(key)
+                return cached
+
+        try:
+            embedding = self._embed(key)
+            if embedding is None:
+                return None
+            vector = [float(value) for value in embedding]
+            if len(vector) != 768:
+                print(
+                    f"  [Disambig·Embedding] Expected 768 dimensions for '{key}', "
+                    f"received {len(vector)}."
+                )
+                return None
+        except Exception as exc:
+            print(f"  [Disambig·Embedding] Non-fatal error for '{key}': {exc}")
+            return None
+
+        with self._embedding_lock:
+            self._embedding_cache[key] = vector
+            self._embedding_cache.move_to_end(key)
+            if len(self._embedding_cache) > CACHE_MAX_SIZE:
+                self._embedding_cache.popitem(last=False)
+        return vector
+
     def _signal_neo4j(self, name: str) -> Optional[str]:
         """
-        Embed `name` and compare against all Neo4j Entity embeddings.
-        Returns the canonical name of the best match if cosine ≥ NEO4J_SIM_THRESHOLD.
+        Query the Neo4j Entity vector index for the nearest canonical name.
         """
         if not self._neo4j or not self._embed or not _NEO4J_AVAILABLE:
             return None
         try:
-            query_emb = self._embed(name)
+            query_emb = self.embedding_for(name)
             if query_emb is None:
                 return None
 
-            # Load embedding snapshot once per process lifecycle
             if not self._snapshot_loaded:
                 self.warm_cache()
 
             with self._neo4j.session() as session:
-                records = session.run("""
-                    MATCH (e:Entity)
-                    WHERE e.embedding IS NOT NULL
-                    RETURN e.name AS name, e.embedding AS emb
-                    LIMIT 5000
-                """).data()
+                record = session.run("""
+                    CALL db.index.vector.queryNodes(
+                        'entity_embedding_idx', 5, $embedding
+                    )
+                    YIELD node, score
+                    WHERE node.name IS NOT NULL AND score >= $threshold
+                    RETURN node.name AS name, score
+                    ORDER BY score DESC
+                    LIMIT 1
+                """, embedding=query_emb, threshold=NEO4J_SIM_THRESHOLD).single()
 
-            best_sim  = 0.0
-            best_name = None
-            for rec in records:
-                emb = rec.get("emb")
-                if not emb or len(emb) != len(query_emb):
-                    continue
-                sim = _cosine(query_emb, emb)
-                if sim > best_sim:
-                    best_sim  = sim
-                    best_name = rec["name"]
-
-            if best_sim >= NEO4J_SIM_THRESHOLD and best_name:
+            if record and record.get("name"):
                 print(
-                    f"  [Disambig·Neo4j] '{name}' → '{best_name}' "
-                    f"(sim={best_sim:.4f})"
+                    f"  [Disambig·Neo4j] '{name}' → '{record['name']}' "
+                    f"(sim={record['score']:.4f})"
                 )
-                return best_name
+                return record["name"]
 
         except Exception as exc:
             print(f"  [Disambig·Neo4j] Non-fatal error: {exc}")
@@ -366,9 +374,6 @@ class EntityDisambiguator:
                         f"({description[:60]})"
                     )
                     
-                    # NEW: Trigger Tier 2 active ingestion for novel entity
-                    self._spawn_background_ingestion(canonical)
-                    
                     return canonical
 
             # Soft: if nothing matches well, don't guess
@@ -383,29 +388,7 @@ class EntityDisambiguator:
 
 
     def _signal_wikidata(self, name: str) -> Optional[str]:
-        # Enqueue the name to be processed asynchronously
-        # so it doesn't block the worker pipeline.
-        _wikidata_queue.put(name)
-        return None
-    def _spawn_background_ingestion(self, canonical_name: str):
-        """
-        Dynamically trigger a Tier 2 background Wikipedia ingestion for a novel entity.
-        This runs in a detached thread to prevent blocking the Stage 8 mutation loop.
-        """
-        def run_seed():
-            import sys
-            import os
-            project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../'))
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-            try:
-                from scripts.seed_wikipedia_base_layer import seed_worker
-                print(f"  [Disambig·Tier2] Triggering active Wikipedia ingestion for novel entity: {canonical_name}")
-                seed_worker(canonical_name)
-            except Exception as e:
-                print(f"  [Disambig·Tier2] Failed to spawn Wikipedia fetch for {canonical_name}: {e}")
-                
-        threading.Thread(target=run_seed, daemon=True).start()
+        return self._process_wikidata_inline(name)
 
     # ── Signal 4: LLM arbitration ─────────────────────────────────────────────
 
@@ -457,35 +440,6 @@ _instance_lock = threading.Lock()
 
 
 
-_wikidata_queue = queue.Queue()
-_wikidata_worker_thread = None
-
-def _wikidata_worker_loop():
-    while True:
-        try:
-            name = _wikidata_queue.get(timeout=1.0)
-        except queue.Empty:
-            continue
-            
-        if name is None:
-            break
-            
-        try:
-            if _instance is not None:
-                _instance._process_wikidata_inline(name)
-        except Exception as e:
-            print(f"  [Wikidata Queue] Error: {e}")
-        finally:
-            _wikidata_queue.task_done()
-            time.sleep(10)
-
-def drain_wikidata_queue():
-    global _wikidata_worker_thread
-    if _wikidata_worker_thread and _wikidata_worker_thread.is_alive():
-        if not _wikidata_queue.empty():
-            print(f"  [Wikidata Queue] Waiting for {_wikidata_queue.qsize()} background requests to finish...")
-        _wikidata_queue.put(None)
-        _wikidata_worker_thread.join(timeout=60)
 def get_disambiguator(
     neo4j_driver=None,
     groq_pool=None,
@@ -506,10 +460,4 @@ def get_disambiguator(
                     embed_fn=embed_fn,
                 )
                 _instance.warm_cache()
-
-                global _wikidata_worker_thread
-                if _wikidata_worker_thread is None or not _wikidata_worker_thread.is_alive():
-                    _wikidata_worker_thread = threading.Thread(target=_wikidata_worker_loop, daemon=False)
-                    _wikidata_worker_thread.start()
-                    atexit.register(drain_wikidata_queue)
     return _instance

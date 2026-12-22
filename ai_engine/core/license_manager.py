@@ -131,9 +131,7 @@ def apply_license_key(pg_conn, signed_jwt: str) -> dict:
         raise ValueError("LICENSE_PUB_KEY not configured on this appliance.")
         
     try:
-        # In a real setup, you use algorithms=["RS256"] and a real RSA public key
-        # Here we use HS256 for symmetric demonstration if RSA is not provided
-        payload = jwt.decode(signed_jwt, LICENSE_PUB_KEY, algorithms=["HS256", "RS256"])
+        payload = jwt.decode(signed_jwt, LICENSE_PUB_KEY, algorithms=["RS256"])
         
         credits_to_add = payload.get("credits", 0)
         valid_until = payload.get("exp_date", None)  # Optional expiration

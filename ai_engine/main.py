@@ -64,22 +64,6 @@ def _start_worker_processes(working_directory):
     processes = {}
     try:
         print("[AI Engine] Active investigation found. Starting sequential workers...")
-        celery_process = subprocess.Popen(
-            [
-                sys.executable, "-m", "celery", "-A", "celery_app", "worker",
-                "-l", "info", "--pool=threads", "-c", "1",
-            ],
-            cwd=working_directory,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        processes["Celery worker"] = celery_process
-        _stream_process(celery_process, "Celery")
-
-        time.sleep(SUPERVISOR_POLL_INTERVAL)
-        if celery_process.poll() is not None:
-            raise subprocess.CalledProcessError(celery_process.returncode, celery_process.args)
-
         dispatcher_process = subprocess.Popen(
             [sys.executable, "worker.py"],
             cwd=working_directory,
@@ -93,6 +77,18 @@ def _start_worker_processes(working_directory):
         if processes:
             _stop_worker_processes(processes)
         raise
+
+
+def _start_maintenance_process(working_directory):
+    print("[AI Engine] Starting global Stage 9/10 maintenance scheduler...")
+    process = subprocess.Popen(
+        [sys.executable, "maintenance_worker.py"],
+        cwd=working_directory,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    _stream_process(process, "Maintenance")
+    return process
 
 
 def _stop_worker_processes(processes):
@@ -114,7 +110,9 @@ def main():
     if not database_url:
         raise RuntimeError("DATABASE_URL is required to supervise investigation workers")
     processes = {}
+    maintenance_process = None
     try:
+        maintenance_process = _start_maintenance_process(working_directory)
         while True:
             try:
                 active_investigations = _has_active_investigations(database_url)
@@ -135,12 +133,20 @@ def main():
                 return_code = process.poll()
                 if return_code is not None:
                     raise subprocess.CalledProcessError(return_code, process.args, label)
+            if maintenance_process.poll() is not None:
+                raise subprocess.CalledProcessError(
+                    maintenance_process.returncode,
+                    maintenance_process.args,
+                    "Global maintenance scheduler",
+                )
             time.sleep(SUPERVISOR_POLL_INTERVAL)
     except KeyboardInterrupt:
         print("\n[AI Engine] Received shutdown signal.")
     finally:
         if processes:
             _stop_worker_processes(processes)
+        if maintenance_process is not None:
+            _stop_worker_processes({"Global maintenance scheduler": maintenance_process})
 
 
 if __name__ == "__main__":

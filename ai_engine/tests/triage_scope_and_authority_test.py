@@ -1,6 +1,7 @@
 from ai_engine.orchestrator.triage import (
     TriageResult,
     _build_rule_based_triage,
+    _expand_person_queries,
     persist_triage,
     triage_target,
 )
@@ -173,3 +174,13 @@ def test_persist_triage_does_not_overwrite_analyst_goal_type():
     assert persisted_findings["target_type"] == "EVENT"
     assert persisted_findings["target_type_source"] == "ANALYST"
     assert persisted_findings["target_type_override"] == "EVENT"
+
+
+def test_person_search_queries_are_target_agnostic():
+    target = "Riverside Council"
+    expanded = _expand_person_queries(target, [f'"{target}"'])
+    fallback = _build_rule_based_triage(target, None, [], target_type_override="PERSON")
+
+    assert all("-anitta" not in query.lower() and "-anita" not in query.lower() for query in expanded)
+    assert all("-anitta" not in query.lower() and "-anita" not in query.lower() for query in fallback.initial_queries)
+    assert any("news" in query for query in expanded)
