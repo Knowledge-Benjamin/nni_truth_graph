@@ -1,103 +1,96 @@
 import React, { useState } from 'react';
 import { Network, ShieldCheck } from 'lucide-react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { authApi } from '../api/auth';
 
 export default function Login() {
-    const location = useLocation();
-    const navigate = useNavigate();
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
-    const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
+    const [error, setError] = useState('');
+    const navigate = useNavigate();
+    const location = useLocation();
 
-    const handleSubmit = async event => {
-        event.preventDefault();
+    const from = location.state?.from?.pathname || '/investigations';
+
+    const handleSubmit = async (e) => {
+        e.preventDefault();
         setError('');
+        if (!email.trim() || !password) {
+            setError('Email and password are required.');
+            return;
+        }
         setLoading(true);
         try {
-            await authApi.login(email, password);
-            const from = location.state?.from;
-            const returnTo =
-                from?.pathname?.startsWith('/') &&
-                !from.pathname.startsWith('//')
-                    ? `${from.pathname}${from.search || ''}${from.hash || ''}`
-                    : '/investigations';
-            navigate(returnTo, { replace: true });
+            await authApi.login(email.trim().toLowerCase(), password);
+            navigate(from, { replace: true });
         } catch (err) {
-            setError(
-                err.message || 'Sign in failed. Check your details and try again.'
-            );
+            setError(err.message || 'Login failed. Check your credentials.');
         } finally {
             setLoading(false);
         }
     };
 
     return (
-        <main className="auth-page">
-            <section className="auth-card" aria-labelledby="login-title">
+        <div className="auth-page">
+            <div className="auth-card">
                 <div className="auth-brand">
-                    <span className="app-logo">
+                    <div className="app-logo" style={{ display: 'grid', placeItems: 'center', width: 32, height: 32, borderRadius: 10, background: 'var(--grad-primary)', color: '#fff' }}>
                         <Network size={16} />
-                    </span>
-                    <span>Truth Workbench</span>
+                    </div>
+                    Truth Workbench
                 </div>
 
-                <p className="auth-eyebrow">Organization OSINT</p>
-                <h1 id="login-title">Sign in</h1>
+                <p className="auth-eyebrow eyebrow">Secure access</p>
+                <h1>Sign in</h1>
                 <p className="auth-description">
-                    Investigate organizations, the people connected to them,
-                    and related events using source material, lead triage, and
-                    evidence review.
+                    Enter your credentials to access your investigation workspace.
                 </p>
 
-                {error && (
-                    <div className="auth-error" role="alert">
-                        {error}
-                    </div>
-                )}
-
-                <form className="auth-form" onSubmit={handleSubmit}>
-                    <label htmlFor="login-email">Work email</label>
-                    <input
-                        id="login-email"
-                        type="email"
-                        autoComplete="email"
-                        value={email}
-                        onChange={event => setEmail(event.target.value)}
-                        placeholder="you@organization.com"
-                        required
-                        autoFocus
-                    />
-
-                    <label htmlFor="login-password">Password</label>
-                    <input
-                        id="login-password"
-                        type="password"
-                        autoComplete="current-password"
-                        value={password}
-                        onChange={event => setPassword(event.target.value)}
-                        placeholder="••••••••"
-                        required
-                    />
-
-                    <button
-                        className="auth-submit"
-                        type="submit"
-                        disabled={loading}
-                    >
-                        {loading ? 'Signing in…' : 'Continue'}
+                <form className="auth-form" onSubmit={handleSubmit} noValidate>
+                    <label htmlFor="email">
+                        Email address
+                        <input
+                            id="email"
+                            type="email"
+                            autoComplete="email"
+                            autoFocus
+                            value={email}
+                            onChange={e => setEmail(e.target.value)}
+                            placeholder="analyst@organisation.com"
+                            required
+                        />
+                    </label>
+                    <label htmlFor="password">
+                        Password
+                        <input
+                            id="password"
+                            type="password"
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={e => setPassword(e.target.value)}
+                            placeholder="••••••••"
+                            required
+                        />
+                    </label>
+                    <button className="auth-submit" type="submit" disabled={loading}>
+                        {loading ? 'Signing in…' : 'Sign in'}
                     </button>
                 </form>
 
+                {error && <p className="auth-error" role="alert">{error}</p>}
+
                 <div className="auth-privacy-note">
-                    <ShieldCheck size={15} />
+                    <ShieldCheck size={14} />
                     <span>
-                        Case material is available to project members only.
-                        Contact your project administrator for an invitation.
+                        Access is restricted to invited users. All activity is logged and project-scoped.
+                        {' '}
+                        <Link className="auth-secondary-link" style={{ display: 'inline' }} to="/signup">
+                            Have an invite token?
+                        </Link>
                     </span>
                 </div>
-            </section>
-        </main>
+            </div>
+        </div>
     );
 }

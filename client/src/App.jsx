@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import {
-    BriefcaseBusiness, ClipboardCheck, GitCompare, LogOut, Menu, Network,
-    Settings, ShieldCheck, UserRound, X, Crosshair,
+    BriefcaseBusiness, ClipboardCheck, GitCompare, LogOut, Menu,
+    Network, Settings, ShieldCheck, X,
 } from 'lucide-react';
 import { authApi } from './api/auth';
 import ExplorerPane from './pages/ExplorerPane';
@@ -20,9 +20,7 @@ function App() {
     const location = useLocation();
     const [user, setUser] = useState(null);
     const [workspaces, setWorkspaces] = useState([]);
-    const [selectedProject, setSelectedProject] = useState(
-        () => window.localStorage.getItem('selectedProjectId') || ''
-    );
+    const [selectedProject, setSelectedProject] = useState(() => window.localStorage.getItem('selectedProjectId') || '');
     const [selectedInvestigationId, setSelectedInvestigationId] = useState(
         () => window.localStorage.getItem('selectedInvestigationId') || ''
     );
@@ -35,15 +33,10 @@ function App() {
     const [workspaceError, setWorkspaceError] = useState('');
     const [menuOpen, setMenuOpen] = useState(false);
 
-    const activeWorkspace = workspaces.find(
-        project => String(project.project_id) === selectedProject
-    );
+    const activeWorkspace = workspaces.find(p => String(p.project_id) === selectedProject);
     const hasProjectAccess = Boolean(user && activeWorkspace);
-    const canWriteProject = Boolean(
-        hasProjectAccess && ['manager', 'analyst'].includes(activeWorkspace?.role)
-    );
-    const isPlatformReviewPage =
-        user?.role === 'admin' && location.pathname.startsWith('/evaluation-review');
+    const canWriteProject = Boolean(hasProjectAccess && ['manager', 'analyst'].includes(activeWorkspace?.role));
+    const isPlatformReviewPage = user?.role === 'admin' && location.pathname.startsWith('/evaluation-review');
 
     const clearInvestigationSelection = () => {
         window.localStorage.removeItem('selectedInvestigationId');
@@ -52,20 +45,15 @@ function App() {
         setSelectedInvestigationLabel('');
     };
 
-    // ── Session loader ─────────────────────────────────────────────────────────
     useEffect(() => {
-        if (
-            location.pathname.startsWith('/login') ||
-            location.pathname.startsWith('/signup')
-        ) {
+        if (location.pathname.startsWith('/login') || location.pathname.startsWith('/signup')) {
             setAuthChecked(true);
             return;
         }
         let cancelled = false;
         setAuthChecked(false);
         setStartupError('');
-
-        const loadSession = async () => {
+        const load = async () => {
             try {
                 const currentUser = await authApi.getMe();
                 if (cancelled) return;
@@ -74,29 +62,21 @@ function App() {
                 if (cancelled) return;
                 setWorkspaces(available);
                 const stored = window.localStorage.getItem('selectedProjectId');
-                const projectId = available.some(
-                    project => String(project.project_id) === stored
-                )
+                const projectId = available.some(p => String(p.project_id) === stored)
                     ? stored
-                    : available.length === 1
-                        ? String(available[0].project_id)
-                        : '';
+                    : available.length === 1 ? String(available[0].project_id) : '';
                 if (projectId !== stored) clearInvestigationSelection();
                 if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
                 else window.localStorage.removeItem('selectedProjectId');
                 setSelectedProject(projectId);
                 setWorkspaceError('');
-            } catch (error) {
+            } catch (err) {
                 if (cancelled) return;
-                if (error?.message !== 'Authentication required') {
-                    console.error('Failed to initialize workspace:', error);
-                    if (
-                        error?.message?.startsWith('Unable to connect') ||
-                        error?.message?.startsWith('The server did not respond')
-                    ) {
-                        setStartupError(error.message);
+                if (err?.message !== 'Authentication required') {
+                    if (err?.message?.startsWith('Unable to connect') || err?.message?.startsWith('The server did not respond')) {
+                        setStartupError(err.message);
                     } else {
-                        setWorkspaceError(error.message || 'Workspace could not be loaded.');
+                        setWorkspaceError(err.message || 'Workspace could not be loaded.');
                     }
                 }
                 setUser(null);
@@ -108,74 +88,56 @@ function App() {
                 if (!cancelled) setAuthChecked(true);
             }
         };
-
-        loadSession();
+        load();
         return () => { cancelled = true; };
     }, [location.pathname, sessionRetry]);
 
-    // ── Workspace refresh event ────────────────────────────────────────────────
     useEffect(() => {
-        const refreshWorkspaces = async () => {
+        const refresh = async () => {
             try {
                 const available = await authApi.getWorkspaces();
                 setWorkspaces(available);
                 const stored = window.localStorage.getItem('selectedProjectId');
-                const projectId = available.some(
-                    project => String(project.project_id) === stored
-                )
+                const projectId = available.some(p => String(p.project_id) === stored)
                     ? stored
-                    : available.length === 1
-                        ? String(available[0].project_id)
-                        : '';
+                    : available.length === 1 ? String(available[0].project_id) : '';
                 if (projectId !== stored) clearInvestigationSelection();
                 if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
                 else window.localStorage.removeItem('selectedProjectId');
                 setSelectedProject(projectId);
                 setWorkspaceError('');
-            } catch (error) {
-                console.error('Failed to refresh workspaces:', error);
-                setWorkspaceError(error.message || 'Workspace could not be refreshed.');
+            } catch (err) {
+                setWorkspaceError(err.message || 'Workspace could not be refreshed.');
             }
         };
-        window.addEventListener('truth:workspaces-changed', refreshWorkspaces);
-        return () => window.removeEventListener('truth:workspaces-changed', refreshWorkspaces);
+        window.addEventListener('truth:workspaces-changed', refresh);
+        return () => window.removeEventListener('truth:workspaces-changed', refresh);
     }, []);
 
-    // ── Investigation context event ────────────────────────────────────────────
     useEffect(() => {
-        const refreshInvestigation = event => {
-            setSelectedInvestigationLabel(event.detail?.target || '');
-            setSelectedInvestigationId(
-                event.detail?.id ? String(event.detail.id) : ''
-            );
+        const handler = e => {
+            setSelectedInvestigationLabel(e.detail?.target || '');
+            setSelectedInvestigationId(e.detail?.id ? String(e.detail.id) : '');
+            if (e.detail?.id) window.localStorage.setItem('selectedInvestigationLabel', e.detail.target || '');
+            else window.localStorage.removeItem('selectedInvestigationLabel');
         };
-        window.addEventListener('truth:investigation-changed', refreshInvestigation);
-        return () =>
-            window.removeEventListener('truth:investigation-changed', refreshInvestigation);
+        window.addEventListener('truth:investigation-changed', handler);
+        return () => window.removeEventListener('truth:investigation-changed', handler);
     }, []);
 
-    // ── Active page detection ──────────────────────────────────────────────────
     const activePage = useMemo(() => {
         if (location.pathname.startsWith('/evaluation-review')) return 'evaluation';
         if (location.pathname.startsWith('/review')) return 'review';
         if (location.pathname.startsWith('/contradictions')) return 'contradictions';
         if (location.pathname.startsWith('/account')) return 'account';
-        if (
-            location.pathname.startsWith('/graph') ||
-            location.pathname.startsWith('/entity') ||
-            location.pathname.startsWith('/claim')
-        )
-            return 'graph';
+        if (location.pathname.startsWith('/graph') || location.pathname.startsWith('/entity') || location.pathname.startsWith('/claim')) return 'graph';
         return 'investigations';
     }, [location.pathname]);
 
-    const navigateTo = path => {
-        navigate(path);
-        setMenuOpen(false);
-    };
+    const navigateTo = path => { navigate(path); setMenuOpen(false); };
 
-    const handleProjectChange = event => {
-        const projectId = event.target.value;
+    const handleProjectChange = e => {
+        const projectId = e.target.value;
         clearInvestigationSelection();
         if (projectId) window.localStorage.setItem('selectedProjectId', projectId);
         else window.localStorage.removeItem('selectedProjectId');
@@ -184,29 +146,22 @@ function App() {
     };
 
     const signOut = async () => {
-        try {
-            await authApi.logout();
-        } catch (error) {
-            console.error('Failed to sign out:', error);
-        } finally {
-            window.localStorage.removeItem('selectedProjectId');
-            clearInvestigationSelection();
-            setUser(null);
-            navigate('/login', { replace: true });
-        }
+        try { await authApi.logout(); } catch {}
+        window.localStorage.removeItem('selectedProjectId');
+        clearInvestigationSelection();
+        setUser(null);
+        navigate('/login', { replace: true });
     };
 
-    // ── Auth page bypass ───────────────────────────────────────────────────────
+    // Public routes
     if (location.pathname.startsWith('/login')) return <Login />;
     if (location.pathname.startsWith('/signup')) return <Signup />;
 
     if (!authChecked) {
         return (
-            <div className="app-loading" role="status" aria-label="Connecting to workspace">
-                <span className="loading-mark">
-                    <Network size={18} />
-                </span>
-                <span className="loading-message">Connecting to your workspace…</span>
+            <div className="app-loading" role="status">
+                <span className="loading-mark"><Network size={18} /></span>
+                <span className="loading-message">Connecting to workspace…</span>
             </div>
         );
     }
@@ -215,101 +170,71 @@ function App() {
         return (
             <main className="startup-error-page">
                 <section className="startup-error-card" role="alert">
-                    <span className="startup-error-icon">
-                        <Network size={18} />
-                    </span>
+                    <span className="startup-error-icon"><Network size={18} /></span>
                     <p className="account-eyebrow">Workspace unavailable</p>
                     <h1>Can't connect right now</h1>
                     <p>{startupError}</p>
-                    <button
-                        className="btn btn-primary"
-                        onClick={() => setSessionRetry(v => v + 1)}
-                    >
-                        Retry connection
-                    </button>
+                    <button className="btn btn-primary" onClick={() => setSessionRetry(v => v + 1)}>Retry connection</button>
                 </section>
             </main>
         );
     }
 
-    // ── Build nav items ────────────────────────────────────────────────────────
     const navItems = [
-        ...(hasProjectAccess
-            ? [
-                {
-                    id: 'investigations',
-                    label: 'Investigations',
-                    icon: BriefcaseBusiness,
-                    path: '/investigations',
-                },
-                {
-                    id: 'graph',
-                    label: 'Investigation graph',
-                    icon: Network,
-                    path: '/graph',
-                },
-                {
-                    id: 'review',
-                    label: 'Review queue',
-                    icon: ShieldCheck,
-                    path: '/review',
-                },
-                {
-                    id: 'contradictions',
-                    label: 'Conflicts',
-                    icon: GitCompare,
-                    path: '/contradictions',
-                },
-            ]
-            : []),
-        ...(user?.role === 'admin'
-            ? [
-                {
-                    id: 'evaluation',
-                    label: 'Model evaluation',
-                    icon: ClipboardCheck,
-                    path: '/evaluation-review',
-                },
-            ]
-            : []),
-        ...(user
-            ? [
-                {
-                    id: 'account',
-                    label:
-                        user.role === 'admin'
-                            ? 'Platform administration'
-                            : 'Account & access',
-                    icon: Settings,
-                    path: '/account',
-                },
-            ]
-            : []),
+        ...(hasProjectAccess ? [
+            { id: 'investigations', label: 'Investigations', icon: BriefcaseBusiness, path: '/investigations' },
+            { id: 'graph',          label: 'Knowledge graph', icon: Network,           path: '/graph' },
+            { id: 'review',         label: 'Review queue',    icon: ShieldCheck,        path: '/review' },
+            { id: 'contradictions', label: 'Conflicts',       icon: GitCompare,         path: '/contradictions' },
+        ] : []),
+        ...(user?.role === 'admin' ? [
+            { id: 'evaluation', label: 'Model evaluation', icon: ClipboardCheck, path: '/evaluation-review' },
+        ] : []),
+        ...(user ? [{ id: 'account', label: user.role === 'admin' ? 'Platform admin' : 'Account & access', icon: Settings, path: '/account' }] : []),
     ];
 
-    const accountLabel =
-        user?.name || user?.email?.split('@')[0] || 'Account';
+    const accountLabel = user?.name || user?.email?.split('@')[0] || 'Account';
 
-    // ── Investigation prompt (shown on pages that need a case selected) ────────
     const investigationPrompt = (
         <div className="workspace-gate">
-            <div className="gate-icon">
-                <BriefcaseBusiness size={20} />
-            </div>
+            <div className="gate-icon"><BriefcaseBusiness size={18} /></div>
             <h1>Select an investigation</h1>
+            <p>This view is scoped to one investigation. Choose a case to continue.</p>
+            <Link className="btn btn-primary" to="/investigations">Browse investigations</Link>
+        </div>
+    );
+
+    const renderNoAccess = () => (
+        <div className="workspace-gate">
+            <div className="gate-icon"><BriefcaseBusiness size={18} /></div>
+            <h1>No project access</h1>
             <p>
-                This page is scoped to one investigation. Choose a case to
-                continue.
+                {user?.role === 'admin'
+                    ? 'Create an organization and invite its first owner, who can then create projects.'
+                    : 'You don\'t have access to any projects yet. Ask your administrator for an invite.'}
             </p>
-            <Link className="btn btn-primary" to="/investigations">
-                Browse investigations
-            </Link>
+            <button className="btn btn-primary" onClick={() => navigateTo('/account')}>Open account settings</button>
+        </div>
+    );
+
+    const renderSelectProject = () => (
+        <div className="workspace-gate">
+            <div className="gate-icon"><BriefcaseBusiness size={18} /></div>
+            <h1>Select a project</h1>
+            <p>Choose which project you want to work in.</p>
+            <select className="workspace-form" aria-label="Select project" value="" onChange={handleProjectChange} style={{ width: '100%', padding: '9px 11px', border: '1px solid var(--border-light)', borderRadius: 'var(--radius-md)', fontSize: 12 }}>
+                <option value="" disabled>Choose a project…</option>
+                {workspaces.map(p => (
+                    <option key={p.project_id} value={String(p.project_id)}>
+                        {p.organization_name} / {p.project_name}
+                    </option>
+                ))}
+            </select>
         </div>
     );
 
     return (
         <div className={`app-layout ${menuOpen ? 'menu-open' : ''}`}>
-            {/* Mobile backdrop */}
             {menuOpen && (
                 <button
                     className="mobile-backdrop"
@@ -318,80 +243,42 @@ function App() {
                 />
             )}
 
-            {/* ── Sidebar ───────────────────────────────────────────────────── */}
+            {/* ── Sidebar ── */}
             <aside className="workspace-sidebar">
                 <div className="sidebar-brand">
-                    <div className="app-logo">
-                        <Network size={16} />
-                    </div>
+                    <div className="app-logo"><Network size={16} /></div>
                     <div>
                         <div className="app-title">Truth Workbench</div>
-                        <div className="brand-subtitle">Organization OSINT</div>
+                        <div className="brand-subtitle">OSINT Intelligence</div>
                     </div>
-                    <button
-                        className="sidebar-close icon-button"
-                        aria-label="Close menu"
-                        onClick={() => setMenuOpen(false)}
-                    >
+                    <button className="sidebar-close icon-button sm" aria-label="Close menu" onClick={() => setMenuOpen(false)}>
                         <X size={16} />
                     </button>
                 </div>
 
-                {/* Workspace / project switcher */}
                 <div className="workspace-switcher">
                     <label htmlFor="project-switcher">
-                        {isPlatformReviewPage
-                            ? 'Platform administration'
-                            : 'Organization / project'}
+                        {isPlatformReviewPage ? 'Platform scope' : 'Organization / project'}
                     </label>
                     {workspaces.length > 0 ? (
-                        <select
-                            id="project-switcher"
-                            value={selectedProject}
-                            onChange={handleProjectChange}
-                        >
-                            <option value="" disabled>
-                                Select a project
-                            </option>
-                            {workspaces.map(project => (
-                                <option
-                                    key={project.project_id}
-                                    value={String(project.project_id)}
-                                >
-                                    {project.organization_name} /{' '}
-                                    {project.project_name}
+                        <select id="project-switcher" value={selectedProject} onChange={handleProjectChange}>
+                            <option value="" disabled>Select a project…</option>
+                            {workspaces.map(p => (
+                                <option key={p.project_id} value={String(p.project_id)}>
+                                    {p.organization_name} / {p.project_name}
                                 </option>
                             ))}
                         </select>
                     ) : (
                         <div className="workspace-empty">
-                            {isPlatformReviewPage
-                                ? 'Admin-only evaluation data'
-                                : user
-                                    ? 'No project access'
-                                    : 'Sign in to continue'}
+                            {isPlatformReviewPage ? 'Platform admin view' : user ? 'No project access' : 'Sign in to continue'}
                         </div>
                     )}
-                    {workspaceError && (
-                        <p className="workspace-error" role="alert">
-                            {workspaceError}
-                        </p>
-                    )}
+                    {workspaceError && <p className="workspace-error" role="alert">{workspaceError}</p>}
                 </div>
 
-                {/* Active investigation context pill */}
-                {selectedInvestigationLabel && (
-                    <div className="sidebar-investigation-pill">
-                        <Crosshair size={12} />
-                        <span title={selectedInvestigationLabel}>
-                            {selectedInvestigationLabel}
-                        </span>
-                    </div>
-                )}
-
-                {/* Navigation */}
                 <div className="sidebar-section-label">Navigation</div>
-                <nav className="workspace-nav" aria-label="Primary navigation">
+                <nav className="workspace-nav" aria-label="Main navigation">
                     {navItems.map(item => (
                         <button
                             key={item.id}
@@ -400,7 +287,7 @@ function App() {
                             className={`workspace-nav-item ${activePage === item.id ? 'active' : ''}`}
                             aria-current={activePage === item.id ? 'page' : undefined}
                         >
-                            <item.icon size={16} strokeWidth={1.8} />
+                            <item.icon size={15} strokeWidth={1.9} />
                             <span>{item.label}</span>
                         </button>
                     ))}
@@ -408,22 +295,23 @@ function App() {
 
                 <div className="sidebar-spacer" />
 
-                {/* Privacy indicator */}
+                {selectedInvestigationLabel && (
+                    <div className="sidebar-investigation-context">
+                        <div className="context-eyebrow">Active case</div>
+                        <div className="context-name" title={selectedInvestigationLabel}>
+                            {selectedInvestigationLabel}
+                        </div>
+                    </div>
+                )}
+
                 <div className="privacy-indicator">
                     <ShieldCheck size={13} />
-                    <span>
-                        {isPlatformReviewPage
-                            ? 'Admin-only evaluation data'
-                            : 'Project-scoped data'}
-                    </span>
+                    {isPlatformReviewPage ? 'Admin-only data' : 'Project-scoped'}
                 </div>
 
-                {/* Account row */}
                 {user && (
                     <div className="sidebar-account">
-                        <div className="account-avatar">
-                            {accountLabel.slice(0, 1).toUpperCase()}
-                        </div>
+                        <div className="account-avatar">{accountLabel[0].toUpperCase()}</div>
                         <div className="account-copy">
                             <strong>{accountLabel}</strong>
                             <span>{user.email}</span>
@@ -432,261 +320,106 @@ function App() {
                 )}
             </aside>
 
-            {/* ── Main column ───────────────────────────────────────────────── */}
+            {/* ── Main area ── */}
             <div className="workspace-main">
-                {/* Top bar */}
                 <header className="workspace-topbar">
-                    <button
-                        className="mobile-menu-button icon-button"
-                        aria-label="Open navigation"
-                        onClick={() => setMenuOpen(true)}
-                    >
-                        <Menu size={18} />
-                    </button>
-
-                    <div className="topbar-context">
-                        <span className="context-label">
-                            {isPlatformReviewPage
-                                ? 'Platform administration'
-                                : activeWorkspace?.organization_name || 'Workspace'}
-                        </span>
-                        <span className="context-divider">/</span>
-                        <strong>
-                            {isPlatformReviewPage
-                                ? 'Model evaluation'
-                                : activeWorkspace?.project_name ||
-                                  'Select a project'}
-                        </strong>
-                        {selectedInvestigationLabel && (
-                            <>
-                                <span className="context-divider">/</span>
-                                <span className="case-context">
-                                    {selectedInvestigationLabel}
-                                </span>
-                            </>
-                        )}
+                    <div className="flex items-center gap-2">
+                        <button className="mobile-menu-button icon-button" aria-label="Open navigation" onClick={() => setMenuOpen(true)}>
+                            <Menu size={18} />
+                        </button>
+                        <div className="topbar-context">
+                            <span className="context-label">
+                                {isPlatformReviewPage ? 'Platform admin' : (activeWorkspace?.organization_name || 'Workspace')}
+                            </span>
+                            <span className="context-divider">/</span>
+                            <strong>
+                                {isPlatformReviewPage ? 'Model evaluation' : (activeWorkspace?.project_name || 'Select a project')}
+                            </strong>
+                            {selectedInvestigationLabel && (
+                                <>
+                                    <span className="context-divider">/</span>
+                                    <span className="case-context">{selectedInvestigationLabel}</span>
+                                </>
+                            )}
+                        </div>
                     </div>
-
                     <div className="topbar-actions">
-                        <span className="secure-label">
-                            <ShieldCheck size={12} /> Private
-                        </span>
+                        <span className="secure-label"><ShieldCheck size={12} /> Secure</span>
                         {user ? (
-                            <button
-                                className="signout-button"
-                                onClick={signOut}
-                                title="Sign out"
-                            >
+                            <button className="signout-button" onClick={signOut}>
                                 <LogOut size={14} /> Sign out
                             </button>
                         ) : (
-                            <button
-                                className="signout-button"
-                                onClick={() => navigateTo('/login')}
-                            >
-                                <UserRound size={14} /> Sign in
+                            <button className="signout-button" onClick={() => navigateTo('/login')}>
+                                Sign in
                             </button>
                         )}
                     </div>
                 </header>
 
-                {/* Main content area */}
                 <main className="app-main">
-                    {/* No project access */}
-                    {user &&
-                    workspaces.length === 0 &&
-                    location.pathname !== '/account' &&
-                    !isPlatformReviewPage ? (
-                        <div className="workspace-gate">
-                            <div className="gate-icon">
-                                <BriefcaseBusiness size={20} />
-                            </div>
-                            <h1>No project access</h1>
-                            <p>
-                                {user.role === 'admin'
-                                    ? 'Provision an organization and invite its first owner. They can create projects.'
-                                    : 'Organization membership does not grant case access. If you manage this organization, create or assign a project in account settings. Otherwise, ask your administrator for project access.'}
-                            </p>
-                            <button
-                                className="btn btn-primary"
-                                onClick={() => navigateTo('/account')}
-                            >
-                                Open account settings
-                            </button>
-                        </div>
-                    ) : user &&
-                      workspaces.length > 1 &&
-                      !selectedProject &&
-                      !isPlatformReviewPage ? (
-                        /* Multiple projects, none selected */
-                        <div className="workspace-gate">
-                            <div className="gate-icon">
-                                <BriefcaseBusiness size={20} />
-                            </div>
-                            <h1>Select a project</h1>
-                            <p>
-                                Choose the project that contains the
-                                investigations you're working on.
-                            </p>
-                            <select
-                                aria-label="Select project"
-                                value=""
-                                onChange={handleProjectChange}
-                            >
-                                <option value="" disabled>
-                                    Choose a project
-                                </option>
-                                {workspaces.map(project => (
-                                    <option
-                                        key={project.project_id}
-                                        value={String(project.project_id)}
-                                    >
-                                        {project.organization_name} /{' '}
-                                        {project.project_name}
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
-                    ) : (
-                        <Routes>
-                            <Route
-                                path="/"
-                                element={
-                                    <Navigate to="/investigations" replace />
-                                }
-                            />
-                            <Route
-                                path="/investigations"
-                                element={
+                    {user && workspaces.length === 0 && location.pathname !== '/account' && !isPlatformReviewPage
+                        ? renderNoAccess()
+                        : user && workspaces.length > 1 && !selectedProject && !isPlatformReviewPage
+                        ? renderSelectProject()
+                        : (
+                            <Routes>
+                                <Route path="/" element={<Navigate to="/investigations" replace />} />
+                                <Route path="/investigations" element={
                                     <ProtectedRoute>
-                                        <Investigations
-                                            canWrite={canWriteProject}
-                                            canManageSharedSources={
-                                                user?.role === 'admin'
-                                            }
-                                        />
+                                        <Investigations canWrite={canWriteProject} canManageSharedSources={user?.role === 'admin'} />
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/graph"
-                                element={
+                                } />
+                                <Route path="/graph" element={
                                     <ProtectedRoute>
-                                        {window.localStorage.getItem(
-                                            'selectedInvestigationId'
-                                        ) ? (
-                                            <ExplorerPane />
-                                        ) : (
-                                            investigationPrompt
-                                        )}
+                                        {window.localStorage.getItem('selectedInvestigationId') ? <ExplorerPane /> : investigationPrompt}
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/entity/:slug"
-                                element={
+                                } />
+                                <Route path="/entity/:slug" element={
                                     <ProtectedRoute>
-                                        {window.localStorage.getItem(
-                                            'selectedInvestigationId'
-                                        ) ? (
-                                            <ExplorerPane />
-                                        ) : (
-                                            investigationPrompt
-                                        )}
+                                        {window.localStorage.getItem('selectedInvestigationId') ? <ExplorerPane /> : investigationPrompt}
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/claim/:id"
-                                element={
+                                } />
+                                <Route path="/claim/:id" element={
                                     <ProtectedRoute>
-                                        {window.localStorage.getItem(
-                                            'selectedInvestigationId'
-                                        ) ? (
-                                            <ExplorerPane />
-                                        ) : (
-                                            investigationPrompt
-                                        )}
+                                        {window.localStorage.getItem('selectedInvestigationId') ? <ExplorerPane /> : investigationPrompt}
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/review"
-                                element={
+                                } />
+                                <Route path="/review" element={
                                     <ProtectedRoute>
-                                        {selectedInvestigationId ? (
-                                            <HumanReviewQueue
-                                                canResolve={canWriteProject}
-                                            />
-                                        ) : (
-                                            investigationPrompt
-                                        )}
+                                        {selectedInvestigationId
+                                            ? <HumanReviewQueue canResolve={canWriteProject} />
+                                            : investigationPrompt}
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/contradictions"
-                                element={
+                                } />
+                                <Route path="/contradictions" element={
                                     <ProtectedRoute>
-                                        {selectedInvestigationId ? (
-                                            <ContradictionsPanel />
-                                        ) : (
-                                            investigationPrompt
-                                        )}
+                                        {selectedInvestigationId
+                                            ? <ContradictionsPanel />
+                                            : investigationPrompt}
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/evaluation-review"
-                                element={
+                                } />
+                                <Route path="/evaluation-review" element={
                                     <ProtectedRoute>
-                                        {user?.role === 'admin' ? (
-                                            <ModelEvaluationReviews
-                                                currentUser={user}
-                                            />
-                                        ) : (
-                                            <Navigate
-                                                to="/investigations"
-                                                replace
-                                            />
-                                        )}
+                                        {user?.role === 'admin'
+                                            ? <ModelEvaluationReviews currentUser={user} />
+                                            : <Navigate to="/investigations" replace />}
                                     </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="/account"
-                                element={
-                                    <ProtectedRoute>
-                                        <Account />
-                                    </ProtectedRoute>
-                                }
-                            />
-                            <Route
-                                path="*"
-                                element={
+                                } />
+                                <Route path="/account" element={<ProtectedRoute><Account /></ProtectedRoute>} />
+                                <Route path="*" element={
                                     <ProtectedRoute>
                                         <div className="workspace-gate">
-                                            <div className="gate-icon">
-                                                <Network size={20} />
-                                            </div>
+                                            <div className="gate-icon"><Network size={18} /></div>
                                             <h1>Page not found</h1>
-                                            <p>
-                                                This address doesn't match a
-                                                page in the investigation
-                                                workspace.
-                                            </p>
-                                            <Link
-                                                className="btn btn-primary"
-                                                to="/investigations"
-                                            >
-                                                Go to investigations
-                                            </Link>
+                                            <p>This path doesn't exist in Truth Workbench.</p>
+                                            <Link className="btn btn-primary" to="/investigations">Go to investigations</Link>
                                         </div>
                                     </ProtectedRoute>
-                                }
-                            />
-                        </Routes>
-                    )}
+                                } />
+                            </Routes>
+                        )
+                    }
                 </main>
             </div>
         </div>

@@ -4,808 +4,395 @@ import CytoscapeComponent from 'react-cytoscapejs';
 import cytoscape from 'cytoscape';
 import fcose from 'cytoscape-fcose';
 import {
-    Search, Loader2, Eye, EyeOff, ExternalLink, ShieldCheck,
-    ChevronLeft, FileText, Clock, X,
+    ChevronLeft, ExternalLink, Eye, EyeOff, LoaderCircle,
+    Network, RefreshCcw, Search, ShieldCheck, Sparkles, X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, apiBase } from '../api';
 
 cytoscape.use(fcose);
 
-// ── Colour palette ─────────────────────────────────────────────────────────
-const BG = '#f5f5f7';
-
 const COLORS = {
-    entityFocal: '#2867c7',
-    entityFocalBorder: '#93c5fd',
-    entityLinked: '#25815a',
+    entityFocal:        '#2867c7',
+    entityFocalBorder:  '#93c5fd',
+    entityLinked:       '#10b981',
     entityLinkedBorder: '#6ee7b7',
-    claimActive: '#25815a',
-    claimDisputed: '#a76e14',
-    claimSuperseded: '#858992',
-    claimRetracted: '#b94a48',
-    evidence: '#7653a6',
-    edgeDefault: '#c9cdd5',
-    edgeEvidence: '#7653a6',
-    edgeEvolves: '#2867c7',
-    edgeCorroborates: '#25815a',
-    edgeContradicts: '#b94a48',
-    hierarchyEdge: '#7653a6',
+    claimActive:        '#1d1d1f',
+    claimDisputed:      '#a76e14',
+    claimSuperseded:    '#858992',
+    claimRetracted:     '#b94a48',
+    evidence:           '#8b5cf6',
+    edge:               '#c9cdd5',
 };
 
-// ── Cytoscape stylesheet ───────────────────────────────────────────────────
 const CY_STYLE = [
-    {
-        selector: 'node[type="Entity"][role="focal"]',
-        style: {
-            width: 72, height: 72, shape: 'ellipse',
-            'background-color': COLORS.entityFocal,
-            'border-width': 3, 'border-color': COLORS.entityFocalBorder,
-            label: 'data(label)', color: '#fff',
-            'font-family': '-apple-system, BlinkMacSystemFont, sans-serif',
-            'font-size': 12, 'font-weight': 700,
-            'text-valign': 'center', 'text-halign': 'center',
-            'text-wrap': 'wrap', 'text-max-width': 62,
-        },
-    },
-    {
-        selector: 'node[type="Entity"][role="linked"]',
-        style: {
-            width: 44, height: 44, shape: 'ellipse',
-            'background-color': COLORS.entityLinked,
-            'border-width': 2, 'border-color': COLORS.entityLinkedBorder,
-            label: 'data(label)', color: '#fff',
-            'font-family': '-apple-system, BlinkMacSystemFont, sans-serif',
-            'font-size': 10, 'font-weight': 600,
-            'text-valign': 'center', 'text-halign': 'center',
-            'text-wrap': 'wrap', 'text-max-width': 38,
-        },
-    },
-    {
-        selector: 'node[type="Claim"]',
-        style: {
-            width: 110, height: 32, shape: 'round-rectangle',
-            'background-color': ele => {
-                const lc = ele.data('lifecycle') || 'ACTIVE';
-                if (lc === 'DISPUTED') return COLORS.claimDisputed;
-                if (lc === 'SUPERSEDED' || lc === 'STALE') return COLORS.claimSuperseded;
-                if (lc === 'RETRACTED') return COLORS.claimRetracted;
-                return COLORS.claimActive;
-            },
-            'background-opacity': 0.9,
-            'border-width': 1, 'border-color': 'rgba(255,255,255,0.3)',
-            label: 'data(label)', color: '#fff',
-            'font-size': 9, 'font-weight': 600,
-            'text-valign': 'center', 'text-halign': 'center',
-            'text-wrap': 'wrap', 'text-max-width': 100,
-        },
-    },
-    {
-        selector: 'node[type="Evidence"]',
-        style: {
-            width: 18, height: 18, shape: 'diamond',
-            'background-color': COLORS.evidence,
-            'border-width': 1, 'border-color': 'rgba(255,255,255,0.3)',
-            label: '',
-        },
-    },
-    {
-        selector: 'node:selected',
-        style: { 'border-width': 4, 'border-color': '#1d1d1f' },
-    },
-    {
-        selector: 'edge[type="HAS_SUBJECT"], edge[type="HAS_OBJECT"]',
-        style: {
-            width: 1.5, 'line-color': COLORS.edgeDefault,
-            'target-arrow-color': COLORS.edgeDefault,
-            'target-arrow-shape': 'triangle', 'curve-style': 'bezier', opacity: 0.7,
-        },
-    },
-    {
-        selector: 'edge[type="SUPPORTED_BY"]',
-        style: {
-            width: 1, 'line-color': COLORS.edgeEvidence,
-            'target-arrow-color': COLORS.edgeEvidence,
-            'target-arrow-shape': 'triangle', 'curve-style': 'bezier',
-            opacity: 0.5, 'line-style': 'dashed', 'line-dash-pattern': [4, 3],
-        },
-    },
-    {
-        selector: 'edge[type="EVOLVES"]',
-        style: {
-            width: 2, 'line-color': COLORS.edgeEvolves,
-            'target-arrow-color': COLORS.edgeEvolves,
-            'target-arrow-shape': 'triangle', 'curve-style': 'bezier',
-            'line-style': 'dashed', 'line-dash-pattern': [6, 3],
-            label: 'data(label)', 'font-size': 9, color: COLORS.edgeEvolves,
-            'text-background-opacity': 1, 'text-background-color': BG,
-            'text-background-padding': '2px',
-        },
-    },
-    {
-        selector: 'edge[type="CORROBORATED_BY"]',
-        style: {
-            width: 2, 'line-color': COLORS.edgeCorroborates,
-            'target-arrow-color': COLORS.edgeCorroborates,
-            'target-arrow-shape': 'triangle', 'curve-style': 'bezier',
-            'line-style': 'dashed', label: 'data(label)', 'font-size': 9,
-            color: COLORS.edgeCorroborates, 'text-background-opacity': 1,
-            'text-background-color': BG, 'text-background-padding': '2px',
-        },
-    },
-    {
-        selector: 'edge[type="CONTRADICTS"]',
-        style: {
-            width: 2, 'line-color': COLORS.edgeContradicts,
-            'target-arrow-color': COLORS.edgeContradicts,
-            'target-arrow-shape': 'triangle', 'curve-style': 'bezier',
-            'font-size': 9, color: COLORS.edgeContradicts,
-            'text-background-opacity': 1, 'text-background-color': BG,
-        },
-    },
-    {
-        selector: 'edge[type="CONTAINS"], edge[type="PART_OF"], edge[type="IS_A"], edge[type="SUBCLASS_OF"]',
-        style: {
-            width: 2.5, 'line-color': COLORS.hierarchyEdge,
-            'target-arrow-color': COLORS.hierarchyEdge,
-            'target-arrow-shape': 'vee', 'curve-style': 'bezier',
-            label: 'data(label)', 'font-size': 9, 'font-weight': 700,
-            color: COLORS.hierarchyEdge, 'text-background-opacity': 0.8,
-            'text-background-color': BG, 'text-background-padding': '3px', opacity: 0.9,
-        },
-    },
-    {
-        selector: 'edge[type="SAME_AS"]',
-        style: {
-            width: 3, 'line-color': COLORS.claimDisputed,
-            'target-arrow-shape': 'none', 'curve-style': 'bezier',
-            'line-style': 'dashed', label: 'data(label)', 'font-size': 10,
-            color: COLORS.claimDisputed, 'text-background-opacity': 1,
-            'text-background-color': BG,
-        },
-    },
-    {
-        selector: 'node.hovered',
-        style: { 'border-width': 3, 'border-color': '#1d1d1f' },
-    },
+    { selector: 'node[type="Entity"][role="focal"]',  style: { width: 80, height: 80, shape: 'ellipse', 'background-color': COLORS.entityFocal, 'border-width': 4, 'border-color': COLORS.entityFocalBorder, label: 'data(label)', color: '#fff', 'font-size': 13, 'font-weight': 700, 'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'wrap', 'text-max-width': 70 } },
+    { selector: 'node[type="Entity"]',               style: { width: 50, height: 50, shape: 'ellipse', 'background-color': COLORS.entityLinked, 'border-width': 2, 'border-color': COLORS.entityLinkedBorder, label: 'data(label)', color: '#fff', 'font-size': 11, 'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'wrap', 'text-max-width': 46 } },
+    { selector: 'node[type="Claim"][lifecycle="ACTIVE"]',      style: { width: 120, height: 28, shape: 'round-rectangle', 'background-color': COLORS.claimActive, label: 'data(label)', color: '#fff', 'font-size': 9, 'text-valign': 'center', 'text-wrap': 'wrap', 'text-max-width': 110 } },
+    { selector: 'node[type="Claim"][lifecycle="DISPUTED"]',    style: { width: 120, height: 28, shape: 'round-rectangle', 'background-color': COLORS.claimDisputed, label: 'data(label)', color: '#fff', 'font-size': 9, 'text-valign': 'center', 'text-wrap': 'wrap', 'text-max-width': 110 } },
+    { selector: 'node[type="Claim"][lifecycle="SUPERSEDED"]',  style: { width: 120, height: 24, shape: 'round-rectangle', 'background-color': COLORS.claimSuperseded, label: 'data(label)', color: '#fff', 'font-size': 9, 'text-valign': 'center', 'text-wrap': 'wrap', 'text-max-width': 110 } },
+    { selector: 'node[type="Claim"][lifecycle="RETRACTED"]',   style: { width: 120, height: 24, shape: 'round-rectangle', 'background-color': COLORS.claimRetracted, label: 'data(label)', color: '#fff', 'font-size': 9, 'text-valign': 'center', 'text-wrap': 'wrap', 'text-max-width': 110 } },
+    { selector: 'node[type="Evidence"]',             style: { width: 14, height: 14, shape: 'diamond', 'background-color': COLORS.evidence } },
+    { selector: 'edge',                              style: { width: 1.5, 'line-color': COLORS.edge, 'target-arrow-color': COLORS.edge, 'target-arrow-shape': 'triangle', 'curve-style': 'bezier' } },
+    { selector: 'edge[type="CONTRADICTS"]',          style: { 'line-color': '#b94a48', 'target-arrow-color': '#b94a48', 'line-style': 'dashed', width: 2 } },
+    { selector: 'edge[type="SUPERSEDES"]',           style: { 'line-color': '#2867c7', 'target-arrow-color': '#2867c7', width: 1.5 } },
+    { selector: 'edge[type="CORROBORATES"]',         style: { 'line-color': '#10b981', 'target-arrow-color': '#10b981', width: 1.5 } },
+    { selector: 'node:selected',                     style: { 'border-width': 4, 'border-color': '#2867c7' } },
 ];
 
-const LAYOUT = {
-    name: 'fcose', animate: true, animationDuration: 500,
-    randomize: true, fit: true, padding: 60,
-    nodeDimensionsIncludeLabels: true, nodeRepulsion: 9000,
-    idealEdgeLength: 170, edgeElasticity: 0.45,
-    nestingFactor: 1.2, nodeSeparation: 100, gravity: 0.25,
-    gravityRange: 3.8, numIter: 2500,
-};
-
 function buildElements(data) {
-    const elements = [];
-    for (const node of data.nodes) elements.push({ data: node });
-    for (const edge of data.edges) elements.push({ data: edge });
-    return elements;
-}
-
-function ScoreBar({ score }) {
-    const pct = Math.round((score || 0) * 100);
-    const color = pct >= 70 ? '#25815a' : pct >= 40 ? '#a76e14' : '#b94a48';
-    return (
-        <div style={{ marginTop: 6 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: '#858992', marginBottom: 3 }}>
-                <span>Epistemic score</span>
-                <span style={{ color, fontWeight: 600 }}>{pct}%</span>
-            </div>
-            <div style={{ height: 4, borderRadius: 2, background: '#e7e8eb', overflow: 'hidden' }}>
-                <div style={{ width: `${pct}%`, height: '100%', background: color, borderRadius: 2, transition: 'width 0.4s' }} />
-            </div>
-        </div>
-    );
-}
-
-function useIsMobile() {
-    const [mobile, setMobile] = React.useState(() => window.innerWidth < 700);
-    React.useEffect(() => {
-        const handler = () => setMobile(window.innerWidth < 700);
-        window.addEventListener('resize', handler);
-        return () => window.removeEventListener('resize', handler);
-    }, []);
-    return mobile;
+    const els = [];
+    for (const n of (data?.nodes || [])) els.push({ data: n });
+    for (const e of (data?.edges || [])) els.push({ data: e });
+    return els;
 }
 
 export default function ExplorerPane() {
-    const { slug, id } = useParams();
+    const { slug, id: claimId } = useParams();
     const navigate = useNavigate();
 
-    const [query, setQuery] = useState('');
-    const [loading, setLoading] = useState(false);
+    const [query, setQuery] = useState(slug ? decodeURIComponent(slug) : '');
+    const [searchResults, setSearchResults] = useState([]);
+    const [searching, setSearching] = useState(false);
+
     const [elements, setElements] = useState([]);
+    const [graphLoading, setGraphLoading] = useState(false);
+    const [focalName, setFocalName] = useState(slug ? decodeURIComponent(slug) : '');
+
     const [selectedNode, setSelectedNode] = useState(null);
-    const [hoveredNode, setHoveredNode] = useState(null);
+    const [claimDetail, setClaimDetail] = useState(null);
+    const [inspectorLoading, setInspectorLoading] = useState(false);
+
     const [showAll, setShowAll] = useState(false);
-    const [hasStarted, setHasStarted] = useState(false);
-    const [isAsking, setIsAsking] = useState(false);
-    const [inspectorTab, setInspectorTab] = useState('facts');
-    const [entityFacts, setEntityFacts] = useState(null);
-    const [factsLoading, setFactsLoading] = useState(false);
-
-    const isMobile = useIsMobile();
-    const [mobileResult, setMobileResult] = useState(null);
-    const [showMobileGraph, setShowMobileGraph] = useState(false);
-
-    const investigationLabel =
-        window.localStorage.getItem('selectedInvestigationLabel') ||
-        `Investigation #${window.localStorage.getItem('selectedInvestigationId') || ''}`;
 
     const cyRef = useRef(null);
-    const searchInputRef = useRef(null);
 
-    // Re-run layout when elements change
-    React.useEffect(() => {
-        if (cyRef.current && elements.length > 0) {
-            const timer = setTimeout(() => {
-                cyRef.current.layout(LAYOUT).run();
-            }, 100);
-            return () => clearTimeout(timer);
-        }
-    }, [elements]);
-
-    // Deep-link hook
-    const loadedSlugRef = useRef(null);
-    const loadedIdRef = useRef(null);
-
-    React.useEffect(() => {
-        if (slug && slug !== loadedSlugRef.current) {
-            loadedSlugRef.current = slug;
-            setHasStarted(true);
-            const decoded = decodeURIComponent(slug);
-            if (isMobile && !showMobileGraph) {
-                setQuery(decoded);
-                loadMobileResult(decoded);
-            } else {
-                loadNeighborhood(decoded).then(() => {
-                    setSelectedNode({ type: 'Entity', role: 'focal', label: decoded });
-                });
-            }
-        } else if (id && id !== loadedIdRef.current) {
-            loadedIdRef.current = id;
-            setHasStarted(true);
-            api.getClaim(id).then(res => {
-                if (res.subject?.name) {
-                    loadNeighborhood(res.subject.name).then(() => {
-                        setSelectedNode({ type: 'Claim', ...res.claim, audit: res.audit });
-                    });
-                }
-            }).catch(e => console.error('Fact link broken:', e));
-        }
-    }, [slug, id]);
-
-    // Load entity facts for inspector
-    React.useEffect(() => {
-        if (!selectedNode || selectedNode.type !== 'Entity' || !selectedNode.label) return;
-        if (inspectorTab !== 'facts' && inspectorTab !== 'timeline') return;
-        if (entityFacts?.entity === selectedNode.label) return;
-        setFactsLoading(true);
-        api.getEntity(selectedNode.label)
-            .then(data => setEntityFacts(data))
-            .catch(console.error)
-            .finally(() => setFactsLoading(false));
-    }, [inspectorTab, selectedNode?.label]);
-
-    const loadNeighborhood = useCallback(async (entityName, forceShowAll = showAll) => {
-        if (!entityName?.trim()) return;
-        setLoading(true);
+    const loadNeighborhood = useCallback(async (name) => {
+        setGraphLoading(true);
         setSelectedNode(null);
-        setHoveredNode(null);
+        setClaimDetail(null);
+        setFocalName(name);
+        const invId = window.localStorage.getItem('selectedInvestigationId') || '';
         try {
-            let data;
-            try {
-                data = await api.getNeighborhood(entityName, forceShowAll, 60);
-            } catch {
-                const sr = await api.search(entityName, 'entity');
-                if (!sr.entities?.length) throw new Error(`No entity matching "${entityName}"`);
-                data = await api.getNeighborhood(sr.entities[0].name, forceShowAll, 60);
-            }
+            const data = await api.getNeighborhood(name, showAll, 80, 'investigation', invId);
             setElements(buildElements(data));
-        } catch (err) {
-            console.error(err);
+        } catch (e) {
+            console.error('Neighborhood load failed:', e);
         } finally {
-            setLoading(false);
+            setGraphLoading(false);
         }
     }, [showAll]);
 
-    const loadMobileResult = async text => {
-        setMobileResult(null);
-        setIsAsking(true);
+    const handleSearch = async () => {
+        if (!query.trim()) return;
+        setSearching(true);
         try {
-            const sr = await api.search(text, 'entity');
-            const entityName = sr.entities?.[0]?.name;
-            if (!entityName) {
-                setMobileResult({ type: 'empty', data: { query: text } });
-                return;
-            }
-            const entity = await api.getEntity(entityName);
-            setMobileResult({ type: 'snippets', data: { entityName, claims: entity.claims || [] } });
-            await loadNeighborhood(entityName);
-        } catch (error) {
-            console.error('[Mobile] search failed:', error);
-            setMobileResult({ type: 'empty', data: { query: text } });
+            const data = await api.search(query.trim());
+            setSearchResults(Array.isArray(data) ? data : data?.results ?? []);
+        } catch (e) {
+            console.error('Search failed:', e);
         } finally {
-            setIsAsking(false);
+            setSearching(false);
         }
     };
 
-    const handleSearchSubmit = async (event, optionalText) => {
-        if (event) event.preventDefault();
-        const text = (optionalText ?? query).trim();
-        if (!text || isAsking) return;
-        setQuery('');
-        setHasStarted(true);
-        if (isMobile) {
-            setShowMobileGraph(false);
-            await loadMobileResult(text);
-            return;
-        }
-        setIsAsking(true);
-        try {
-            await loadNeighborhood(text);
-        } finally {
-            setIsAsking(false);
-        }
+    const handleSelectResult = (result) => {
+        setSearchResults([]);
+        setQuery(result.name || result.subject || '');
+        navigate(`/entity/${encodeURIComponent(result.name || result.subject || '')}`, { replace: true });
+        loadNeighborhood(result.name || result.subject || '');
     };
 
-    const handleToggleShowAll = async () => {
-        const focalNode = elements.find(el => el.data.role === 'focal');
-        const next = !showAll;
-        setShowAll(next);
-        if (focalNode) {
-            const focalName = focalNode.data.id.replace(/^e:/, '');
-            await loadNeighborhood(focalName, next);
-        }
-    };
-
-    const attachCyEvents = useCallback(cy => {
-        cyRef.current = cy;
-        cy.off('mouseover', 'node');
-        cy.off('mouseout', 'node');
-        cy.off('tap', 'node');
-        cy.off('tap');
-
-        cy.on('mouseover', 'node', e => {
-            const n = e.target;
-            n.addClass('hovered');
-            const pos = n.renderedPosition();
-            setHoveredNode({ x: pos.x, y: pos.y, data: n.data() });
-        });
-
-        cy.on('mouseout', 'node', e => {
-            e.target.removeClass('hovered');
-            setHoveredNode(null);
-        });
-
-        cy.on('tap', 'node', e => {
-            const d = e.target.data();
-            if (d.type === 'Entity' && d.role === 'linked') {
-                navigate(`/entity/${encodeURIComponent(d.label)}`);
-                return;
+    const handleNodeTap = useCallback(async (node) => {
+        const data = node.data();
+        setSelectedNode(data);
+        setClaimDetail(null);
+        if (data.type === 'Claim' && data.id) {
+            setInspectorLoading(true);
+            try {
+                const detail = await api.getClaim(data.id);
+                setClaimDetail(detail);
+            } catch (e) {
+                console.error('Claim fetch failed:', e);
+            } finally {
+                setInspectorLoading(false);
             }
-            if (d.type === 'Claim' || d.type === 'Evidence' || (d.type === 'Entity' && d.role === 'focal')) {
-                setSelectedNode(d);
-                if (d.type === 'Claim') {
-                    const claimId = (d.id || '').replace(/^c:/, '');
-                    api.getClaim(claimId).then(res => {
-                        setSelectedNode(current =>
-                            current?.id === d.id
-                                ? { ...current, ...res.claim, audit: res.audit }
-                                : current
-                        );
-                    }).catch(err => {
-                        console.error('Claim audit could not be loaded:', err);
-                    });
-                }
-            }
-        });
+        } else if (data.type === 'Entity' && data.label) {
+            loadNeighborhood(data.label);
+        }
+    }, [loadNeighborhood]);
 
-        cy.on('tap', e => {
-            if (e.target === cy) setSelectedNode(null);
-        });
-    }, [loadNeighborhood, navigate]);
+    // Load from URL params on mount
+    React.useEffect(() => {
+        if (slug) loadNeighborhood(decodeURIComponent(slug));
+        else if (claimId) {
+            api.getClaim(claimId).then(detail => {
+                if (detail?.subject) loadNeighborhood(detail.subject);
+                setClaimDetail(detail);
+                setSelectedNode({ type: 'Claim', id: claimId, label: detail?.claim_statement });
+            }).catch(console.error);
+        }
+    }, []);
 
-    // ── Search home screen ─────────────────────────────────────────────────────
-    if (!hasStarted) {
-        return (
-            <div className="graph-explorer graph-search-home">
-                <section className="graph-home-card">
-                    <span className="graph-home-icon">
-                        <Search size={18} />
-                    </span>
-                    <p className="graph-home-eyebrow">Investigation graph</p>
-                    <h1>Explore this investigation</h1>
-                    <p className="graph-home-case">{investigationLabel}</p>
-
-                    <form className="graph-search-form" onSubmit={handleSearchSubmit}>
-                        <Search size={15} aria-hidden="true" />
-                        <input
-                            id="search-query"
-                            ref={searchInputRef}
-                            autoFocus
-                            type="search"
-                            value={query}
-                            onChange={e => setQuery(e.target.value)}
-                            placeholder="Search people, claims, or sources"
-                            aria-label="Search this investigation"
-                        />
-                        <button type="submit" disabled={!query.trim() || isAsking}>
-                            {isAsking ? <Loader2 size={14} className="spin" /> : 'Search'}
-                        </button>
-                    </form>
-
-                    <div className="graph-scope-note">
-                        <ShieldCheck size={13} />
-                        Results are limited to this investigation
-                    </div>
-                </section>
-            </div>
-        );
-    }
-
-    // ── Mobile results view ────────────────────────────────────────────────────
-    if (isMobile && !showMobileGraph) {
-        return (
-            <div className="graph-explorer" style={{ display: 'flex', flexDirection: 'column', height: '100%', background: BG }}>
-                <div style={{ padding: '14px 16px', borderBottom: '1px solid #e7e8eb', background: '#fff' }}>
-                    <div style={{ marginBottom: 3, fontWeight: 630, fontSize: 14, color: '#25282d' }}>
-                        Investigation graph
-                    </div>
-                    <div className="graph-mobile-case">{investigationLabel}</div>
-                    <form onSubmit={handleSearchSubmit}>
-                        <div className="graph-search-form" style={{ margin: 0 }}>
-                            <Search size={14} aria-hidden="true" />
-                            <input
-                                type="search"
-                                value={query}
-                                onChange={e => setQuery(e.target.value)}
-                                placeholder="Search this investigation"
-                                disabled={isAsking}
-                            />
-                            <button type="submit" disabled={isAsking || !query.trim()}>
-                                {isAsking ? <Loader2 size={14} className="spin" /> : 'Search'}
-                            </button>
-                        </div>
-                    </form>
-                </div>
-
-                <div style={{ flex: 1, overflowY: 'auto', padding: '18px 16px' }}>
-                    {!hasStarted && (
-                        <p style={{ color: '#858992', fontSize: 13, lineHeight: 1.6 }}>
-                            Search an entity to inspect the claims and sources linked in this workspace.
-                        </p>
-                    )}
-                    {mobileResult?.type === 'snippets' && (
-                        <div style={{ padding: 16, background: '#fff', border: '1px solid #e6e8ec', borderRadius: 12 }}>
-                            <h2 style={{ fontSize: 17, fontWeight: 650, color: '#25282d', marginBottom: 12 }}>
-                                {mobileResult.data.entityName}
-                            </h2>
-                            <p style={{ color: '#858992', fontSize: 11, marginBottom: 10 }}>
-                                Claims in this workspace
-                            </p>
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                                {mobileResult.data.claims.slice(0, 5).map((claim, idx) => (
-                                    <div key={claim.id || idx} style={{ padding: 10, background: '#f8f9fb', borderRadius: 8, border: '1px solid #eceef1' }}>
-                                        <div style={{ fontSize: 12, color: '#454a52' }}>
-                                            <strong>{claim.subject || mobileResult.data.entityName}</strong>{' '}
-                                            <span style={{ color: '#858992' }}>{claim.predicate}</span>{' '}
-                                            <strong>{claim.object || claim.target_entity}</strong>
-                                        </div>
-                                        {claim.source_name && (
-                                            <div style={{ marginTop: 5, color: '#858992', fontSize: 10 }}>
-                                                {claim.source_name}
-                                            </div>
-                                        )}
-                                    </div>
-                                ))}
-                                {mobileResult.data.claims.length === 0 && (
-                                    <p style={{ color: '#858992', fontSize: 12 }}>
-                                        No claims linked to this entity yet.
-                                    </p>
-                                )}
-                            </div>
-                            <button
-                                onClick={() => {
-                                    setShowMobileGraph(true);
-                                    navigate(`/entity/${encodeURIComponent(mobileResult.data.entityName)}`);
-                                }}
-                                style={{ width: '100%', marginTop: 12, padding: 10, background: 'rgba(40,103,199,0.1)', color: '#2867c7', border: '1px solid rgba(40,103,199,0.2)', borderRadius: 8, fontSize: 12, fontWeight: 580, cursor: 'pointer' }}
-                            >
-                                Explore graph
-                            </button>
-                        </div>
-                    )}
-                    {mobileResult?.type === 'empty' && (
-                        <p style={{ color: '#858992', fontSize: 13 }}>
-                            No matching entity found for "{mobileResult.data.query}".
-                        </p>
-                    )}
-                </div>
-            </div>
-        );
-    }
-
-    // ── Full graph view ────────────────────────────────────────────────────────
     return (
-        <div className="graph-explorer" style={{ display: 'flex', height: '100%', width: '100%', overflow: 'hidden', background: BG }}>
+        <div className="explorer-container" style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+            {/* Toolbar */}
+            <div className="graph-toolbar">
+                <button className="btn btn-ghost btn-sm" onClick={() => navigate(-1)}>
+                    <ChevronLeft size={15} /> Back
+                </button>
 
-            {/* Search sidebar */}
-            {!isMobile && (
-                <div
-                    className="graph-search-sidebar"
-                    style={{ width: 320, height: '100%', display: 'flex', flexDirection: 'column', borderRight: '1px solid #e6e8ec', padding: '20px 16px', gap: 14 }}
-                >
-                    <h2 style={{ fontSize: 15, fontWeight: 630, color: '#25282d' }}>
-                        Investigation graph
-                    </h2>
-                    <p style={{ fontSize: 12, color: '#737882', lineHeight: 1.6 }}>
-                        Search people, claims, and sources attached to this investigation.
-                    </p>
+                <div className="graph-search-box" style={{ position: 'relative' }}>
+                    <Search size={14} color="var(--text-muted)" />
+                    <input
+                        type="text"
+                        placeholder="Search entities or claims…"
+                        value={query}
+                        onChange={e => setQuery(e.target.value)}
+                        onKeyDown={e => { if (e.key === 'Enter') handleSearch(); }}
+                        aria-label="Search graph"
+                    />
+                    {searching && <LoaderCircle size={14} className="spin" color="var(--text-muted)" />}
+                </div>
 
-                    <div className="graph-scope-card">
-                        <ShieldCheck size={13} />
-                        <span>
-                            {investigationLabel}
-                            <small>Results stay within this investigation</small>
-                        </span>
-                    </div>
+                <button className="btn btn-primary btn-sm" onClick={handleSearch} disabled={searching}>
+                    Search
+                </button>
 
-                    <form onSubmit={handleSearchSubmit} style={{ marginTop: 'auto' }}>
-                        <div className="graph-search-form" style={{ margin: 0 }}>
-                            <Search size={14} />
-                            <input
-                                type="search"
-                                value={query}
-                                onChange={e => setQuery(e.target.value)}
-                                placeholder="Search the graph…"
-                                disabled={isAsking}
-                            />
-                            <button type="submit" disabled={isAsking || !query.trim()}>
-                                {isAsking ? <Loader2 size={14} className="spin" /> : 'Search'}
-                            </button>
-                        </div>
-                    </form>
-
+                {focalName && (
                     <button
-                        type="button"
-                        onClick={handleToggleShowAll}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '8px 11px', background: '#f5f6f8', border: '1px solid #dfe2e7', borderRadius: 7, fontSize: 11, color: '#5f636b', cursor: 'pointer', marginTop: 4 }}
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setShowAll(v => !v)}
+                        title={showAll ? 'Hide background claims' : 'Show all claims'}
                     >
                         {showAll ? <EyeOff size={13} /> : <Eye size={13} />}
-                        {showAll ? 'Hide historical claims' : 'Show all claims'}
+                        {showAll ? 'Investigation only' : 'Show all'}
+                    </button>
+                )}
+
+                {focalName && (
+                    <button className="btn btn-secondary btn-sm" onClick={() => loadNeighborhood(focalName)}>
+                        <RefreshCcw size={13} />
+                    </button>
+                )}
+
+                {focalName && (
+                    <span style={{ fontSize: 12, color: 'var(--text-muted)', marginLeft: 4 }}>
+                        Exploring: <strong style={{ color: 'var(--text-primary)' }}>{focalName}</strong>
+                    </span>
+                )}
+            </div>
+
+            {/* Search results dropdown */}
+            {searchResults.length > 0 && (
+                <div className="graph-search-results" style={{ top: 54, left: 60 }}>
+                    {searchResults.slice(0, 10).map((r, i) => (
+                        <div key={i} className="search-result-item" onClick={() => handleSelectResult(r)}>
+                            <div>
+                                <div className="name">{r.name || r.subject}</div>
+                                <div className="sub">{r.type || 'Entity'} · {r.mention_count ?? 0} mentions</div>
+                            </div>
+                        </div>
+                    ))}
+                    <button
+                        className="btn btn-ghost"
+                        style={{ width: '100%', padding: '8px 14px', borderRadius: 0, fontSize: 11.5, color: 'var(--text-muted)' }}
+                        onClick={() => setSearchResults([])}
+                    >
+                        Close
                     </button>
                 </div>
             )}
 
             {/* Graph canvas */}
-            <div className="graph-canvas" style={{ flex: 1, position: 'relative', background: BG }}>
-                {/* Mobile back button */}
-                {isMobile && (
-                    <button
-                        onClick={() => setShowMobileGraph(false)}
-                        style={{ position: 'absolute', top: 14, left: 14, zIndex: 10, display: 'flex', alignItems: 'center', gap: 6, padding: '7px 12px', background: '#fff', border: '1px solid #e6e8ec', borderRadius: 20, fontSize: 12, color: '#5f636b', cursor: 'pointer', boxShadow: '0 2px 8px rgba(27,35,48,0.08)' }}
-                    >
-                        <ChevronLeft size={14} /> Back
-                    </button>
-                )}
-
-                {/* Loading / empty states */}
-                {loading && (
-                    <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%,-50%)', display: 'flex', alignItems: 'center', gap: 10, padding: '12px 18px', background: '#fff', borderRadius: 10, boxShadow: '0 4px 16px rgba(27,35,48,0.1)', zIndex: 20, fontSize: 13, color: '#5f636b' }}>
-                        <Loader2 size={16} className="spin" /> Loading graph…
+            <div className="graph-canvas" style={{ flex: 1, position: 'relative' }}>
+                {graphLoading && (
+                    <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(245,245,247,0.7)', zIndex: 20, gap: 10, flexDirection: 'column' }}>
+                        <LoaderCircle size={24} className="spin" color="var(--color-blue)" />
+                        <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Building graph…</span>
                     </div>
                 )}
 
-                {!loading && elements.length === 0 && hasStarted && (
-                    <div style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%,-50%)', textAlign: 'center', color: '#858992', fontSize: 13 }}>
-                        <p>No graph data found.</p>
+                {!graphLoading && elements.length === 0 ? (
+                    <div className="state-container">
+                        <Network size={36} color="var(--text-muted)" strokeWidth={1.3} />
+                        <h2>Search to explore</h2>
+                        <p>Enter an entity name above to load its knowledge graph neighborhood.</p>
                     </div>
-                )}
-
-                {elements.length > 0 && (
+                ) : (
                     <CytoscapeComponent
-                        elements={CytoscapeComponent.normalizeElements(elements)}
+                        elements={elements}
                         style={{ width: '100%', height: '100%' }}
                         stylesheet={CY_STYLE}
-                        layout={LAYOUT}
-                        cy={attachCyEvents}
+                        layout={{ name: 'fcose', animate: true, animationDuration: 600, randomize: false, nodeRepulsion: 8000 }}
+                        cy={cy => {
+                            cyRef.current = cy;
+                            cy.on('tap', 'node', e => handleNodeTap(e.target));
+                        }}
                     />
                 )}
 
                 {/* Legend */}
-                {elements.length > 0 && !isMobile && (
+                {elements.length > 0 && (
                     <div className="legend">
-                        <div className="legend-title">Claim status</div>
+                        <div className="legend-title">Legend</div>
                         {[
-                            ['active', 'Active'],
-                            ['disputed', 'Disputed'],
-                            ['stale', 'Superseded'],
-                            ['retracted', 'Retracted'],
-                        ].map(([cls, label]) => (
-                            <div key={cls} className="legend-item">
-                                <div className={`legend-dot ${cls}`} />
-                                <span style={{ fontSize: 11, color: '#5f636b' }}>{label}</span>
+                            { cls: 'active',   label: 'Active claim' },
+                            { cls: 'disputed', label: 'Disputed' },
+                            { cls: 'stale',    label: 'Superseded' },
+                            { cls: 'retracted',label: 'Retracted' },
+                        ].map(l => (
+                            <div key={l.cls} className="legend-item">
+                                <span className={`legend-dot ${l.cls}`} />
+                                {l.label}
                             </div>
                         ))}
                     </div>
                 )}
 
-                {/* Hover tooltip */}
-                {hoveredNode && !isMobile && (
-                    <div
-                        className="hover-tooltip"
-                        style={{ left: hoveredNode.x, top: hoveredNode.y - 8 }}
-                    >
-                        <div className="tooltip-title">{hoveredNode.data.type}</div>
-                        <div className="tooltip-text">{hoveredNode.data.label}</div>
-                        {hoveredNode.data.epistemic_score != null && (
-                            <div className="tooltip-score">
-                                Score: {Math.round(hoveredNode.data.epistemic_score * 100)}%
-                            </div>
-                        )}
-                    </div>
-                )}
-
-                {/* Inspector panel */}
+                {/* Inspector sidebar */}
                 {selectedNode && (
                     <div className="inspector-sidebar">
                         <div className="inspector-header">
-                            <h2>
-                                {selectedNode.type === 'Entity'
-                                    ? selectedNode.label
-                                    : selectedNode.type === 'Claim'
-                                        ? 'Claim detail'
-                                        : 'Evidence'}
-                            </h2>
-                            <button
-                                className="icon-button"
-                                onClick={() => setSelectedNode(null)}
-                                aria-label="Close inspector"
-                            >
+                            <h2>{selectedNode.type === 'Entity' ? 'Entity' : 'Claim'}</h2>
+                            <button className="icon-button sm" onClick={() => { setSelectedNode(null); setClaimDetail(null); }}>
                                 <X size={16} />
                             </button>
                         </div>
-
                         <div className="inspector-body">
-                            {selectedNode.type === 'Entity' && (
-                                <>
-                                    <div className="inspector-full-text">
-                                        <h3>Entity</h3>
-                                        <p>{selectedNode.label}</p>
+                            {inspectorLoading ? (
+                                <div className="flex items-center gap-2" style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+                                    <LoaderCircle size={16} className="spin" /> Loading claim…
+                                </div>
+                            ) : selectedNode.type === 'Entity' ? (
+                                <EntityInspector name={selectedNode.label || selectedNode.name} />
+                            ) : claimDetail ? (
+                                <ClaimInspector claim={claimDetail} />
+                            ) : (
+                                <div>
+                                    <div className="inspector-section">
+                                        <h3>Statement</h3>
+                                        <div className="inspector-claim-text">{selectedNode.label || '—'}</div>
                                     </div>
-                                    {/* Inspector tabs */}
-                                    <div style={{ display: 'flex', gap: 4, borderBottom: '1px solid #e7e8eb', marginBottom: 12 }}>
-                                        {['facts', 'timeline'].map(tab => (
-                                            <button
-                                                key={tab}
-                                                type="button"
-                                                onClick={() => setInspectorTab(tab)}
-                                                style={{ padding: '7px 11px', fontSize: 11, fontWeight: 540, color: inspectorTab === tab ? '#2867c7' : '#737882', background: 'transparent', border: 'none', borderBottom: inspectorTab === tab ? '2px solid #2867c7' : '2px solid transparent', cursor: 'pointer', textTransform: 'capitalize' }}
-                                            >
-                                                {tab}
-                                            </button>
-                                        ))}
-                                    </div>
-
-                                    {factsLoading ? (
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#858992', fontSize: 12 }}>
-                                            <Loader2 size={14} className="spin" /> Loading…
-                                        </div>
-                                    ) : entityFacts && inspectorTab === 'facts' ? (
-                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                                            {(entityFacts.claims || []).slice(0, 10).map((claim, idx) => (
-                                                <div key={claim.id || idx} style={{ padding: '9px 10px', background: '#f8f9fb', border: '1px solid #eceef1', borderRadius: 8 }}>
-                                                    <div style={{ fontSize: 12, color: '#30343a', marginBottom: 3 }}>
-                                                        <span style={{ color: '#737882', fontWeight: 400 }}>{claim.subject}</span>{' '}
-                                                        <span style={{ color: '#2867c7', fontStyle: 'italic', fontSize: 11 }}>{claim.predicate}</span>{' '}
-                                                        <strong>{claim.object || claim.target_entity}</strong>
-                                                    </div>
-                                                    {claim.source_name && (
-                                                        <div style={{ fontSize: 10, color: '#858992' }}>{claim.source_name}</div>
-                                                    )}
-                                                    {claim.epistemic_score != null && (
-                                                        <ScoreBar score={claim.epistemic_score} />
-                                                    )}
-                                                </div>
-                                            ))}
-                                            {!entityFacts.claims?.length && (
-                                                <p style={{ fontSize: 12, color: '#858992' }}>No claims found for this entity.</p>
-                                            )}
-                                        </div>
-                                    ) : entityFacts && inspectorTab === 'timeline' ? (
-                                        <div style={{ fontSize: 12, color: '#454a52' }}>
-                                            {(entityFacts.timeline || []).slice(0, 10).map((item, idx) => (
-                                                <div key={idx} style={{ display: 'flex', gap: 10, padding: '7px 0', borderBottom: '1px solid #f0f1f3' }}>
-                                                    <div style={{ width: 60, flex: '0 0 60px', fontSize: 10, color: '#858992' }}>{item.date || item.valid_from}</div>
-                                                    <div>{item.predicate} {item.object || item.object_entity}</div>
-                                                </div>
-                                            ))}
-                                            {!entityFacts.timeline?.length && (
-                                                <p style={{ color: '#858992' }}>No timeline data.</p>
-                                            )}
-                                        </div>
-                                    ) : null}
-                                </>
-                            )}
-
-                            {selectedNode.type === 'Claim' && (
-                                <>
-                                    <div className="inspector-full-text">
-                                        <h3>Claim statement</h3>
-                                        <p>
-                                            {selectedNode.claim_statement ||
-                                                `${selectedNode.subject} ${selectedNode.predicate} ${selectedNode.object_entity}`}
-                                        </p>
-                                    </div>
-
-                                    <div className="inspector-metric-grid">
-                                        <div className="metric-box">
-                                            <label>Status</label>
-                                            <div className="metric-val" style={{ fontSize: 13 }}>
-                                                {selectedNode.lifecycle || 'ACTIVE'}
-                                            </div>
-                                        </div>
-                                        <div className="metric-box">
-                                            <label>Epistemic score</label>
-                                            <div className="metric-val">
-                                                {selectedNode.epistemic_score != null
-                                                    ? `${Math.round(selectedNode.epistemic_score * 100)}%`
-                                                    : '—'}
-                                            </div>
-                                        </div>
-                                    </div>
-
-                                    {selectedNode.temporal_anchor && (
-                                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#a76e14' }}>
-                                            <Clock size={12} />
-                                            {selectedNode.temporal_anchor}
-                                        </div>
-                                    )}
-
-                                    {selectedNode.quote_context && (
-                                        <div className="inspector-evidence">
-                                            <h3>Source passage</h3>
-                                            <blockquote className="evidence-quote">
-                                                {selectedNode.quote_context}
-                                            </blockquote>
-                                        </div>
-                                    )}
-
-                                    {(selectedNode.article_url || selectedNode.source_name) && (
-                                        <div className="inspector-source">
-                                            <h3>Source</h3>
-                                            {selectedNode.source_name && (
-                                                <div className="source-meta">
-                                                    <strong>{selectedNode.source_name}</strong>
-                                                </div>
-                                            )}
-                                            {selectedNode.article_title && (
-                                                <div className="source-meta">
-                                                    {selectedNode.article_title}
-                                                </div>
-                                            )}
-                                            {selectedNode.article_url && (
-                                                <a
-                                                    href={selectedNode.article_url}
-                                                    target="_blank"
-                                                    rel="noreferrer"
-                                                    className="source-link"
-                                                >
-                                                    <ExternalLink size={12} /> Open source
-                                                </a>
-                                            )}
-                                        </div>
-                                    )}
-                                </>
+                                </div>
                             )}
                         </div>
                     </div>
                 )}
             </div>
+        </div>
+    );
+}
+
+function EntityInspector({ name }) {
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(true);
+
+    useEffect(() => {
+        api.getEntity(name)
+            .then(setData)
+            .catch(console.error)
+            .finally(() => setLoading(false));
+    }, [name]);
+
+    if (loading) return <div className="flex items-center gap-2" style={{ color: 'var(--text-muted)', fontSize: 12 }}><LoaderCircle size={14} className="spin" /> Loading…</div>;
+
+    return (
+        <div>
+            <div className="inspector-section" style={{ marginBottom: 16 }}>
+                <h3>Entity</h3>
+                <div className="inspector-claim-text">{name}</div>
+                {data?.mention_count && (
+                    <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--text-muted)' }}>{data.mention_count} mentions in graph</div>
+                )}
+            </div>
+            {data?.claims && data.claims.length > 0 && (
+                <div className="inspector-section">
+                    <h3>Recent claims ({data.claims.length})</h3>
+                    <div style={{ display: 'grid', gap: 8 }}>
+                        {data.claims.slice(0, 6).map(c => (
+                            <div key={c.id} style={{ padding: '8px 10px', background: 'var(--bg-base)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)', fontSize: 11.5 }}>
+                                <div style={{ fontWeight: 550, marginBottom: 3, color: 'var(--text-primary)' }}>{c.claim_statement || `${c.predicate} ${c.object_entity}`}</div>
+                                <div style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: 10.5 }}>
+                                    Score {c.epistemic_score != null ? (c.epistemic_score * 100).toFixed(0) + '%' : '—'} · {c.lifecycle}
+                                </div>
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+}
+
+function ClaimInspector({ claim }) {
+    const score = claim.epistemic_score;
+    const prov  = claim.provenance || {};
+
+    return (
+        <div>
+            <div className="inspector-section">
+                <h3>Statement</h3>
+                <div className="inspector-claim-text">{claim.claim_statement || `${claim.subject} ${claim.predicate?.replace(/_/g, ' ')} ${claim.object_entity}`}</div>
+            </div>
+
+            <div className="inspector-metric-grid">
+                {score != null && (
+                    <div className="metric-box">
+                        <label>Epistemic score</label>
+                        <div className="metric-val">{(score * 100).toFixed(1)}%</div>
+                    </div>
+                )}
+                {claim.lifecycle && (
+                    <div className="metric-box">
+                        <label>Status</label>
+                        <div className="metric-val" style={{ fontSize: 12 }}>{claim.lifecycle}</div>
+                    </div>
+                )}
+                {claim.temporal_anchor && (
+                    <div className="metric-box">
+                        <label>When</label>
+                        <div className="metric-val" style={{ fontSize: 12 }}>{claim.temporal_anchor}</div>
+                    </div>
+                )}
+                {claim.spatial_anchor && (
+                    <div className="metric-box">
+                        <label>Where</label>
+                        <div className="metric-val" style={{ fontSize: 12 }}>{claim.spatial_anchor}</div>
+                    </div>
+                )}
+            </div>
+
+            {claim.quote_context && (
+                <div className="inspector-section">
+                    <h3>Source passage</h3>
+                    <blockquote className="evidence-quote">"{claim.quote_context}"</blockquote>
+                </div>
+            )}
+
+            {(prov.internet_original_url || claim.source_url) && (
+                <a
+                    href={prov.internet_original_url || claim.source_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="source-link"
+                >
+                    <ExternalLink size={12} /> View source
+                </a>
+            )}
+
+            {claim.corroborations && claim.corroborations.length > 0 && (
+                <div className="inspector-section">
+                    <h3>Corroborations ({claim.corroborations.length})</h3>
+                    <div style={{ display: 'grid', gap: 6 }}>
+                        {claim.corroborations.slice(0, 4).map((c, i) => (
+                            <div key={i} style={{ padding: '7px 10px', background: 'var(--bg-base)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-subtle)', fontSize: 11 }}>
+                                <div style={{ color: 'var(--text-muted)' }}>{c.evidence_source || c.source_name || 'Unknown source'}</div>
+                                {c.quote_context && <div style={{ color: 'var(--text-secondary)', marginTop: 3, fontStyle: 'italic' }}>"{c.quote_context.slice(0, 120)}…"</div>}
+                            </div>
+                        ))}
+                    </div>
+                </div>
+            )}
         </div>
     );
 }

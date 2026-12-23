@@ -1,93 +1,86 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
     ArrowLeft, ArrowRight, CheckCircle2, ClipboardCheck,
-    Gauge, RefreshCcw, ShieldAlert,
+    Gauge, LoaderCircle, RefreshCcw, ShieldAlert,
 } from 'lucide-react';
 import { api } from '../api';
 
 const LIMIT = 10;
 
-const REVIEW_STAGES = [
-    { id: 'ANNOTATE', label: 'Independent annotation', description: 'Label cases created by another reviewer.' },
-    { id: 'ADJUDICATE', label: 'Independent adjudication', description: 'A second reviewer finalizes an annotation.' },
-    { id: 'UNCERTAIN', label: 'Uncertain cases', description: 'Resolve or retain cases that could not be labeled confidently.' },
-    { id: 'ALL', label: 'All open cases', description: 'All pending, unresolved, and uncertain evaluation cases.' },
+const STAGES = [
+    { id: 'ANNOTATE',    label: 'Annotate',      description: 'Label model predictions independently.' },
+    { id: 'ADJUDICATE',  label: 'Adjudicate',    description: 'Finalize a second reviewer\'s annotation.' },
+    { id: 'UNCERTAIN',   label: 'Uncertain',     description: 'Resolve cases that couldn\'t be labeled confidently.' },
+    { id: 'ALL',         label: 'All open',      description: 'All pending and unresolved cases.' },
 ];
 
 const TASKS = [
-    { id: '', label: 'All evaluation tasks' },
-    { id: 'EXTRACTION_FIDELITY', label: 'Extraction fidelity' },
-    { id: 'CITATION_ACCURACY', label: 'Citation accuracy' },
-    { id: 'DUPLICATE_MATCHING', label: 'Duplicate matching' },
+    { id: '',                      label: 'All tasks' },
+    { id: 'EXTRACTION_FIDELITY',   label: 'Extraction fidelity' },
+    { id: 'CITATION_ACCURACY',     label: 'Citation accuracy' },
+    { id: 'DUPLICATE_MATCHING',    label: 'Duplicate matching' },
     { id: 'STANCE_CLASSIFICATION', label: 'Stance classification' },
 ];
 
-const TASK_LABELS = Object.fromEntries(
-    TASKS.filter(t => t.id).map(t => [t.id, t.label])
-);
+const TASK_LABELS = Object.fromEntries(TASKS.filter(t => t.id).map(t => [t.id, t.label]));
+const STANCE_OPTIONS = ['SUPPORTS', 'CONTRADICTS', 'UNRELATED'];
 
-const STANCE_LABELS = ['SUPPORTS', 'CONTRADICTS', 'UNRELATED'];
-
-function formatDate(value) {
-    if (!value) return 'Not recorded';
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) return 'Unknown';
-    return `${new Intl.DateTimeFormat(undefined, {
-        year: 'numeric', month: 'short', day: 'numeric',
-        hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'UTC',
-    }).format(date)} UTC`;
+function fmtDate(val) {
+    if (!val) return '—';
+    const d = new Date(val);
+    return isNaN(d) ? '—' : new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone: 'UTC' }).format(d) + ' UTC';
 }
 
-function formatGate(gate) {
-    return gate.replace(/_/g, ' ').toLowerCase();
-}
-
-function getEditorMatches(label) {
-    const references = label?.referenceClaims || [];
-    return Object.fromEntries(
-        (label?.matches || []).flatMap(match => {
-            const index = references.findIndex(r => r.id === match.referenceId);
-            return index < 0 ? [] : [[match.predictionId, `reference-${index + 1}`]];
-        })
-    );
-}
-
-function ErrorMessage({ children }) {
-    return <p className="evaluation-error" role="alert">{children}</p>;
-}
-
-function JsonDisclosure({ label, value }) {
+function MetricRow({ label, value }) {
     return (
-        <details className="evaluation-json">
-            <summary>{label}</summary>
-            <pre>{JSON.stringify(value, null, 2)}</pre>
-        </details>
+        <div className="row">
+            <span>{label}</span>
+            <span>{value != null ? (typeof value === 'number' ? (value * 100).toFixed(1) + '%' : value) : '—'}</span>
+        </div>
     );
 }
 
-// ── Label editor ───────────────────────────────────────────────────────────
-function EvaluationLabelEditor({
-    task, item, label, setLabel, referenceText, setReferenceText, matches, setMatches,
-}) {
+function EvalMetrics({ evaluation }) {
+    if (!evaluation || Object.keys(evaluation).length === 0) {
+        return (
+            <div className="empty-panel compact">
+                <ClipboardCheck size={24} color="var(--text-muted)" />
+                <h3>No adjudicated cases yet</h3>
+                <p>Annotate and adjudicate cases below to build the holdout evaluation set.</p>
+            </div>
+        );
+    }
+
+    return (
+        <div className="evaluation-metrics-grid">
+            {Object.entries(evaluation).map(([task, metrics]) => (
+                <div key={task} className="eval-metric-card">
+                    <div className="task">{TASK_LABELS[task] || task}</div>
+                    <MetricRow label="Precision" value={metrics.precision} />
+                    <MetricRow label="Recall"    value={metrics.recall} />
+                    <MetricRow label="F1"        value={metrics.f1} />
+                    <MetricRow label="Cases"     value={metrics.total_cases} />
+                </div>
+            ))}
+        </div>
+    );
+}
+
+function LabelEditor({ task, label, setLabel }) {
     if (task === 'CITATION_ACCURACY') {
         return (
             <div className="evaluation-label-grid">
                 {[
                     ['citationCorrect', 'Is the cited source correct?'],
-                    ['passageExact', 'Is the cited passage an exact match?'],
+                    ['passageExact',    'Is the cited passage an exact match?'],
                 ].map(([key, prompt]) => (
-                    <label className="evaluation-field" key={key}>
+                    <label key={key} className="evaluation-field">
                         {prompt}
                         <select
                             value={label[key] === true ? 'true' : label[key] === false ? 'false' : ''}
-                            onChange={e =>
-                                setLabel(prev => ({
-                                    ...prev,
-                                    [key]: e.target.value === '' ? undefined : e.target.value === 'true',
-                                }))
-                            }
+                            onChange={e => setLabel(p => ({ ...p, [key]: e.target.value === '' ? undefined : e.target.value === 'true' }))}
                         >
-                            <option value="">Choose an answer</option>
+                            <option value="">Choose…</option>
                             <option value="true">Yes</option>
                             <option value="false">No</option>
                         </select>
@@ -100,19 +93,14 @@ function EvaluationLabelEditor({
     if (task === 'DUPLICATE_MATCHING') {
         return (
             <label className="evaluation-field">
-                Do these claims refer to the same underlying claim?
+                Are these the same underlying claim?
                 <select
                     value={label.isDuplicate === true ? 'true' : label.isDuplicate === false ? 'false' : ''}
-                    onChange={e =>
-                        setLabel(prev => ({
-                            ...prev,
-                            isDuplicate: e.target.value === '' ? undefined : e.target.value === 'true',
-                        }))
-                    }
+                    onChange={e => setLabel(p => ({ ...p, isDuplicate: e.target.value === '' ? undefined : e.target.value === 'true' }))}
                 >
-                    <option value="">Choose an answer</option>
-                    <option value="true">Yes, they are duplicates</option>
-                    <option value="false">No, they are different claims</option>
+                    <option value="">Choose…</option>
+                    <option value="true">Yes, duplicates</option>
+                    <option value="false">No, different claims</option>
                 </select>
             </label>
         );
@@ -121,566 +109,308 @@ function EvaluationLabelEditor({
     if (task === 'STANCE_CLASSIFICATION') {
         return (
             <label className="evaluation-field">
-                What is the relationship between the claims?
-                <select
-                    value={label.stance || ''}
-                    onChange={e => setLabel(prev => ({ ...prev, stance: e.target.value }))}
-                >
-                    <option value="">Choose a stance</option>
-                    {STANCE_LABELS.map(stance => (
-                        <option key={stance} value={stance}>{stance}</option>
-                    ))}
+                Relationship between claims
+                <select value={label.stance || ''} onChange={e => setLabel(p => ({ ...p, stance: e.target.value }))}>
+                    <option value="">Choose…</option>
+                    {STANCE_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
                 </select>
             </label>
         );
     }
 
     // EXTRACTION_FIDELITY
-    const referenceClaims = referenceText
-        .split(/\r?\n/)
-        .map(line => line.trim())
-        .filter(Boolean);
-    const referenceIds = referenceClaims.map((_, i) => `reference-${i + 1}`);
-    const predictedClaims = item.prediction?.claims || [];
+    const fields = [
+        ['subjectCorrect',      'Subject is correct'],
+        ['predicateCorrect',    'Predicate is correct'],
+        ['objectCorrect',       'Object is correct'],
+        ['temporalCorrect',     'Temporal anchor is correct'],
+        ['verifiabilityCorrect','Verifiability flag is correct'],
+    ];
 
     return (
-        <div className="evaluation-extraction-editor">
-            <label className="evaluation-field">
-                Reference claims, one per line. Leave empty only when the source contains no
-                extractable claims.
-                <textarea
-                    rows={5}
-                    value={referenceText}
-                    onChange={e => setReferenceText(e.target.value)}
-                    placeholder="Enter one independently verified claim per line"
-                />
-            </label>
-            <div className="evaluation-match-list">
-                <strong>Match extracted claims to the reference</strong>
-                {predictedClaims.length === 0 && (
-                    <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                        The system produced no claims for this case.
-                    </p>
-                )}
-                {predictedClaims.map(claim => (
-                    <label className="evaluation-match-row" key={claim.id}>
-                        <span>
-                            <b>{claim.id}</b> {claim.statement}
-                        </span>
-                        <select
-                            value={matches[claim.id] || ''}
-                            onChange={e =>
-                                setMatches(prev => ({ ...prev, [claim.id]: e.target.value }))
-                            }
-                        >
-                            <option value="">No matching reference</option>
-                            {referenceClaims.map((statement, idx) => {
-                                const id = referenceIds[idx];
-                                const selectedElsewhere = Object.entries(matches).some(
-                                    ([predId, refId]) => predId !== claim.id && refId === id
-                                );
-                                return (
-                                    <option key={id} value={id} disabled={selectedElsewhere}>
-                                        {statement}
-                                    </option>
-                                );
-                            })}
-                        </select>
-                    </label>
-                ))}
-            </div>
-        </div>
-    );
-}
-
-function isLabelComplete(task, label, referenceText, matches, item) {
-    if (task === 'CITATION_ACCURACY') {
-        return typeof label.citationCorrect === 'boolean' && typeof label.passageExact === 'boolean';
-    }
-    if (task === 'DUPLICATE_MATCHING') return typeof label.isDuplicate === 'boolean';
-    if (task === 'STANCE_CLASSIFICATION') return STANCE_LABELS.includes(label.stance);
-    const referenceCount = referenceText
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .filter(Boolean).length;
-    const validRefs = new Set(
-        Array.from({ length: referenceCount }, (_, i) => `reference-${i + 1}`)
-    );
-    const selectedRefs = Object.entries(matches)
-        .filter(([, refId]) => refId)
-        .map(([, refId]) => refId);
-    return (
-        selectedRefs.every(refId => validRefs.has(refId)) &&
-        new Set(selectedRefs).size === selectedRefs.length &&
-        (item.prediction?.claims || []).every(
-            claim => !matches[claim.id] || validRefs.has(matches[claim.id])
-        )
-    );
-}
-
-// ── Evaluation case card ───────────────────────────────────────────────────
-function EvaluationCaseCard({ item, currentUserId, onSaved }) {
-    const isAnnotation = item.status === 'PENDING';
-    const previousLabel = isAnnotation ? null : item.annotation;
-    const [label, setLabel] = useState(previousLabel || {});
-    const [referenceText, setReferenceText] = useState(
-        (previousLabel?.referenceClaims || []).map(c => c.statement).join('\n')
-    );
-    const [matches, setMatches] = useState(getEditorMatches(previousLabel));
-    const [note, setNote] = useState(isAnnotation ? '' : item.annotation_note || '');
-    const [saving, setSaving] = useState(false);
-    const [error, setError] = useState('');
-
-    const reviewerConflict = isAnnotation
-        ? Number(item.created_by) === Number(currentUserId)
-        : Number(item.annotator_id) === Number(currentUserId);
-
-    const complete = isLabelComplete(item.task, label, referenceText, matches, item);
-
-    const submit = async decision => {
-        setSaving(true);
-        setError('');
-        try {
-            if (decision === 'UNCERTAIN') {
-                if (isAnnotation) {
-                    await api.annotateEvaluationCase(item.id, { decision, note: note || null });
-                } else {
-                    await api.adjudicateEvaluationCase(item.id, { decision, note: note || null });
-                }
-            } else {
-                let finalLabel = label;
-                if (item.task === 'EXTRACTION_FIDELITY') {
-                    const referenceClaims = referenceText
-                        .split(/\r?\n/)
-                        .map(l => l.trim())
-                        .filter(Boolean)
-                        .map((statement, i) => ({ id: `reference-${i + 1}`, statement }));
-                    finalLabel = {
-                        referenceClaims,
-                        matches: Object.entries(matches)
-                            .filter(([, refId]) => refId)
-                            .map(([predictionId, referenceId]) => ({ predictionId, referenceId })),
-                    };
-                }
-                const payload = {
-                    decision: isAnnotation ? 'LABEL' : 'ADJUDICATED',
-                    label: finalLabel,
-                    note: note || null,
-                };
-                if (isAnnotation) await api.annotateEvaluationCase(item.id, payload);
-                else await api.adjudicateEvaluationCase(item.id, payload);
-            }
-            await onSaved();
-        } catch (err) {
-            setError(err.message || 'Unable to save the evaluation review.');
-        } finally {
-            setSaving(false);
-        }
-    };
-
-    return (
-        <article className="evaluation-case review-card">
-            <header className="evaluation-case-header">
-                <div>
-                    <span className="evaluation-task">
-                        {TASK_LABELS[item.task] || item.task}
-                    </span>
-                    <h2>Case {item.id}</h2>
-                </div>
-                <span className={`evaluation-split ${item.dataset_split === 'HOLDOUT' ? 'holdout' : ''}`}>
-                    {item.dataset_split}
-                </span>
-            </header>
-
-            <div className="evaluation-case-meta">
-                <span><b>Dataset:</b> {item.dataset_version}</span>
-                <span><b>System:</b> {item.system_version || 'legacy-unspecified'}</span>
-                <span><b>Model:</b> {item.model_version || 'Not recorded'}</span>
-                <span><b>Created:</b> {formatDate(item.created_at)}</span>
-            </div>
-
-            <div className="evaluation-evidence">
-                <JsonDisclosure label="Frozen case input" value={item.input} />
-                <JsonDisclosure label="Frozen system prediction" value={item.prediction} />
-                <JsonDisclosure label="Source references" value={item.source_refs} />
-                {!isAnnotation && item.annotation && (
-                    <JsonDisclosure label="Initial reviewer label" value={item.annotation} />
-                )}
-            </div>
-
-            {item.review_history?.length > 0 && (
-                <details className="evaluation-history">
-                    <summary>Review history ({item.review_history.length})</summary>
-                    <ol>
-                        {item.review_history.map((event, idx) => (
-                            <li key={`${event.action}-${idx}`}>
-                                <b>{event.action}</b> by {event.reviewerEmail || 'reviewer'} ·{' '}
-                                {formatDate(event.createdAt)}
-                                {event.note && <p>{event.note}</p>}
-                            </li>
-                        ))}
-                    </ol>
-                </details>
-            )}
-
-            {reviewerConflict ? (
-                <div className="evaluation-reviewer-warning" role="status">
-                    <ShieldAlert size={16} />
-                    <span>
-                        {isAnnotation
-                            ? 'You created this case. Another platform admin must provide the independent annotation.'
-                            : 'You provided the initial annotation. A different platform admin must adjudicate it.'}
-                    </span>
-                </div>
-            ) : (
-                <div className="evaluation-review-form">
-                    <h3>
-                        {isAnnotation ? 'Independent annotation' : 'Independent adjudication'}
-                    </h3>
-                    <p>
-                        {isAnnotation
-                            ? 'Compare the frozen input with the system prediction and enter the reference label.'
-                            : 'Review the first label independently, then submit the final gold label.'}
-                    </p>
-
-                    <EvaluationLabelEditor
-                        task={item.task}
-                        item={item}
-                        label={label}
-                        setLabel={setLabel}
-                        referenceText={referenceText}
-                        setReferenceText={setReferenceText}
-                        matches={matches}
-                        setMatches={setMatches}
-                    />
-
-                    <label className="evaluation-field">
-                        Reviewer note (optional)
-                        <textarea
-                            rows={2}
-                            value={note}
-                            onChange={e => setNote(e.target.value)}
-                        />
-                    </label>
-
-                    {error && <ErrorMessage>{error}</ErrorMessage>}
-
-                    <div className="evaluation-actions">
-                        <button
-                            type="button"
-                            className="btn btn-primary"
-                            disabled={saving || !complete}
-                            onClick={() => submit('LABEL')}
-                        >
-                            <CheckCircle2 size={14} />
-                            {isAnnotation ? 'Submit independent label' : 'Finalize gold label'}
-                        </button>
-                        <button
-                            type="button"
-                            className="btn btn-secondary"
-                            disabled={saving}
-                            onClick={() => submit('UNCERTAIN')}
-                        >
-                            {isAnnotation ? 'Mark uncertain' : 'Cannot adjudicate'}
-                        </button>
-                    </div>
-                    {!complete && (
-                        <small className="evaluation-hint">
-                            Complete the required task labels before submitting.
-                        </small>
-                    )}
-                </div>
-            )}
-        </article>
-    );
-}
-
-// ── Quality gates ──────────────────────────────────────────────────────────
-function QualityGates({ evaluation, loading, error }) {
-    if (loading) {
-        return (
-            <p className="evaluation-muted">Loading holdout quality gates…</p>
-        );
-    }
-    if (error) return <ErrorMessage>{error}</ErrorMessage>;
-    if (!evaluation?.groups?.length) {
-        return (
-            <p className="evaluation-muted">
-                No adjudicated holdout evaluation sets are available yet. Pipeline status and
-                graph presence are not correctness labels.
-            </p>
-        );
-    }
-    return (
-        <div className="evaluation-groups">
-            {evaluation.groups.map(group => (
-                <section
-                    className="evaluation-group"
-                    key={`${group.datasetVersion}-${group.systemVersion}-${group.modelVersion || 'unspecified'}`}
-                >
-                    <header>
-                        <strong>{group.datasetVersion}</strong>
-                        <span>System: {group.systemVersion || 'legacy-unspecified'}</span>
-                        <span>Model: {group.modelVersion || 'Not recorded'}</span>
-                    </header>
-                    <div className="evaluation-gate-grid">
-                        {Object.entries(group.tasks).map(([task, result]) => (
-                            <article className="evaluation-gate-card" key={task}>
-                                <h4>{TASK_LABELS[task] || task}</h4>
-                                <strong className={`evaluation-gate gate-${result.releaseGate.toLowerCase()}`}>
-                                    {formatGate(result.releaseGate)}
-                                </strong>
-                                <p>
-                                    {result.adjudicatedCases} / {result.minimumRequired} adjudicated
-                                    holdout cases
-                                </p>
-                                <p>{result.reviewableCases} cases awaiting/under review</p>
-                                <details>
-                                    <summary>Metrics and acceptance targets</summary>
-                                    <pre>
-                                        {JSON.stringify(
-                                            { metrics: result.metrics, thresholds: result.thresholds },
-                                            null,
-                                            2
-                                        )}
-                                    </pre>
-                                </details>
-                            </article>
-                        ))}
-                    </div>
-                </section>
+        <div className="evaluation-label-grid">
+            {fields.map(([key, prompt]) => (
+                <label key={key} className="evaluation-field">
+                    {prompt}
+                    <select
+                        value={label[key] === true ? 'true' : label[key] === false ? 'false' : ''}
+                        onChange={e => setLabel(p => ({ ...p, [key]: e.target.value === '' ? undefined : e.target.value === 'true' }))}
+                    >
+                        <option value="">Choose…</option>
+                        <option value="true">Correct</option>
+                        <option value="false">Incorrect</option>
+                    </select>
+                </label>
             ))}
         </div>
     );
 }
 
-// ── Main page ──────────────────────────────────────────────────────────────
-export default function ModelEvaluationReviews({ currentUser }) {
-    const [stage, setStage] = useState('ANNOTATE');
-    const [task, setTask] = useState('');
-    const [page, setPage] = useState(1);
-    const [refreshToken, setRefreshToken] = useState(0);
-    const [queue, setQueue] = useState({ cases: [], counts: {}, total: 0 });
-    const [queueLoading, setQueueLoading] = useState(true);
-    const [queueError, setQueueError] = useState('');
-    const [evaluation, setEvaluation] = useState(null);
-    const [curveLoading, setCurveLoading] = useState(true);
-    const [curveError, setCurveError] = useState('');
+function EvaluationCaseCard({ item, stage, onSubmit }) {
+    const [label, setLabel]   = useState({});
+    const [note, setNote]     = useState('');
+    const [loading, setLoading] = useState(false);
+    const [error, setError]   = useState('');
+    const [done, setDone]     = useState(false);
 
-    useEffect(() => {
-        let current = true;
-        setQueueLoading(true);
-        setQueueError('');
-        api.getEvaluationReviewQueue({ task, stage, page, limit: LIMIT })
-            .then(result => {
-                if (!current) return;
-                setQueue(result);
-                if (page > 1 && (page - 1) * LIMIT >= result.total) {
-                    setPage(Math.max(1, Math.ceil(result.total / LIMIT)));
-                }
-            })
-            .catch(err => {
-                if (!current) return;
-                setQueueError(err.message || 'Could not load evaluation review cases.');
-            })
-            .finally(() => {
-                if (current) setQueueLoading(false);
-            });
-        return () => { current = false; };
-    }, [stage, task, page, refreshToken]);
+    const isAdjudicate = stage === 'ADJUDICATE';
+    const task = item.task;
+
+    const handleSubmit = async () => {
+        setLoading(true);
+        setError('');
+        try {
+            if (isAdjudicate) {
+                await api.adjudicateEvaluationCase(item.id, { gold_label: label, adjudication_note: note });
+            } else {
+                await api.annotateEvaluationCase(item.id, { annotation: label, annotation_note: note });
+            }
+            setDone(true);
+            onSubmit(item.id);
+        } catch (e) {
+            setError(e.message || 'Submission failed.');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    if (done) {
+        return (
+            <div className="evaluation-case-card">
+                <div style={{ padding: '16px 18px', display: 'flex', alignItems: 'center', gap: 10, color: 'var(--color-emerald)', fontSize: 12.5 }}>
+                    <CheckCircle2 size={16} /> Submitted — thank you.
+                </div>
+            </div>
+        );
+    }
+
+    return (
+        <div className="evaluation-case-card">
+            <div className="evaluation-case-header">
+                <div>
+                    <span className="badge badge-blue" style={{ marginRight: 8 }}>{TASK_LABELS[task] || task}</span>
+                    <span className="task-label">Case #{String(item.id).slice(0, 8)}</span>
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{fmtDate(item.created_at)}</div>
+            </div>
+
+            <div className="evaluation-case-body">
+                {/* Input section */}
+                <div className="evaluation-section">
+                    <h4>Input</h4>
+                    {item.input && typeof item.input === 'object' ? (
+                        <div style={{ display: 'grid', gap: 6 }}>
+                            {Object.entries(item.input).slice(0, 8).map(([k, v]) => (
+                                <div key={k} style={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 10, fontSize: 12 }}>
+                                    <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>{k.replace(/_/g, ' ')}</span>
+                                    <span style={{ color: 'var(--text-secondary)' }}>{typeof v === 'object' ? JSON.stringify(v) : String(v)}</span>
+                                </div>
+                            ))}
+                        </div>
+                    ) : (
+                        <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>No input data.</span>
+                    )}
+                </div>
+
+                {/* Model prediction */}
+                <div className="evaluation-section">
+                    <h4>Model prediction</h4>
+                    {item.prediction && typeof item.prediction === 'object' ? (
+                        <div style={{ display: 'grid', gap: 6 }}>
+                            {Object.entries(item.prediction).slice(0, 8).map(([k, v]) => (
+                                <div key={k} style={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 10, fontSize: 12 }}>
+                                    <span style={{ color: 'var(--text-muted)', fontWeight: 600 }}>{k.replace(/_/g, ' ')}</span>
+                                    <span style={{ color: 'var(--text-secondary)' }}>{typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v ?? '—')}</span>
+                                </div>
+                            ))}
+                        </div>
+                    ) : (
+                        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>No prediction data.</span>
+                    )}
+                </div>
+
+                {/* Prior annotation for adjudication */}
+                {isAdjudicate && item.annotation && (
+                    <div className="evaluation-section">
+                        <h4>Prior annotation</h4>
+                        <div style={{ padding: '10px 12px', background: 'var(--bg-base)', borderRadius: 'var(--radius-md)', fontSize: 12, color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}>
+                            {JSON.stringify(item.annotation, null, 2)}
+                        </div>
+                        {item.annotation_note && (
+                            <div style={{ marginTop: 6, fontSize: 11.5, color: 'var(--text-muted)', fontStyle: 'italic' }}>"{item.annotation_note}"</div>
+                        )}
+                    </div>
+                )}
+
+                {/* Label editor */}
+                <div className="evaluation-section">
+                    <h4>{isAdjudicate ? 'Your gold label' : 'Your annotation'}</h4>
+                    <LabelEditor task={task} label={label} setLabel={setLabel} />
+                </div>
+
+                {/* Note */}
+                <label className="evaluation-field">
+                    Note <span style={{ color: 'var(--text-muted)', fontSize: 10, fontWeight: 400 }}>(optional)</span>
+                    <textarea
+                        value={note}
+                        onChange={e => setNote(e.target.value)}
+                        placeholder="Explain your reasoning or flag edge cases…"
+                        rows={2}
+                    />
+                </label>
+
+                {error && <p className="evaluation-error">{error}</p>}
+
+                <div className="evaluation-actions">
+                    <button className="btn btn-primary" onClick={handleSubmit} disabled={loading}>
+                        {loading
+                            ? <><LoaderCircle size={13} className="spin" /> Saving…</>
+                            : isAdjudicate ? 'Submit gold label' : 'Submit annotation'
+                        }
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+export default function ModelEvaluationReviews({ currentUser }) {
+    const [curveLoading, setCurveLoading] = useState(true);
+    const [evaluation, setEvaluation]     = useState({});
+    const [curveError, setCurveError]     = useState('');
+
+    const [stage, setStage]           = useState('ANNOTATE');
+    const [task, setTask]             = useState('');
+    const [page, setPage]             = useState(1);
+    const [items, setItems]           = useState([]);
+    const [total, setTotal]           = useState(0);
+    const [queueLoading, setQueueLoading] = useState(true);
+    const [queueError, setQueueError]     = useState('');
 
     const loadCurve = async () => {
         setCurveLoading(true);
         setCurveError('');
         try {
-            const result = await api.getCalibrationCurve();
-            setEvaluation(result.evaluation);
-        } catch (err) {
-            setCurveError(err.message || 'Could not load model quality gates.');
+            const data = await api.getCalibrationCurve();
+            setEvaluation(data?.evaluation || {});
+        } catch (e) {
+            setCurveError(e.message || 'Failed to load evaluation metrics.');
         } finally {
             setCurveLoading(false);
         }
     };
 
+    const loadQueue = async () => {
+        setQueueLoading(true);
+        setQueueError('');
+        try {
+            const data = await api.getEvaluationReviewQueue({ task, stage, page, limit: LIMIT });
+            setItems(data.items || []);
+            setTotal(data.total || 0);
+        } catch (e) {
+            setQueueError(e.message || 'Failed to load review queue.');
+        } finally {
+            setQueueLoading(false);
+        }
+    };
+
     useEffect(() => { loadCurve(); }, []);
+    useEffect(() => { loadQueue(); }, [stage, task, page]);
 
-    const activeStage = useMemo(
-        () => REVIEW_STAGES.find(item => item.id === stage),
-        [stage]
-    );
-    const pageCount = Math.max(1, Math.ceil(queue.total / LIMIT));
-
-    const onSaved = async () => {
-        setRefreshToken(v => v + 1);
-        await loadCurve();
+    const handleCaseSubmit = (id) => {
+        setItems(prev => prev.filter(i => i.id !== id));
+        setTotal(t => Math.max(0, t - 1));
     };
 
     return (
-        <div className="page-container evaluation-page">
-            <div className="page-content evaluation-page-content">
-                {/* Header */}
-                <header className="page-header">
-                    <div>
-                        <div className="page-title">
-                            <ClipboardCheck size={22} /> Model evaluation
-                        </div>
-                        <p className="page-subtitle">
-                            Admin-only model-quality review. This is separate from project claim
-                            review and never treats pipeline approval as ground truth.
-                        </p>
-                    </div>
-                    <button
-                        className="btn btn-secondary"
-                        type="button"
-                        onClick={() => {
-                            setRefreshToken(v => v + 1);
-                            loadCurve();
-                        }}
-                    >
-                        <RefreshCcw size={13} /> Refresh
-                    </button>
-                </header>
-
-                {/* Workflow explanation */}
-                <section className="evaluation-workflow" aria-label="Model evaluation workflow">
-                    <h2>
-                        <Gauge size={17} /> Independent review workflow
-                    </h2>
-                    <ol>
-                        <li>
-                            <b>Annotate:</b> an admin other than the case creator enters an initial
-                            task-specific label.
-                        </li>
-                        <li>
-                            <b>Adjudicate:</b> a different admin reviews that label and finalizes
-                            the gold label.
-                        </li>
-                        <li>
-                            <b>Measure:</b> only adjudicated HOLDOUT cases count toward quality
-                            gates; uncertain cases remain excluded.
-                        </li>
-                    </ol>
-                </section>
-
-                {/* Quality gates */}
-                <section className="evaluation-quality-section">
-                    <h2>Holdout quality gates</h2>
-                    <QualityGates
-                        evaluation={evaluation}
-                        loading={curveLoading}
-                        error={curveError}
-                    />
-                </section>
-
-                {/* Review queue */}
-                <section className="evaluation-queue-section">
-                    <header className="evaluation-section-header">
-                        <div>
-                            <h2>Evaluation review queue</h2>
-                            <p>{activeStage?.description}</p>
-                        </div>
-                        <label className="evaluation-task-filter">
-                            Filter task
-                            <select
-                                value={task}
-                                onChange={e => {
-                                    setTask(e.target.value);
-                                    setPage(1);
-                                }}
-                            >
-                                {TASKS.map(option => (
-                                    <option key={option.id || 'all'} value={option.id}>
-                                        {option.label}
-                                    </option>
-                                ))}
-                            </select>
-                        </label>
-                    </header>
-
-                    {/* Stage tabs */}
-                    <div
-                        className="review-tabs evaluation-tabs"
-                        role="tablist"
-                        aria-label="Evaluation workflow stage"
-                    >
-                        {REVIEW_STAGES.map(item => (
-                            <button
-                                key={item.id}
-                                type="button"
-                                role="tab"
-                                aria-selected={stage === item.id}
-                                className={`review-tab ${stage === item.id ? 'active' : ''}`}
-                                onClick={() => {
-                                    setStage(item.id);
-                                    setPage(1);
-                                }}
-                            >
-                                {item.label}
-                                <span className="review-tab-count">
-                                    {queue.counts?.[item.id] || 0}
-                                </span>
-                            </button>
-                        ))}
-                    </div>
-
-                    {queueError && <ErrorMessage>{queueError}</ErrorMessage>}
-
-                    {queueLoading ? (
-                        <div
-                            className="state-container"
-                            role="status"
-                            aria-label="Loading evaluation queue"
-                        >
-                            <RefreshCcw
-                                size={26}
-                                style={{ color: 'var(--color-blue)', animation: 'spin 1s linear infinite' }}
-                            />
-                        </div>
-                    ) : queueError ? null : queue.cases.length === 0 ? (
-                        <div className="evaluation-empty">
-                            <CheckCircle2 size={20} />
-                            <p>No cases in this workflow stage.</p>
-                        </div>
-                    ) : (
-                        <div className="evaluation-case-list">
-                            {queue.cases.map(item => (
-                                <EvaluationCaseCard
-                                    key={item.id}
-                                    item={item}
-                                    currentUserId={currentUser?.id}
-                                    onSaved={onSaved}
-                                />
-                            ))}
-                        </div>
-                    )}
-
-                    {queue.total > 0 && (
-                        <div className="evaluation-pagination">
-                            <span>
-                                {queue.total} cases · page {page} of {pageCount}
-                            </span>
-                            <div>
-                                <button
-                                    type="button"
-                                    className="btn btn-secondary"
-                                    disabled={page <= 1 || queueLoading}
-                                    onClick={() => setPage(p => p - 1)}
-                                >
-                                    <ArrowLeft size={13} /> Previous
-                                </button>
-                                <button
-                                    type="button"
-                                    className="btn btn-secondary"
-                                    disabled={page >= pageCount || queueLoading}
-                                    onClick={() => setPage(p => p + 1)}
-                                >
-                                    Next <ArrowRight size={13} />
-                                </button>
-                            </div>
-                        </div>
-                    )}
-                </section>
+        <div className="evaluation-page">
+            {/* Header */}
+            <div className="page-header">
+                <div>
+                    <h1 className="page-title"><ClipboardCheck size={22} /> Model evaluation</h1>
+                    <p className="page-subtitle">
+                        Human adjudication of AI predictions. Build the holdout set by annotating cases; second reviewers adjudicate to produce gold labels.
+                    </p>
+                </div>
+                <button className="btn btn-secondary btn-sm" onClick={() => { loadCurve(); loadQueue(); }}>
+                    <RefreshCcw size={12} /> Refresh
+                </button>
             </div>
+
+            {/* Accuracy curve */}
+            <div className="evaluation-curve-card">
+                <div className="flex items-center justify-between gap-10" style={{ marginBottom: 14 }}>
+                    <h2 style={{ display: 'flex', alignItems: 'center', gap: 8 }}><Gauge size={16} /> Accuracy metrics (holdout set)</h2>
+                    {curveLoading && <LoaderCircle size={16} className="spin" color="var(--text-muted)" />}
+                </div>
+                {curveError
+                    ? <p className="evaluation-error">{curveError}</p>
+                    : <EvalMetrics evaluation={evaluation} />
+                }
+            </div>
+
+            {/* Stage + task filters */}
+            <div className="flex items-center gap-3 mb-3" style={{ marginBottom: 16, flexWrap: 'wrap' }}>
+                <div className="tab-bar">
+                    {STAGES.map(s => (
+                        <button key={s.id} className={`tab-bar-item ${stage === s.id ? 'active' : ''}`} onClick={() => { setStage(s.id); setPage(1); }}>
+                            {s.label}
+                        </button>
+                    ))}
+                </div>
+                <select
+                    style={{ padding: '7px 12px', border: '1px solid var(--border-light)', borderRadius: 'var(--radius-md)', fontSize: 12, color: 'var(--text-secondary)', background: 'var(--bg-surface)' }}
+                    value={task}
+                    onChange={e => { setTask(e.target.value); setPage(1); }}
+                    aria-label="Filter by task"
+                >
+                    {TASKS.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                </select>
+            </div>
+
+            {/* Stage description */}
+            <p style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 16 }}>
+                {STAGES.find(s => s.id === stage)?.description}
+            </p>
+
+            {/* Queue */}
+            {queueLoading ? (
+                <div className="state-container" style={{ padding: '32px 0' }}>
+                    <LoaderCircle size={22} className="spin" color="var(--color-blue)" />
+                    <p>Loading cases…</p>
+                </div>
+            ) : queueError ? (
+                <p className="evaluation-error">{queueError}</p>
+            ) : items.length === 0 ? (
+                <div className="empty-panel">
+                    <CheckCircle2 size={28} color="var(--color-emerald)" />
+                    <h3>No cases to review</h3>
+                    <p>All cases in this stage have been handled. Try another stage or task filter.</p>
+                </div>
+            ) : (
+                <>
+                    {items.map(item => (
+                        <EvaluationCaseCard
+                            key={item.id}
+                            item={item}
+                            stage={stage}
+                            onSubmit={handleCaseSubmit}
+                        />
+                    ))}
+
+                    {total > LIMIT && (
+                        <div className="pagination">
+                            <button className="btn btn-secondary btn-sm" disabled={page <= 1} onClick={() => setPage(p => p - 1)}>
+                                <ArrowLeft size={13} /> Prev
+                            </button>
+                            <span className="pagination-info">Page {page} of {Math.ceil(total / LIMIT)} · {total} cases</span>
+                            <button className="btn btn-secondary btn-sm" disabled={page >= Math.ceil(total / LIMIT)} onClick={() => setPage(p => p + 1)}>
+                                Next <ArrowRight size={13} />
+                            </button>
+                        </div>
+                    )}
+                </>
+            )}
         </div>
     );
 }
